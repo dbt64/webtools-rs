@@ -1,0 +1,4 @@
+# 排除测试文件与构建脚本，使 GitHub 语言统计准确反映业务源码（TypeScript / Rust / Vue / Slint）
+*.test.mjs linguist-detectable=false
+tests/** linguist-detectable=false
+scripts/*.mjs linguist-detectable=false
