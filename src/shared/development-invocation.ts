@@ -1,4 +1,4 @@
-import { validateInvocationContext, type InvocationContext } from '../../plugin-sdk/declarative-v1/web/invocation-context.mjs'
+import { validateInvocationContext, type InvocationContext } from 'webtools-plugin-sdk/internal/web/invocation-context.mjs'
 export interface DevelopmentInvocation { surface: 'manager' | 'launcher' | 'super-panel'; context: InvocationContext | null }
 export function parseDevelopmentInvocation(value: unknown): DevelopmentInvocation {
   if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error('Invalid development invocation')

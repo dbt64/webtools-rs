@@ -6,6 +6,18 @@ export interface FavoriteSection {
   websites: WebsiteEntry[]
 }
 
+export function moveFavoriteRelativeTo(ids: string[], source: string, target: string, after: boolean): string[] | null {
+  const from = ids.indexOf(source)
+  const to = ids.indexOf(target)
+  if (from < 0 || to < 0 || from === to) return null
+  const destination = to - Number(from < to) + Number(after)
+  if (destination === from) return null
+  const ordered = [...ids]
+  ordered.splice(from, 1)
+  ordered.splice(destination, 0, source)
+  return ordered
+}
+
 function applyOrder(websites: WebsiteEntry[], order: unknown): WebsiteEntry[] {
   const byId = new Map(websites.map((website) => [website.id, website]))
   const result: WebsiteEntry[] = []

@@ -1,4 +1,4 @@
-import { validateInvocationContext, type InvocationContext } from '../../../plugin-sdk/declarative-v1/web/invocation-context.mjs'
+import { validateInvocationContext, type InvocationContext } from 'webtools-plugin-sdk/internal/web/invocation-context.mjs'
 
 export type DevelopmentSimulationMode = 'manager' | 'launcher' | 'text' | 'files' | 'directories'
 export interface DevelopmentSimulation {

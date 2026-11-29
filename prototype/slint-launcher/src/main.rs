@@ -1152,15 +1152,61 @@ fn panel_glyph(title: &str) -> SharedString {
 
 /// Sets the action list together with its placeholder glyphs.
 fn apply_actions(panel: &SuperPanel, items: Vec<PanelAction>) {
+    let len = items.len();
+    apply_actions_rich(
+        panel,
+        items,
+        vec![SharedString::default(); len],
+        vec![slint::Image::default(); len],
+        vec![false; len],
+    );
+}
+
+/// Sets the action list together with vector tokens, icons, and placeholder glyphs.
+fn apply_actions_rich(
+    panel: &SuperPanel,
+    items: Vec<PanelAction>,
+    tokens: Vec<SharedString>,
+    images: Vec<slint::Image>,
+    has_images: Vec<bool>,
+) {
     let glyphs: Vec<SharedString> = items.iter().map(|item| panel_glyph(&item.title)).collect();
     panel.set_action_glyphs(ModelRc::new(VecModel::from(glyphs)));
+    panel.set_action_tokens(ModelRc::new(VecModel::from(tokens)));
+    panel.set_action_images(ModelRc::new(VecModel::from(images)));
+    panel.set_action_has_images(ModelRc::new(VecModel::from(has_images)));
     panel.set_actions(ModelRc::new(VecModel::from(items)));
 }
 
 /// Sets one board page together with its glyphs and page count.
 fn apply_board(panel: &SuperPanel, items: Vec<PanelAction>, page: usize, pages: usize) {
+    let len = items.len();
+    apply_board_rich(
+        panel,
+        items,
+        vec![SharedString::default(); len],
+        vec![slint::Image::default(); len],
+        vec![false; len],
+        page,
+        pages,
+    );
+}
+
+/// Sets one board page together with vector tokens, icons, glyphs, and page count.
+fn apply_board_rich(
+    panel: &SuperPanel,
+    items: Vec<PanelAction>,
+    tokens: Vec<SharedString>,
+    images: Vec<slint::Image>,
+    has_images: Vec<bool>,
+    page: usize,
+    pages: usize,
+) {
     let glyphs: Vec<SharedString> = items.iter().map(|item| panel_glyph(&item.title)).collect();
     panel.set_board_glyphs(ModelRc::new(VecModel::from(glyphs)));
+    panel.set_board_tokens(ModelRc::new(VecModel::from(tokens)));
+    panel.set_board_images(ModelRc::new(VecModel::from(images)));
+    panel.set_board_has_images(ModelRc::new(VecModel::from(has_images)));
     panel.set_board(ModelRc::new(VecModel::from(items)));
     panel.set_page_label(format!("{} / {}", page + 1, pages).into());
     panel.set_pages(pages as i32);

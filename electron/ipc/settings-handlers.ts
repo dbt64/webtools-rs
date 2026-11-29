@@ -4,7 +4,7 @@ import type { NativeLauncherSettingsUpdate } from '../services/native-manager-cl
 import { isValidSharedAISettings } from '../../src/shared/ai-config.ts'
 import { isValidTranslationSettings, type TranslationSettings } from '../../src/shared/translation-contracts.ts'
 import { normalizeSearchEngines } from '../../src/shared/search-providers'
-import type { AppSettings, PluginFeatureShortcut, ThemePreference } from '../../src/shared/domain'
+import type { AppSettings, PluginFeatureShortcut, ThemePalette, ThemePreference } from '../../src/shared/domain'
 import type { IpcResult } from '../../src/shared/ipc'
 import { createManagerInvokeRegistry, type IpcSenderContext, type ManagerInvokeRegistry } from './window-security.ts'
 import { parseSuperPanelSettings, type SuperPanelSettings, type SuperPanelSettingsStatus } from '../../src/shared/super-panel-settings.ts'
@@ -62,6 +62,7 @@ export function registerSettingsIpcHandlers(ipc: ManagerInvokeRegistry, deps: {
       if (settings.quickSearchShortcut !== undefined && (typeof settings.quickSearchShortcut !== 'string' || settings.quickSearchShortcut.length > 80)) return fail('INVALID_SETTINGS', '快捷键格式无效。')
       if (settings.launchOnStartup !== undefined && typeof settings.launchOnStartup !== 'boolean') return fail('INVALID_SETTINGS', '开机启动设置无效。')
       if (settings.theme !== undefined && (typeof settings.theme !== 'string' || !['light', 'dark', 'system'].includes(settings.theme))) return fail('INVALID_SETTINGS', '主题设置无效。')
+      if (settings.palette !== undefined && (typeof settings.palette !== 'string' || !['minimal', 'fluenzy'].includes(settings.palette))) return fail('INVALID_SETTINGS', '配色方案设置无效。')
       if (settings.launcherDisplayMode !== undefined && (typeof settings.launcherDisplayMode !== 'string' || !['compact', 'expanded'].includes(settings.launcherDisplayMode))) return fail('INVALID_SETTINGS', '启动器显示模式无效。')
       if (settings.websiteLayout !== undefined && !['grid', 'list'].includes(String(settings.websiteLayout))) return fail('INVALID_SETTINGS', '网址排布模式无效。')
       if (settings.everythingEnabled !== undefined && typeof settings.everythingEnabled !== 'boolean') return fail('INVALID_SETTINGS', 'Everything 启用状态无效。')
@@ -95,6 +96,7 @@ export function registerSettingsIpcHandlers(ipc: ManagerInvokeRegistry, deps: {
       if (settings.quickSearchShortcut !== undefined) nativeUpdate.quickSearchShortcut = nextShortcut
       if (settings.launchOnStartup !== undefined) nativeUpdate.launchOnStartup = nextLaunchOnStartup
       if (settings.theme !== undefined) nativeUpdate.theme = settings.theme as ThemePreference
+      if (settings.palette !== undefined) nativeUpdate.palette = settings.palette as ThemePalette
       if (settings.launcherDisplayMode !== undefined) nativeUpdate.launcherDisplayMode = settings.launcherDisplayMode as AppSettings['launcherDisplayMode']
       if (settings.searchEngines !== undefined) nativeUpdate.searchEngines = searchEngines
       if (settings.defaultSearchEngineId !== undefined || settings.searchEngines !== undefined) nativeUpdate.defaultSearchEngineId = defaultSearchEngineId
@@ -124,6 +126,7 @@ export function registerSettingsIpcHandlers(ipc: ManagerInvokeRegistry, deps: {
               quickSearchShortcut: deps.updateNativeLauncherSettings ? data.settings.quickSearchShortcut : nextShortcut,
               launchOnStartup: deps.updateNativeLauncherSettings ? data.settings.launchOnStartup : nextLaunchOnStartup,
               theme: deps.updateNativeLauncherSettings ? data.settings.theme : settings.theme === 'light' || settings.theme === 'dark' || settings.theme === 'system' ? settings.theme : data.settings.theme,
+              palette: deps.updateNativeLauncherSettings ? data.settings.palette : settings.palette === 'minimal' || settings.palette === 'fluenzy' ? settings.palette : (data.settings.palette ?? 'minimal'),
               launcherDisplayMode: deps.updateNativeLauncherSettings ? data.settings.launcherDisplayMode : settings.launcherDisplayMode === 'compact' || settings.launcherDisplayMode === 'expanded' ? settings.launcherDisplayMode : data.settings.launcherDisplayMode,
               websiteLayout: settings.websiteLayout === 'list' ? 'list' : settings.websiteLayout === 'grid' ? 'grid' : data.settings.websiteLayout,
               everythingEnabled: deps.updateNativeLauncherSettings ? data.settings.everythingEnabled : typeof settings.everythingEnabled === 'boolean' ? settings.everythingEnabled : data.settings.everythingEnabled,
@@ -142,6 +145,7 @@ export function registerSettingsIpcHandlers(ipc: ManagerInvokeRegistry, deps: {
             ...(settings.quickSearchShortcut !== undefined ? { quickSearchShortcut: currentSettings.quickSearchShortcut } : {}),
             ...(settings.launchOnStartup !== undefined ? { launchOnStartup: currentSettings.launchOnStartup } : {}),
             ...(settings.theme !== undefined ? { theme: currentSettings.theme } : {}),
+            ...(settings.palette !== undefined ? { palette: currentSettings.palette ?? 'minimal' } : {}),
             ...(settings.launcherDisplayMode !== undefined ? { launcherDisplayMode: currentSettings.launcherDisplayMode } : {}),
             ...(settings.searchEngines !== undefined ? { searchEngines: currentSettings.searchEngines } : {}),
             ...((settings.defaultSearchEngineId !== undefined || settings.searchEngines !== undefined) ? { defaultSearchEngineId: currentSettings.defaultSearchEngineId } : {}),
@@ -156,7 +160,7 @@ export function registerSettingsIpcHandlers(ipc: ManagerInvokeRegistry, deps: {
       }
 
       if (settings.sharedAI !== undefined || settings.translation !== undefined) deps.cancelTranslations()
-      if (settings.theme !== undefined) deps.onThemePreferenceChanged?.()
+      if (settings.theme !== undefined || settings.palette !== undefined) deps.onThemePreferenceChanged?.()
       return { ok: true, data: deps.getSettings?.() ?? next?.settings ?? dataStore.snapshot().settings }
     })
 

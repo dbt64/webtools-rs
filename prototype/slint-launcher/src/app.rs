@@ -94,7 +94,7 @@ struct PendingWindowHandoff {
     source: Surface,
 }
 
-fn is_translation_preview_candidate(text: &str) -> bool {
+pub(crate) fn is_translation_preview_candidate(text: &str) -> bool {
     text.encode_utf16().count() <= 3000
         && text.chars().any(|ch| ch.is_ascii_alphabetic())
         && text.chars().all(|ch| {
@@ -154,6 +154,63 @@ mod manager_connection_status_tests {
             Some("WebTools 管理端连接失败。")
         );
     }
+
+    #[test]
+    fn search_prewarm_only_triggers_for_electron_targets() {
+        // 精确搜索本地应用（如 antigravity）：首位是本地应用，第 2 条是无条件兜底翻译，不得误触发预热。
+        let app_with_fallback_translation = vec![
+            visual::Target::Website("https://example.com".into()),
+            visual::Target::Translation("antigravity".into()),
+            visual::Target::SearchFiles("antigravity".into()),
+        ];
+        assert!(!targets_should_prewarm(&app_with_fallback_translation, 0));
+        // 当用户用方向键移动到兜底翻译项时，target_needs_electron 仍返回 true。
+        assert!(target_needs_electron(&app_with_fallback_translation[1]));
+
+        // 首位真实命中插件时，立即触发自动预热。
+        let plugin_first = vec![
+            visual::Target::Feature {
+                plugin: "demo.plugin".into(),
+                feature: "format".into(),
+                launcher_text: None,
+            },
+            visual::Target::Translation("json".into()),
+        ];
+        assert!(targets_should_prewarm(&plugin_first, 0));
+
+        // 插件排在第 2 位、首位为本地应用时，输入期不自动预热；选中第 2 位时可触发。
+        let plugin_second = vec![
+            visual::Target::FilePath(r"C:\Temp\demo.txt".into()),
+            visual::Target::Feature {
+                plugin: "demo.plugin".into(),
+                feature: "format".into(),
+                launcher_text: None,
+            },
+        ];
+        assert!(!targets_should_prewarm(&plugin_second, 0));
+        assert!(targets_should_prewarm(&plugin_second, 1));
+
+        // 后台刷新（如 Electron 启动同步插件投影）不得把已下移的焦点重置回列表顶部。
+        let previous = app_with_fallback_translation[1].clone();
+        let refreshed_with_extra_top_item = vec![
+            visual::Target::Website("https://example.com".into()),
+            visual::Target::Feature {
+                plugin: "extra.plugin".into(),
+                feature: "new".into(),
+                launcher_text: None,
+            },
+            visual::Target::Translation("antigravity".into()),
+            visual::Target::SearchFiles("antigravity".into()),
+        ];
+        assert_eq!(
+            resolve_preserved_selection(Some(&previous), 1, &refreshed_with_extra_top_item),
+            2
+        );
+        assert_eq!(
+            resolve_preserved_selection(Some(&plugin_second[1]), 1, &plugin_second),
+            1
+        );
+    }
 }
 
 #[cfg(test)]
@@ -182,18 +239,34 @@ pub enum AppEvent {
         generation: u64,
         text: String,
         context: Option<ShellContext>,
+        captured_image: Option<crate::clipboard::CapturedImage>,
+        window_info: Option<crate::visual::WorkWindowInfo>,
         foreground: isize,
         anchor: Option<(i32, i32)>,
     },
     CaptureAborted(u64),
     Action(i32),
     Board(i32),
+    PanelHover {
+        index: i32,
+        board: bool,
+        active: bool,
+    },
+    PanelPrewarmNow {
+        index: i32,
+        board: bool,
+    },
+    TogglePanelExplorerBoard,
+    HoverPrewarmDue(u64),
     Page(i32),
     BoardContextAction(i32, i32),
     BoardReorder(i32, i32),
     Add,
     Pin(i32),
     CloseResult,
+    CopyResult,
+    CancelPreview,
+    RetryPreview,
     AIConsentDecision(bool),
     SystemThemeChanged,
     AppCatalogReady,
@@ -225,6 +298,81 @@ fn plugin_feature_hotkeys(value: &serde_json::Value) -> Vec<native_input::Plugin
     }).collect()
 }
 
+const HOVER_PREWARM_DEBOUNCE: Duration = Duration::from_millis(45);
+
+/// 判断两个搜索目标是否指向同一业务条目，用于在后台数据刷新时保留当前高亮项。
+fn target_identity_matches(left: &visual::Target, right: &visual::Target) -> bool {
+    match (left, right) {
+        (
+            visual::Target::Application(left_catalog, left_idx),
+            visual::Target::Application(right_catalog, right_idx),
+        ) => left_catalog
+            .apps
+            .get(*left_idx)
+            .zip(right_catalog.apps.get(*right_idx))
+            .is_some_and(|(a, b)| a.id == b.id),
+        (visual::Target::Website(a), visual::Target::Website(b))
+        | (visual::Target::WebSearch(a), visual::Target::WebSearch(b))
+        | (visual::Target::FilePath(a), visual::Target::FilePath(b))
+        | (visual::Target::SearchFiles(a), visual::Target::SearchFiles(b)) => a == b,
+        (
+            visual::Target::Feature {
+                plugin: lp,
+                feature: lf,
+                ..
+            },
+            visual::Target::Feature {
+                plugin: rp,
+                feature: rf,
+                ..
+            },
+        ) => lp == rp && lf == rf,
+        (visual::Target::Translation(_), visual::Target::Translation(_)) => true,
+        _ => false,
+    }
+}
+
+/// 后台刷新列表时计算应保留的高亮索引：优先追踪原选中目标，否则钳制旧索引。
+fn resolve_preserved_selection(
+    previous_target: Option<&visual::Target>,
+    previous_selected: i32,
+    new_targets: &[visual::Target],
+) -> i32 {
+    if new_targets.is_empty() {
+        return -1;
+    }
+    if let Some(previous) = previous_target {
+        if let Some(position) = new_targets
+            .iter()
+            .position(|candidate| target_identity_matches(previous, candidate))
+        {
+            return position as i32;
+        }
+    }
+    if previous_selected >= 0 {
+        previous_selected.min((new_targets.len() - 1) as i32)
+    } else {
+        0
+    }
+}
+
+/// 判断搜索目标是否需要 Electron 宿主执行（用于键盘移动与鼠标悬停预热）。
+fn target_needs_electron(target: &visual::Target) -> bool {
+    matches!(
+        target,
+        visual::Target::Feature { .. } | visual::Target::Translation(_)
+    )
+}
+
+/// 判断搜索输入期是否应自动触发 Electron 预热。
+/// 仅当当前高亮项为真实命中的插件（`Target::Feature`）时触发，避免被尾部兜底翻译项误触发。
+fn targets_should_prewarm(targets: &[visual::Target], selected: i32) -> bool {
+    selected >= 0
+        && targets
+            .get(selected as usize)
+            .is_some_and(|target| matches!(target, visual::Target::Feature { .. }))
+}
+
 struct NativeApp {
     launcher: Baseline,
     state: RefCell<SurfaceState>,
@@ -240,6 +388,7 @@ struct NativeApp {
     mcp_server: RefCell<Option<Arc<crate::mcp_server::McpServerHandle>>>,
     ownership: webtools_ipc::HostOwnership,
     active_session: RefCell<Option<String>>,
+    hover_prewarm_generation: Rc<Cell<u64>>,
     pending_handoff: RefCell<Option<PendingWindowHandoff>>,
     focus_request_pending: Cell<bool>,
     launcher_focus_pending: Rc<Cell<bool>>,
@@ -259,6 +408,9 @@ struct NativeApp {
     file_hits: RefCell<Vec<crate::file_search::FileHit>>,
     file_icon_pixels: RefCell<Vec<Option<(Vec<u8>, u32)>>>,
     file_category: Cell<crate::file_search::FileCategory>,
+    selected_web_engine: RefCell<Option<String>>,
+    last_preview_text: RefCell<String>,
+    clipboard_capsule: RefCell<Option<crate::clipboard::ClipboardPayload>>,
 }
 impl NativeApp {
     fn update_panel_settings(
@@ -297,19 +449,27 @@ impl NativeApp {
     }
     fn apply_visual_settings(&self, state: &serde_json::Value) {
         *self.settings.borrow_mut() = state.clone();
+        *self.selected_web_engine.borrow_mut() = None;
         self.apply_theme();
         self.refresh_shortcuts();
     }
     fn apply_theme(&self) {
-        let preference = self.settings.borrow()["theme"]
+        let settings = self.settings.borrow();
+        let preference = settings["theme"]
             .as_str()
             .unwrap_or("dark")
             .to_string();
+        let fluenzy = settings["palette"].as_str() == Some("fluenzy");
+        drop(settings);
         let light =
             crate::settings_ui::effective_light(&preference, crate::settings_ui::system_light());
-        self.launcher.global::<crate::HostTheme>().set_light(light);
+        let launcher_theme = self.launcher.global::<crate::HostTheme>();
+        launcher_theme.set_light(light);
+        launcher_theme.set_fluenzy(fluenzy);
         if let Some(panel) = self.panel.borrow().as_ref() {
-            panel.ui.global::<crate::HostTheme>().set_light(light);
+            let panel_theme = panel.ui.global::<crate::HostTheme>();
+            panel_theme.set_light(light);
+            panel_theme.set_fluenzy(fluenzy);
         }
     }
     fn update_native_settings(
@@ -380,19 +540,26 @@ impl NativeApp {
                 if !query.trim().is_empty() && !query.trim().to_ascii_lowercase().starts_with("file:") {
                     app.refresh_app_catalog();
                 }
-                if query.chars().count() >= app.config.min_chars.unwrap_or(2) {
-                    app.ensure_manager();
-                }
             }
         });
         let weak = Rc::downgrade(self);
         self.launcher.on_move_selection(move |direction| {
             if let Some(app) = weak.upgrade() {
-                app.launcher.set_selected(crate::search::move_selection(
+                let next = crate::search::move_selection(
                     app.launcher.get_selected(),
                     direction,
                     app.launcher.get_rows().row_count(),
-                ));
+                );
+                app.launcher.set_selected(next);
+                if next >= 0
+                    && app
+                        .targets
+                        .borrow()
+                        .get(next as usize)
+                        .is_some_and(target_needs_electron)
+                {
+                    app.prewarm_manager_if_needed();
+                }
             }
         });
         let weak = Rc::downgrade(self);
@@ -419,7 +586,47 @@ impl NativeApp {
         self.launcher.on_refresh_shortcuts(move || {
             if let Some(app) = weak.upgrade() {
                 app.refresh_shortcuts();
-                app.ensure_manager();
+            }
+        });
+        let weak = Rc::downgrade(self);
+        self.launcher.on_prewarm_hover_changed(move |active| {
+            if let Some(app) = weak.upgrade() {
+                app.schedule_hover_prewarm(active);
+            }
+        });
+        let weak = Rc::downgrade(self);
+        self.launcher.on_prewarm_now(move || {
+            if let Some(app) = weak.upgrade() {
+                app.cancel_hover_prewarm();
+                app.prewarm_manager_if_needed();
+            }
+        });
+        let weak = Rc::downgrade(self);
+        self.launcher.on_row_hovered(move |index, active| {
+            if let Some(app) = weak.upgrade() {
+                let needs_electron = active
+                    && index >= 0
+                    && app
+                        .targets
+                        .borrow()
+                        .get(index as usize)
+                        .is_some_and(target_needs_electron);
+                app.schedule_hover_prewarm(needs_electron);
+            }
+        });
+        let weak = Rc::downgrade(self);
+        self.launcher.on_row_pressed(move |index| {
+            if let Some(app) = weak.upgrade() {
+                if index >= 0
+                    && app
+                        .targets
+                        .borrow()
+                        .get(index as usize)
+                        .is_some_and(target_needs_electron)
+                {
+                    app.cancel_hover_prewarm();
+                    app.prewarm_manager_if_needed();
+                }
             }
         });
         let weak = Rc::downgrade(self);
@@ -453,6 +660,27 @@ impl NativeApp {
         let events = self.events.clone();
         self.launcher.on_close_result(move || {
             let _ = events.send(AppEvent::CloseResult);
+        });
+        let weak = Rc::downgrade(self);
+        self.launcher.on_web_engine_chosen(move |engine_id| {
+            if let Some(app) = weak.upgrade() {
+                *app.selected_web_engine.borrow_mut() = Some(engine_id.to_string());
+                let query = app.launcher.get_query().to_string();
+                app.query(&query);
+            }
+        });
+        let weak = Rc::downgrade(self);
+        self.launcher.on_retry_file_search(move || {
+            if let Some(app) = weak.upgrade() {
+                let query = app.launcher.get_query().to_string();
+                app.query(&query);
+            }
+        });
+        let weak = Rc::downgrade(self);
+        self.launcher.on_open_file_settings(move || {
+            if let Some(app) = weak.upgrade() {
+                app.open_manager_page("settings");
+            }
         });
         let weak = Rc::downgrade(self);
         self.launcher.on_file_category_chosen(move |index| {
@@ -495,6 +723,24 @@ impl NativeApp {
                 }
             }
         });
+        let weak = Rc::downgrade(self);
+        self.launcher.on_paste_clipboard(move || {
+            if let Some(app) = weak.upgrade() {
+                app.paste_clipboard_into_capsule();
+            }
+        });
+        let weak = Rc::downgrade(self);
+        self.launcher.on_clear_clipboard_capsule(move || {
+            if let Some(app) = weak.upgrade() {
+                app.clear_clipboard_capsule(true);
+            }
+        });
+        let weak = Rc::downgrade(self);
+        self.launcher.on_edit_clipboard_capsule(move || {
+            if let Some(app) = weak.upgrade() {
+                app.edit_clipboard_capsule();
+            }
+        });
         let launcher = self.launcher.as_weak();
         self.launcher.on_drag_window(move || {
             let launcher = launcher.clone();
@@ -526,22 +772,37 @@ impl NativeApp {
                         }
                         self.hide();
                     }
-                    Err(error) => self
-                        .launcher
-                        .set_status(format!("启动失败：{error}").into()),
+                    Err(error) => {
+                        self.launcher.set_status_is_error(true);
+                        self.launcher
+                            .set_status(format!("启动失败：{error}").into());
+                    }
                 }
             }
             Some(visual::Target::Website(url) | visual::Target::WebSearch(url)) => {
                 if crate::shell::open_url(&url) {
                     self.hide();
                 } else {
+                    self.launcher.set_status_is_error(true);
                     self.launcher.set_status("无法打开该网址".into());
                 }
             }
             Some(visual::Target::FilePath(path)) => {
                 match crate::file_search::perform_file_operation(&path, 0) {
                     Ok(()) => self.hide(),
-                    Err(error) => self.launcher.set_status(error.into()),
+                    Err(error) => {
+                        self.launcher.set_status_is_error(true);
+                        self.launcher.set_status(error.into());
+                    }
+                }
+            }
+            Some(visual::Target::RevealFile(path)) => {
+                match crate::file_search::perform_file_operation(&path, 1) {
+                    Ok(()) => self.hide(),
+                    Err(error) => {
+                        self.launcher.set_status_is_error(true);
+                        self.launcher.set_status(error.into());
+                    }
                 }
             }
             Some(visual::Target::Feature {
@@ -552,15 +813,38 @@ impl NativeApp {
                 let command =
                     HostCommand::invoke_launcher(plugin.clone(), feature.clone(), launcher_text);
                 if self.is_command_feature(&plugin, &feature) {
+                    self.launcher.set_status_is_error(false);
                     self.launcher.set_status("正在执行插件功能…".into());
                     self.command(command);
                 } else {
+                    self.launcher.set_status_is_error(false);
+                    self.launcher.set_status("正在打开插件功能…".into());
+                    self.open_manager_target(command);
+                }
+            }
+            Some(visual::Target::FeatureWithSelection {
+                plugin,
+                feature,
+                selection,
+            }) => {
+                let command = HostCommand::invoke_launcher_with_selection(
+                    plugin.clone(),
+                    feature.clone(),
+                    selection,
+                );
+                if self.is_command_feature(&plugin, &feature) {
+                    self.launcher.set_status_is_error(false);
+                    self.launcher.set_status("正在执行插件功能…".into());
+                    self.command(command);
+                } else {
+                    self.launcher.set_status_is_error(false);
                     self.launcher.set_status("正在打开插件功能…".into());
                     self.open_manager_target(command);
                 }
             }
             Some(visual::Target::Translation(text)) => self.open_translation(text),
             Some(visual::Target::SearchFiles(query)) => {
+                self.clear_clipboard_capsule(false);
                 let file_query = format!("file:{query}");
                 self.launcher.set_query(file_query.clone().into());
                 self.query(&file_query);
@@ -608,16 +892,159 @@ impl NativeApp {
     }
 
     fn query(&self, text: &str) {
+        self.query_with_selection(text, false);
+    }
+    /// 后台刷新（如 Electron 启动同步插件/网址或应用目录就绪）时调用，保持用户当前选中的高亮项不回跳。
+    fn query_preserving_selection(&self, text: &str) {
+        self.query_with_selection(text, true);
+    }
+    fn request_full_launcher_repaint(&self) {
+        self.launcher.window().request_redraw();
+        visual::invalidate_launcher_window();
+        let launcher = self.launcher.as_weak();
+        slint::Timer::single_shot(Duration::from_millis(24), move || {
+            if let Some(launcher) = launcher.upgrade() {
+                if launcher.window().is_visible() {
+                    launcher.window().request_redraw();
+                    visual::invalidate_launcher_window();
+                }
+            }
+        });
+    }
+
+    fn apply_clipboard_capsule(&self, payload: crate::clipboard::ClipboardPayload) {
+        let payload = match payload {
+            crate::clipboard::ClipboardPayload::Image {
+                width,
+                height,
+                png_path: None,
+            } => {
+                if let Some(captured) = crate::clipboard::capture_clipboard_image_to_temp() {
+                    crate::clipboard::ClipboardPayload::Image {
+                        width: captured.width,
+                        height: captured.height,
+                        png_path: Some(captured.png_path),
+                    }
+                } else {
+                    crate::clipboard::ClipboardPayload::Image {
+                        width,
+                        height,
+                        png_path: None,
+                    }
+                }
+            }
+            other => other,
+        };
+        self.launcher.set_search_mode("".into());
+        self.launcher
+            .set_web_engines(ModelRc::new(VecModel::from(Vec::<crate::WebEngineOption>::new())));
+        self.launcher.set_file_search_mode(false);
+        self.launcher.set_file_menu_visible(false);
+        self.launcher.set_file_category_focused(false);
+        self.launcher.set_has_clipboard_capsule(true);
+        self.launcher
+            .set_clipboard_capsule_kind(payload.kind().into());
+        self.launcher
+            .set_clipboard_capsule_label(payload.capsule_label().into());
+        self.launcher.set_query("".into());
+        *self.clipboard_capsule.borrow_mut() = Some(payload);
+        self.query("");
+        self.launcher.invoke_focus_input();
+        self.request_full_launcher_repaint();
+    }
+
+    fn paste_clipboard_into_capsule(&self) {
+        // 手动 Ctrl+V 不受自动带入 TTL 限制，同时消费当前新鲜度避免关窗重开重复带入
+        crate::clipboard::mark_consumed();
+        if let Some(payload) = crate::clipboard::read_paste_payload() {
+            self.apply_clipboard_capsule(payload);
+        }
+    }
+
+    fn clear_clipboard_capsule(&self, refresh_query: bool) {
+        let had = self.clipboard_capsule.borrow_mut().take().is_some();
+        self.launcher.set_has_clipboard_capsule(false);
+        self.launcher.set_clipboard_capsule_label("".into());
+        self.launcher.set_clipboard_capsule_kind("".into());
+        if had && refresh_query {
+            let current = self.launcher.get_query().to_string();
+            self.query(&current);
+            self.launcher.invoke_focus_input();
+            self.request_full_launcher_repaint();
+        }
+    }
+
+    fn edit_clipboard_capsule(&self) {
+        let existing = self.clipboard_capsule.borrow_mut().take();
+        self.launcher.set_has_clipboard_capsule(false);
+        self.launcher.set_clipboard_capsule_label("".into());
+        self.launcher.set_clipboard_capsule_kind("".into());
+        if let Some(crate::clipboard::ClipboardPayload::Text(text)) = existing {
+            let single = text.replace(['\r', '\n'], " ");
+            self.launcher.set_query(single.clone().into());
+            self.query(&single);
+            self.launcher.invoke_focus_input_at_end(single.len() as i32);
+        } else {
+            self.query("");
+            self.launcher.invoke_focus_input();
+        }
+    }
+
+    fn query_with_selection(&self, text: &str, preserve_selection: bool) {
         let generation = self.search_generation.fetch_add(1, Ordering::SeqCst) + 1;
+        if let Some(payload) = self.clipboard_capsule.borrow().clone() {
+            self.launcher.set_status_is_error(false);
+            self.launcher.set_file_retry_visible(false);
+            self.launcher.set_file_settings_visible(false);
+            self.launcher.set_search_mode("".into());
+            self.launcher.set_web_engines(ModelRc::new(VecModel::from(
+                Vec::<crate::WebEngineOption>::new(),
+            )));
+            self.launcher.set_file_search_mode(false);
+            self.launcher.set_file_menu_visible(false);
+            self.launcher.set_file_category_focused(false);
+            self.launcher.set_file_engine_source("".into());
+            let settings = self.settings.borrow().clone();
+            let features = self.rows.borrow().clone();
+            let (rows, targets) = visual::build_for_clipboard(
+                &payload,
+                text,
+                &features,
+                &settings,
+                &self.launcher_icons.borrow(),
+            );
+            let next_selected = if rows.is_empty() {
+                -1
+            } else if preserve_selection {
+                self.launcher
+                    .get_selected()
+                    .clamp(0, (rows.len() as i32) - 1)
+            } else {
+                0
+            };
+            *self.targets.borrow_mut() = targets;
+            self.launcher.set_selected(next_selected);
+            self.launcher.set_rows(ModelRc::new(VecModel::from(rows)));
+            self.launcher.set_status("".into());
+            return;
+        }
         let raw = text.trim();
+        self.launcher.set_status_is_error(false);
+        self.launcher.set_file_retry_visible(false);
+        self.launcher.set_file_settings_visible(false);
         if raw
             .get(..5)
             .is_some_and(|prefix| prefix.eq_ignore_ascii_case("file:"))
         {
+            self.launcher.set_search_mode("".into());
+            self.launcher
+                .set_web_engines(ModelRc::new(VecModel::from(Vec::<crate::WebEngineOption>::new())));
             self.launcher.set_file_search_mode(true);
             self.launcher.set_file_menu_visible(false);
             self.launcher.set_file_category_focused(false);
             self.launcher.set_file_engine_source("".into());
+            self.launcher
+                .set_file_category_counts(ModelRc::new(VecModel::from(vec![0; crate::file_search::FileCategory::ALL.len()])));
             self.file_hits.borrow_mut().clear();
             self.file_icon_pixels.borrow_mut().clear();
             self.file_category
@@ -630,11 +1057,13 @@ impl NativeApp {
             self.launcher.set_selected(-1);
             let settings = self.settings.borrow();
             if settings["everythingEnabled"] != true {
+                self.launcher.set_file_settings_visible(true);
                 self.launcher
-                    .set_status("请先在 WebTools 设置中启用文件搜索。".into());
+                    .set_status("请先在 WebTools 设置中启用文件搜索，并关联便携或本机 Everything 引擎。".into());
             } else if query.is_empty() {
+                self.launcher.set_file_engine_source("Everything · 已就绪".into());
                 self.launcher
-                    .set_status("输入关键词搜索文件和文件夹。".into());
+                    .set_status("在 file: 后输入文件名关键词即可按左侧 9 类筛选文件；选中后按 Shift+F10 或点击 ⋮ 调出操作菜单。".into());
             } else {
                 self.launcher.set_status("正在搜索 Everything…".into());
                 let path = settings["everythingEsPath"]
@@ -702,20 +1131,59 @@ impl NativeApp {
         let websites = self.settings.borrow()["websites"].clone();
         let settings = self.settings.borrow().clone();
         let features = self.rows.borrow().clone();
+        let mode = if raw.starts_with('?') {
+            "web"
+        } else if raw.starts_with('/') {
+            "websites"
+        } else {
+            ""
+        };
+        self.launcher.set_search_mode(mode.into());
+        let engine_override = self.selected_web_engine.borrow().clone();
+        if mode == "web" {
+            let (_, active_name, _, options) =
+                visual::resolve_web_engine(&settings, engine_override.as_deref());
+            self.launcher.set_active_engine_name(active_name.into());
+            self.launcher
+                .set_web_engines(ModelRc::new(VecModel::from(options)));
+        } else {
+            self.launcher
+                .set_web_engines(ModelRc::new(VecModel::from(Vec::<crate::WebEngineOption>::new())));
+        }
+        let previous_selected = self.launcher.get_selected();
+        let previous_target = if preserve_selection && previous_selected >= 0 {
+            self.targets
+                .borrow()
+                .get(previous_selected as usize)
+                .cloned()
+        } else {
+            None
+        };
         let remembered_app = self.launcher_state.lock().unwrap().remembered(text);
-        let (rows, targets) = visual::build(
+        let (rows, targets) = visual::build_with_engine(
             text,
             &websites,
             &features,
             &settings,
             &self.launcher_icons.borrow(),
             remembered_app.as_deref(),
+            engine_override.as_deref(),
         );
+        let selected = if preserve_selection {
+            resolve_preserved_selection(previous_target.as_ref(), previous_selected, &targets)
+        } else if rows.is_empty() {
+            -1
+        } else {
+            0
+        };
+        let should_prewarm = !preserve_selection && targets_should_prewarm(&targets, selected);
         *self.targets.borrow_mut() = targets;
-        self.launcher
-            .set_selected(if rows.is_empty() { -1 } else { 0 });
+        self.launcher.set_selected(selected);
         self.launcher.set_rows(ModelRc::new(VecModel::from(rows)));
         self.launcher.set_status("".into());
+        if should_prewarm {
+            self.prewarm_manager_if_needed();
+        }
     }
 
     fn present_file_hits(&self) {
@@ -724,6 +1192,7 @@ impl NativeApp {
         let query = raw_query.as_str().get(5..).unwrap_or_default().trim();
         let mut rows = Vec::new();
         let mut targets = Vec::new();
+        let mut counts = vec![0i32; crate::file_search::FileCategory::ALL.len()];
         let hits = self.file_hits.borrow();
         let icon_pixels = self.file_icon_pixels.borrow();
         for (hit_index, hit) in hits.iter().enumerate() {
@@ -731,6 +1200,10 @@ impl NativeApp {
                 &hit.path,
                 std::path::Path::new(&hit.path).is_dir(),
             );
+            counts[0] += 1;
+            if let Some(slot) = counts.get_mut(kind.index().max(0) as usize) {
+                *slot += 1;
+            }
             if category != crate::file_search::FileCategory::All && category != kind {
                 continue;
             }
@@ -749,6 +1222,8 @@ impl NativeApp {
             });
             targets.push(visual::Target::FilePath(hit.path.clone()));
         }
+        self.launcher
+            .set_file_category_counts(ModelRc::new(VecModel::from(counts)));
         *self.targets.borrow_mut() = targets;
         self.launcher
             .set_selected(if rows.is_empty() { -1 } else { 0 });
@@ -757,6 +1232,10 @@ impl NativeApp {
             self.launcher
                 .set_status("此文件类型没有匹配的项目。".into());
         } else if self.file_hits.borrow().is_empty() {
+            if self.launcher.get_file_engine_source().is_empty() {
+                self.launcher
+                    .set_file_engine_source("Everything · 已就绪".into());
+            }
             self.launcher
                 .set_status("没有找到匹配的文件或文件夹。".into());
         } else {
@@ -770,8 +1249,10 @@ impl NativeApp {
         self.hide_surface(true);
     }
     fn hide_surface(&self, preserve_manager_session: bool) {
+        self.cancel_hover_prewarm();
         self.launcher_focus_pending.set(false);
         self.launcher.set_plugin_loading(false);
+        self.clear_clipboard_capsule(false);
         self.search_generation.fetch_add(1, Ordering::SeqCst);
         visual::cancel_surface_window_show_hook();
         if let Some(cancelled) = self.capture_cancel.borrow_mut().take() {
@@ -785,10 +1266,19 @@ impl NativeApp {
         let _ = self.launcher.hide();
         // Only transient render/query data is cleared; persistent data belongs to state stores.
         self.launcher.set_query("".into());
+        self.launcher.set_search_mode("".into());
+        self.launcher
+            .set_web_engines(ModelRc::new(VecModel::from(Vec::<crate::WebEngineOption>::new())));
+        self.launcher.set_status("".into());
+        self.launcher.set_status_is_error(false);
+        self.launcher.set_file_retry_visible(false);
+        self.launcher.set_file_settings_visible(false);
         self.launcher.set_file_search_mode(false);
         self.launcher.set_file_menu_visible(false);
         self.launcher.set_file_category_focused(false);
         self.launcher.set_file_engine_source("".into());
+        self.launcher.set_file_category_counts(ModelRc::default());
+        self.last_preview_text.borrow_mut().clear();
         self.file_hits.borrow_mut().clear();
         self.file_icon_pixels.borrow_mut().clear();
         self.launcher
@@ -827,6 +1317,28 @@ impl NativeApp {
             let _ = runtime.handle().send(HostCommand::SyncOwnership);
         }
     }
+    /// 按需获取会话所有权并确保 Electron 监管运行时已启动。
+    fn prewarm_manager_if_needed(&self) {
+        self.begin_manager_session();
+        self.ensure_manager();
+    }
+    /// 取消尚未触发的悬停防抖预热定时器。
+    fn cancel_hover_prewarm(&self) {
+        self.hover_prewarm_generation
+            .set(self.hover_prewarm_generation.get().wrapping_add(1));
+    }
+    /// 80ms 悬停防抖预热：快速划过不触发，停稳准备点击时提前拉起 Electron。
+    fn schedule_hover_prewarm(&self, active: bool) {
+        let generation = self.hover_prewarm_generation.get().wrapping_add(1);
+        self.hover_prewarm_generation.set(generation);
+        if !active || self.active_session.borrow().is_some() {
+            return;
+        }
+        let events = self.events.clone();
+        slint::Timer::single_shot(HOVER_PREWARM_DEBOUNCE, move || {
+            let _ = events.send(AppEvent::HoverPrewarmDue(generation));
+        });
+    }
     fn show_launcher(&self) -> bool {
         self.show_launcher_with_ack(None)
     }
@@ -842,6 +1354,19 @@ impl NativeApp {
     ) -> bool {
         self.show_launcher_from_origin(shown_reply, None)
     }
+    fn capture_external_target(&self, hwnd: isize) -> Option<crate::paste_target::PasteTarget> {
+        let electron_pid = self
+            .runtime
+            .borrow()
+            .as_ref()
+            .and_then(HostRuntime::electron_pid);
+        let origin = crate::paste_target::PasteTarget::capture_excluding(hwnd, electron_pid);
+        if let Some(target) = origin {
+            self.external.set(target);
+        }
+        origin
+    }
+
     fn show_launcher_from_origin(
         &self,
         mut shown_reply: Option<std::sync::mpsc::SyncSender<bool>>,
@@ -849,8 +1374,10 @@ impl NativeApp {
     ) -> bool {
         let returning_from_temporary_window = shown_reply.is_some();
         if !returning_from_temporary_window {
-            if let Some(origin) = origin.or_else(|| crate::paste_target::PasteTarget::capture(visual::current_foreground())) {
+            if let Some(origin) = origin {
                 self.external.set(origin);
+            } else {
+                self.capture_external_target(visual::current_foreground());
             }
         }
         self.hide();
@@ -861,6 +1388,18 @@ impl NativeApp {
             .set_expanded(self.settings.borrow()["launcherDisplayMode"] == "expanded");
         self.apply_theme();
         self.refresh_shortcuts();
+        // 仅在有效期内且尚未被消费的新鲜用户复制才自动带入胶囊（判完立即清零，一次性消费）
+        let pending_capsule = if !returning_from_temporary_window {
+            let ttl = self.config.clipboard_auto_paste_ttl();
+            if crate::clipboard::consume_fresh_copy(ttl) {
+                crate::clipboard::read_paste_payload()
+            } else {
+                None
+            }
+        } else {
+            crate::clipboard::mark_consumed();
+            None
+        };
         let launcher_hwnd = crate::window_by_title("WebTools Launcher Replica");
         if launcher_hwnd == 0 {
             let _ = visual::arm_surface_window_show_hook();
@@ -876,15 +1415,14 @@ impl NativeApp {
             }
             return false;
         }
-        self.begin_manager_session();
-        if self.launcher.get_expanded() {
-            self.ensure_manager();
-        }
         let launcher_hwnd = crate::window_by_title("WebTools Launcher Replica");
         if launcher_hwnd != 0 && !visual::disable_window_transitions(launcher_hwnd) {
             eprintln!("app: Launcher window preparation failed hwnd=0x{launcher_hwnd:x}");
         }
         visual::place_launcher_now();
+        if let Some(payload) = pending_capsule {
+            self.apply_clipboard_capsule(payload);
+        }
         let active = visual::focus_launcher_window(launcher_hwnd);
         if active {
             self.launcher.invoke_focus_input();
@@ -941,6 +1479,9 @@ impl NativeApp {
         active
     }
     fn capture(&self) {
+        self.capture_with_source(false);
+    }
+    fn capture_with_source(&self, from_mouse: bool) {
         if !self.panel_settings.borrow().enabled() {
             return;
         }
@@ -954,14 +1495,46 @@ impl NativeApp {
             return;
         }
         let panel_anchor = visual::cursor_position();
-        let foreground = visual::current_foreground();
-        let foreground = if foreground == crate::window_by_title("WebTools Launcher Replica") {
-            self.external.get().window
+        let raw_foreground = visual::current_foreground();
+        let original_foreground =
+            if raw_foreground == crate::window_by_title("WebTools Launcher Replica") {
+                self.external.get().window
+            } else {
+                raw_foreground
+            };
+        let point_window = if from_mouse {
+            visual::work_window_at(panel_anchor)
         } else {
-            foreground
+            None
         };
-        if let Some(origin) = crate::paste_target::PasteTarget::capture(foreground) { self.external.set(origin); }
-        self.hide_preserving_manager_session();
+        let (foreground, window_info) = match point_window {
+            Some(info) if visual::is_capturable_point_window(&info) => {
+                if info.hwnd != original_foreground
+                    && !visual::is_desktop_window_class(&info.class_name)
+                {
+                    self.hide_preserving_manager_session();
+                    if visual::focus_window_for_capture(info.hwnd) {
+                        (info.hwnd, Some(info))
+                    } else {
+                        (
+                            original_foreground,
+                            visual::window_info(original_foreground),
+                        )
+                    }
+                } else {
+                    self.hide_preserving_manager_session();
+                    (info.hwnd, Some(info))
+                }
+            }
+            _ => {
+                self.hide_preserving_manager_session();
+                (
+                    original_foreground,
+                    visual::window_info(original_foreground),
+                )
+            }
+        };
+        self.capture_external_target(foreground);
         visual::restore_foreground(foreground);
         let generation = self.state.borrow_mut().capture();
         native_input::observe_capture(true);
@@ -972,7 +1545,7 @@ impl NativeApp {
             self.hide();
             return;
         }
-        let panel = match PanelController::new(
+        let mut panel = match PanelController::new(
             String::new(),
             None,
             &self.rows.borrow(),
@@ -986,10 +1559,17 @@ impl NativeApp {
                 return;
             }
         };
-        panel
-            .ui
-            .global::<crate::HostTheme>()
-            .set_light(self.launcher.global::<crate::HostTheme>().get_light());
+        let (_, engine_name, _, _) = visual::resolve_web_engine(
+            &self.settings.borrow(),
+            self.selected_web_engine.borrow().as_deref(),
+        );
+        panel.set_search_engine_name(engine_name);
+        // 先以九宫格（board）模式 0ms 即时展示，后台异步捕获若命中文本/文件/图像再无缝切换为上下文卡片；
+        // 无选中内容时避免先显示空白捕获占位并苦等 250~400ms。
+        let launcher_theme = self.launcher.global::<crate::HostTheme>();
+        let panel_theme = panel.ui.global::<crate::HostTheme>();
+        panel_theme.set_light(launcher_theme.get_light());
+        panel_theme.set_fluenzy(launcher_theme.get_fluenzy());
         let panel_hwnd = crate::window_by_title("WebTools Super Panel");
         if panel_hwnd == 0 {
             let _ = visual::arm_surface_window_show_hook();
@@ -1044,18 +1624,33 @@ impl NativeApp {
                 let _ = events.send(AppEvent::CaptureAborted(generation));
                 return;
             }
-            // Diagnostic fixture bypasses foreign application input entirely.
-            let (text, context) = if let Some(text) = fixture.as_ref() {
-                (text.clone(), None)
+            // 诊断桩跳过外部应用键鼠输入捕获
+            let (text, context, captured_image) = if let Some(text) = fixture.as_ref() {
+                (text.clone(), None, None)
             } else {
-                let shell = crate::shell_context::capture();
+                let shell = crate::shell_context::capture_from(
+                    windows::Win32::Foundation::HWND(foreground as *mut _),
+                );
                 if shell.is_some() {
-                    (String::new(), shell)
+                    (String::new(), shell, None)
                 } else {
-                    (
-                        visual::capture_selection_while(current).unwrap_or_default(),
-                        None,
-                    )
+                    match visual::capture_selection_payload_while(current) {
+                        Some(visual::CapturedSelection::Text(text)) => (text, None, None),
+                        Some(visual::CapturedSelection::Image(image)) => {
+                            (String::new(), None, Some(image))
+                        }
+                        Some(visual::CapturedSelection::Files(paths)) => (
+                            String::new(),
+                            Some(ShellContext {
+                                kind: crate::shell_context::ShellKind::Files,
+                                folder_path: String::new(),
+                                folder_name: String::new(),
+                                items: paths,
+                            }),
+                            None,
+                        ),
+                        None => (String::new(), None, None),
+                    }
                 }
             };
             if !current() {
@@ -1065,10 +1660,11 @@ impl NativeApp {
             if timing() {
                 if let Some(at) = *TRIGGER_AT.lock().unwrap() {
                     eprintln!(
-                        "timing: capture={:?} text={} shell={}",
+                        "timing: capture={:?} text={} shell={} image={}",
                         at.elapsed(),
                         text.chars().count() > 0,
-                        context.is_some()
+                        context.is_some(),
+                        captured_image.is_some()
                     );
                 }
             }
@@ -1076,12 +1672,12 @@ impl NativeApp {
                 generation,
                 text,
                 context,
+                captured_image,
+                window_info,
                 foreground,
                 anchor: panel_anchor,
             });
         }));
-        self.begin_manager_session();
-        self.ensure_manager();
         eprintln!("app: surface=panel pid={} hwnd={hwnd}", std::process::id());
     }
     fn present(
@@ -1089,6 +1685,8 @@ impl NativeApp {
         generation: u64,
         text: String,
         context: Option<ShellContext>,
+        captured_image: Option<crate::clipboard::CapturedImage>,
+        window_info: Option<crate::visual::WorkWindowInfo>,
         foreground: isize,
         anchor: Option<(i32, i32)>,
     ) {
@@ -1104,10 +1702,13 @@ impl NativeApp {
         if !self.state.borrow_mut().present(generation) {
             return;
         }
+        if captured_image.is_some() {
+            // 同步消费剪贴板新鲜度，避免面板刚捕获的贴图在随后呼出搜索框时重复弹出胶囊
+            crate::clipboard::mark_consumed();
+        }
         let preview_text = text.clone();
-        // WPF starts automatic translation only for a text-selection surface.
-        // Do not reuse text captured alongside an Explorer file/folder context.
-        let selected_text_context = context.is_none();
+        // 仅纯文本选区触发翻译预览；避免图像/文件上下文误触发
+        let selected_text_context = context.is_none() && captured_image.is_none();
         native_input::observe_capture(false);
         let mut panel_slot = self.panel.borrow_mut();
         let Some(panel) = panel_slot.as_mut() else {
@@ -1115,7 +1716,26 @@ impl NativeApp {
             self.hide();
             return;
         };
-        panel.set_context(text, context, &self.rows.borrow());
+        let empty_capture =
+            text.trim().is_empty() && context.is_none() && captured_image.is_none();
+        if empty_capture && panel.ui.get_mode() != "capturing" {
+            // 面板已以九宫格模式 0ms 展示且本次未捕获到选区，保持界面纹丝不动，避免闪烁或打断鼠标操作
+            drop(panel_slot);
+            *self.last_preview_text.borrow_mut() = String::new();
+            return;
+        }
+        let (_, engine_name, _, _) = visual::resolve_web_engine(
+            &self.settings.borrow(),
+            self.selected_web_engine.borrow().as_deref(),
+        );
+        panel.set_search_engine_name(engine_name);
+        panel.set_context(
+            text,
+            context,
+            captured_image,
+            window_info,
+            &self.rows.borrow(),
+        );
         let hwnd = crate::window_by_title("WebTools Super Panel");
         if timing() {
             if let Some(at) = *TRIGGER_AT.lock().unwrap() {
@@ -1123,6 +1743,8 @@ impl NativeApp {
             }
         }
         visual::prepare_panel(&panel.ui, anchor);
+        panel.ui.window().request_redraw();
+        visual::invalidate_window(hwnd);
         let weak = panel.ui.as_weak();
         slint::Timer::single_shot(Duration::from_millis(40), move || {
             if let Some(panel) = weak.upgrade() {
@@ -1132,6 +1754,8 @@ impl NativeApp {
                         visual::disable_window_transitions(hwnd);
                     }
                     visual::prepare_panel(&panel, anchor);
+                    panel.window().request_redraw();
+                    visual::invalidate_window(hwnd);
                     native_input::observe_panel(hwnd);
                     eprintln!("app: panel-mapped hwnd={hwnd}");
                     if visual::current_foreground() == hwnd {
@@ -1142,7 +1766,10 @@ impl NativeApp {
         });
         drop(panel_slot);
         if selected_text_context {
+            *self.last_preview_text.borrow_mut() = preview_text.clone();
             self.start_translation_preview(&preview_text);
+        } else {
+            self.last_preview_text.borrow_mut().clear();
         }
         eprintln!("app: panel-context-ready hwnd={hwnd}");
     }
@@ -1194,10 +1821,11 @@ impl NativeApp {
         let manager_profile=if args.iter().any(|arg|arg=="--phase4g-manager-test") {
             webtools_ipc::mcp_store::mcp_profile_path(&mcp_root)
         } else { mcp_root.clone() };
-        let runtime = HostRuntime::start(
+        let runtime = HostRuntime::start_with_grace(
             exe,
             args,
             Duration::from_secs(self.config.idle_trim_seconds.unwrap_or(30)),
+            self.config.manager_grace_period(),
             events,
             self.ownership.clone(),
             self.launcher_state.clone(),
@@ -1238,6 +1866,7 @@ impl NativeApp {
                     if temporary_session.is_some() {
                         self.end_manager_session();
                     }
+                    self.launcher.set_status_is_error(true);
                     self.launcher.set_status("管理端未就绪".into());
                     false
                 }
@@ -1246,6 +1875,7 @@ impl NativeApp {
             if temporary_session.is_some() {
                 self.end_manager_session();
             }
+            self.launcher.set_status_is_error(true);
             self.launcher.set_status("管理端未就绪".into());
             false
         }
@@ -1271,9 +1901,13 @@ impl NativeApp {
                 source,
             }));
             match source {
-                Surface::Launcher => self.launcher.set_status("正在打开窗口…".into()),
+                Surface::Launcher => {
+                    self.launcher.set_status_is_error(false);
+                    self.launcher.set_status("正在打开窗口…".into());
+                }
                 Surface::Panel => {
                     if let Some(panel) = self.panel.borrow().as_ref() {
+                        panel.ui.set_status_is_error(false);
                         panel.ui.set_status_text("正在打开窗口…".into());
                     }
                 }
@@ -1296,9 +1930,13 @@ impl NativeApp {
             }
             self.end_manager_session();
             match source {
-                Surface::Launcher => self.launcher.set_status("管理端未就绪".into()),
+                Surface::Launcher => {
+                    self.launcher.set_status_is_error(true);
+                    self.launcher.set_status("管理端未就绪".into());
+                }
                 Surface::Panel => {
                     if let Some(panel) = self.panel.borrow().as_ref() {
+                        panel.ui.set_status_is_error(true);
                         panel.ui.set_status_text("管理端未就绪".into());
                     }
                 }
@@ -1335,11 +1973,14 @@ impl NativeApp {
                 self.launcher.set_plugin_loading(false);
             }
             match pending.source {
-                Surface::Launcher => self
-                    .launcher
-                    .set_status("插件窗口交接失败，请重试。".into()),
+                Surface::Launcher => {
+                    self.launcher.set_status_is_error(true);
+                    self.launcher
+                        .set_status("插件窗口交接失败，请重试。".into());
+                }
                 Surface::Panel => {
                     if let Some(panel) = self.panel.borrow().as_ref() {
+                        panel.ui.set_status_is_error(true);
                         panel
                             .ui
                             .set_status_text("插件窗口交接失败，请重试。".into());
@@ -1379,7 +2020,7 @@ impl NativeApp {
         }
         // The pipe roundtrip may change foreground. Capture the input control
         // while the user is still in the originating application.
-        let origin = crate::paste_target::PasteTarget::capture(visual::current_foreground());
+        let origin = self.capture_external_target(visual::current_foreground());
         self.pending_launcher_origin.set(origin);
         let sent = self.runtime.borrow().as_ref().is_some_and(|runtime| {
             if !runtime.is_connected() {
@@ -1462,13 +2103,16 @@ impl NativeApp {
             cancellable: true,
         }));
         if let Some(panel) = self.panel.borrow().as_ref() {
-            panel.ui.set_result_source("翻译预览".into());
-            panel.ui.set_result_body("正在翻译…".into());
+            panel.ui.set_result_error(false);
+            panel.ui.set_result_cancelled(false);
+            panel.ui.set_result_copied(false);
+            panel.ui.set_result_source("自动翻译 · 请求中".into());
+            panel.ui.set_result_body("正在获取译文预览…".into());
             panel.ui.set_result_cancel_visible(true);
             panel.ui.set_result_visible(true);
         }
         let command = HostCommand::preview_translation(text.to_string(), request_id);
-        self.ensure_manager();
+        self.prewarm_manager_if_needed();
         let sent = self
             .runtime
             .borrow()
@@ -1477,10 +2121,135 @@ impl NativeApp {
         if !sent {
             self.panel_result.borrow_mut().take();
             if let Some(panel) = self.panel.borrow().as_ref() {
-                panel.close_result();
+                panel.ui.set_result_cancel_visible(false);
+                panel.ui.set_result_error(true);
                 panel
                     .ui
-                    .set_notice("翻译预览暂不可用，请重新唤出面板。".into());
+                    .set_result_body("翻译预览暂不可用，请重试或点击下方翻译按钮进入独立窗口。".into());
+            }
+        }
+    }
+    fn invoke_panel_action(&self, i: i32, is_board: bool) {
+        self.cancel_pending_capture_after_interaction();
+        let action = self
+            .panel
+            .borrow()
+            .as_ref()
+            .and_then(|p| p.action(i, is_board));
+        if let Some((plugin, feature, selection)) = action {
+            if plugin == "webtools.host" {
+                let opened = match feature.as_str() {
+                    "search-selected-text" => {
+                        let text = selection
+                            .as_ref()
+                            .filter(|selection| {
+                                selection.kind == webtools_ipc::projection::ContextKind::Text
+                            })
+                            .and_then(|selection| selection.text.as_deref())
+                            .unwrap_or_default();
+                        let (_, _, template, _) = visual::resolve_web_engine(
+                            &self.settings.borrow(),
+                            self.selected_web_engine.borrow().as_deref(),
+                        );
+                        !text.is_empty() && crate::shell::open_search_template(&template, text)
+                    }
+                    "open-selected-link" => selection
+                        .as_ref()
+                        .filter(|selection| {
+                            selection.kind == webtools_ipc::projection::ContextKind::Text
+                        })
+                        .and_then(|selection| selection.text.as_deref())
+                        .is_some_and(|text| crate::shell::open_url(text.trim())),
+                    "open-captured-image" => selection
+                        .as_ref()
+                        .and_then(|selection| selection.items.first())
+                        .map(|(_, path)| path.as_str())
+                        .is_some_and(crate::shell::open_file),
+                    "save-captured-image" => selection
+                        .as_ref()
+                        .and_then(|selection| selection.items.first())
+                        .map(|(_, path)| path.as_str())
+                        .and_then(crate::clipboard::save_captured_image_to_desktop)
+                        .is_some_and(|saved| {
+                            let saved_str = saved.to_string_lossy();
+                            crate::shell::show_file_in_folder(&saved_str, false)
+                        }),
+                    "reveal-captured-image" => selection
+                        .as_ref()
+                        .and_then(|selection| selection.items.first())
+                        .map(|(_, path)| path.as_str())
+                        .is_some_and(|path| crate::shell::show_file_in_folder(path, false)),
+                    "open-explorer-terminal" | "open-explorer-cmd" | "open-explorer-powershell" => {
+                        let folder = selection
+                            .as_ref()
+                            .and_then(|selection| selection.items.first())
+                            .map(|(_, path)| path.as_str())
+                            .unwrap_or_default();
+                        if folder.is_empty() {
+                            false
+                        } else {
+                            match feature.as_str() {
+                                "open-explorer-terminal" => crate::shell::open_terminal(folder),
+                                "open-explorer-cmd" => crate::shell::open_cmd(folder),
+                                "open-explorer-powershell" => crate::shell::open_powershell(folder),
+                                _ => false,
+                            }
+                        }
+                    }
+                    _ => false,
+                };
+                if opened {
+                    self.hide();
+                } else if let Some(panel) = self.panel.borrow().as_ref() {
+                    panel.ui.set_status_is_error(true);
+                    panel.ui.set_status_text("无法打开所选内容。".into());
+                }
+            } else if plugin == "webtools.translation" && feature == "translate-text" {
+                let selected_text = selection
+                    .as_ref()
+                    .filter(|selection| {
+                        selection.kind == webtools_ipc::projection::ContextKind::Text
+                    })
+                    .and_then(|selection| selection.text.clone());
+                self.cancel_panel_result();
+                let command = selected_text.map_or_else(
+                    || HostCommand::invoke(plugin, feature, selection),
+                    |text| HostCommand::translation(text, "super-panel"),
+                );
+                self.open_manager_target(command);
+            } else if let Some(selection) = selection {
+                let command_feature = self.is_command_feature(&plugin, &feature);
+                if selection.kind == webtools_ipc::projection::ContextKind::Text && command_feature {
+                    let request_id = webtools_ipc::new_request_id();
+                    self.cancel_panel_result();
+                    self.panel_result.replace(Some(PanelResultBinding {
+                        request_id: request_id.clone(),
+                        plugin: plugin.clone(),
+                        feature: feature.clone(),
+                        cancellable: true,
+                    }));
+                    self.command(HostCommand::invoke_with_request_id(
+                        plugin,
+                        feature,
+                        Some(selection),
+                        request_id,
+                    ));
+                } else {
+                    let command = HostCommand::invoke(plugin, feature, Some(selection));
+                    if command_feature {
+                        self.command(command);
+                    } else {
+                        self.open_manager_target(command);
+                    }
+                }
+            } else {
+                let command_feature = self.is_command_feature(&plugin, &feature);
+                let command = HostCommand::invoke(plugin, feature, None);
+                if command_feature {
+                    self.command(command);
+                } else {
+                    self.open_manager_target(command);
+                }
             }
         }
     }
@@ -1532,17 +2301,43 @@ impl NativeApp {
                 self.show_launcher();
             }
             AppEvent::ToggleLauncher => self.toggle_launcher_or_temporary_window(),
-            AppEvent::TogglePanel => self.capture(),
+            AppEvent::TogglePanel => self.capture_with_source(false),
             AppEvent::InvokePluginFeature { plugin_id, feature_id, auto_copy } => {
                 let foreground = visual::current_foreground();
-                if let Some(origin) = crate::paste_target::PasteTarget::capture(foreground) { self.external.set(origin); }
+                self.capture_external_target(foreground);
                 if auto_copy {
                     let events = self.events.clone();
                     self.workers.borrow_mut().push(std::thread::spawn(move || {
                         let current = || visual::current_foreground() == foreground;
                         let shell = if current() { crate::shell_context::capture_from(windows::Win32::Foundation::HWND(foreground as *mut _)) } else { None };
-                        let text = if shell.is_none() && current() { visual::capture_selection_while(current).unwrap_or_default() } else { String::new() };
-                        let selection = if current() { crate::panel_model::selection_for(&shell, &text) } else { None };
+                        let (text, captured_image, files_ctx) = if shell.is_none() && current() {
+                            match visual::capture_selection_payload_while(current) {
+                                Some(visual::CapturedSelection::Text(text)) => (text, None, None),
+                                Some(visual::CapturedSelection::Image(image)) => (String::new(), Some(image), None),
+                                Some(visual::CapturedSelection::Files(paths)) => (
+                                    String::new(),
+                                    None,
+                                    Some(ShellContext {
+                                        kind: crate::shell_context::ShellKind::Files,
+                                        folder_path: String::new(),
+                                        folder_name: String::new(),
+                                        items: paths,
+                                    }),
+                                ),
+                                None => (String::new(), None, None),
+                            }
+                        } else {
+                            (String::new(), None, None)
+                        };
+                        let selection = if current() {
+                            crate::panel_model::selection_for(
+                                &shell.or(files_ctx),
+                                &text,
+                                captured_image.as_ref(),
+                            )
+                        } else {
+                            None
+                        };
                         let _ = events.send(AppEvent::PluginFeatureCaptured { plugin_id, feature_id, selection });
                     }));
                 } else {
@@ -1559,12 +2354,12 @@ impl NativeApp {
             }
             AppEvent::MousePanel(version) => {
                 if version == native_input::panel_version() {
-                    self.capture();
+                    self.capture_with_source(true);
                 }
             }
             AppEvent::TrayPanel => {
                 if self.panel_settings.borrow().enabled() {
-                    self.capture();
+                    self.capture_with_source(false);
                 } else {
                     self.command(HostCommand::open_page("settings"));
                 }
@@ -1573,7 +2368,7 @@ impl NativeApp {
             AppEvent::AppCatalogReady => {
                 let query = self.launcher.get_query();
                 if !query.is_empty() && !self.launcher.get_file_search_mode() {
-                    self.query(&query);
+                    self.query_preserving_selection(&query);
                 }
             }
             AppEvent::Dismiss => self.hide(),
@@ -1587,137 +2382,88 @@ impl NativeApp {
                 generation,
                 text,
                 context,
+                captured_image,
+                window_info,
                 foreground,
                 anchor,
-            } => self.present(generation, text, context, foreground, anchor),
+            } => self.present(
+                generation,
+                text,
+                context,
+                captured_image,
+                window_info,
+                foreground,
+                anchor,
+            ),
             AppEvent::CaptureAborted(generation) => {
                 let cancelled = self.state.borrow_mut().cancel(generation);
                 if cancelled {
                     self.hide();
                 }
             }
-            AppEvent::Action(i) | AppEvent::Board(i) => {
-                self.cancel_pending_capture_after_interaction();
-                let is_board = self
+            AppEvent::PanelHover {
+                index,
+                board,
+                active,
+            } => {
+                let needs_electron = active
+                    && self
+                        .panel
+                        .borrow()
+                        .as_ref()
+                        .is_some_and(|panel| panel.should_allow_hover_prewarm(index, board));
+                self.schedule_hover_prewarm(needs_electron);
+            }
+            AppEvent::PanelPrewarmNow { index, board } => {
+                if self
                     .panel
                     .borrow()
                     .as_ref()
-                    .is_some_and(|p| p.ui.get_mode() == "board");
-                let action = self
-                    .panel
-                    .borrow()
-                    .as_ref()
-                    .and_then(|p| p.action(i, is_board));
-                if let Some((plugin, feature, selection)) = action {
-                    if plugin == "webtools.host"
-                        && selection.as_ref().is_some_and(|selection| {
-                            selection.kind == webtools_ipc::projection::ContextKind::Text
-                        })
-                    {
-                        let text = selection
-                            .as_ref()
-                            .and_then(|selection| selection.text.as_deref())
-                            .unwrap_or_default();
-                        let opened = match feature.as_str() {
-                            "search-selected-text" => {
-                                let settings = self.settings.borrow();
-                                let engine_id = settings["defaultSearchEngineId"]
-                                    .as_str()
-                                    .unwrap_or("google");
-                                let template = settings["searchEngines"]
-                                    .as_array()
-                                    .and_then(|engines| {
-                                        engines.iter().find(|engine| {
-                                            engine["id"] == engine_id && engine["enabled"] == true
-                                        })
-                                    })
-                                    .or_else(|| {
-                                        settings["searchEngines"].as_array().and_then(|engines| {
-                                            engines.iter().find(|engine| engine["enabled"] == true)
-                                        })
-                                    })
-                                    .and_then(|engine| engine["template"].as_str())
-                                    .unwrap_or("https://www.google.com/search?q=%s");
-                                crate::shell::open_search_template(template, text)
-                            }
-                            "open-selected-link" => crate::shell::open_url(text.trim()),
-                            _ => false,
-                        };
-                        if opened {
-                            self.hide();
-                        } else if let Some(panel) = self.panel.borrow().as_ref() {
-                            panel.ui.set_status_text("无法打开所选内容。".into());
-                        }
-                    } else if plugin == "webtools.translation" && feature == "translate-text" {
-                        let selected_text = selection
-                            .as_ref()
-                            .filter(|selection| {
-                                selection.kind == webtools_ipc::projection::ContextKind::Text
-                            })
-                            .and_then(|selection| selection.text.clone());
-                        self.cancel_panel_result();
-                        let command = selected_text.map_or_else(
-                            || HostCommand::invoke(plugin, feature, selection),
-                            |text| HostCommand::translation(text, "super-panel"),
-                        );
-                        self.open_manager_target(command);
-                    } else if let Some(selection) = selection {
-                        let command_feature = self.is_command_feature(&plugin, &feature);
-                        if selection.kind == webtools_ipc::projection::ContextKind::Text
-                            && command_feature
-                        {
-                            let request_id = webtools_ipc::new_request_id();
-                            self.cancel_panel_result();
-                            self.panel_result.replace(Some(PanelResultBinding {
-                                request_id: request_id.clone(),
-                                plugin: plugin.clone(),
-                                feature: feature.clone(),
-                                cancellable: true,
-                            }));
-                            self.command(HostCommand::invoke_with_request_id(
-                                plugin,
-                                feature,
-                                Some(selection),
-                                request_id,
-                            ));
-                        } else {
-                            let command = HostCommand::invoke(plugin, feature, Some(selection));
-                            if command_feature {
-                                self.command(command);
-                            } else {
-                                self.open_manager_target(command);
-                            }
-                        }
-                    } else {
-                        let command_feature = self.is_command_feature(&plugin, &feature);
-                        let command = HostCommand::invoke(plugin, feature, None);
-                        if command_feature {
-                            self.command(command);
-                        } else {
-                            self.open_manager_target(command);
-                        }
-                    }
+                    .is_some_and(|panel| panel.should_allow_hover_prewarm(index, board))
+                {
+                    self.cancel_hover_prewarm();
+                    self.prewarm_manager_if_needed();
                 }
             }
+            AppEvent::TogglePanelExplorerBoard => {
+                self.cancel_hover_prewarm();
+                self.cancel_pending_capture_after_interaction();
+                if let Some(panel) = self.panel.borrow_mut().as_mut() {
+                    panel.toggle_explorer_board(&self.rows.borrow());
+                }
+            }
+            AppEvent::HoverPrewarmDue(generation) => {
+                if self.hover_prewarm_generation.get() == generation
+                    && self.state.borrow().active != Surface::Hidden
+                {
+                    self.prewarm_manager_if_needed();
+                }
+            }
+            AppEvent::Action(i) => self.invoke_panel_action(i, false),
+            AppEvent::Board(i) => self.invoke_panel_action(i, true),
             AppEvent::Page(delta) => {
+                self.cancel_hover_prewarm();
                 self.cancel_pending_capture_after_interaction();
                 if let Some(p) = self.panel.borrow_mut().as_mut() {
                     p.page(delta, &self.rows.borrow());
                 }
             }
             AppEvent::BoardContextAction(index, action) => {
+                self.cancel_hover_prewarm();
                 self.cancel_pending_capture_after_interaction();
                 if let Some(panel) = self.panel.borrow_mut().as_mut() {
                     panel.board_context_action(index, action, &self.rows.borrow());
                 }
             }
             AppEvent::BoardReorder(from, to) => {
+                self.cancel_hover_prewarm();
                 self.cancel_pending_capture_after_interaction();
                 if let Some(panel) = self.panel.borrow_mut().as_mut() {
                     panel.reorder_board(from, to, &self.rows.borrow());
                 }
             }
             AppEvent::Add => {
+                self.cancel_hover_prewarm();
                 self.cancel_pending_capture_after_interaction();
                 if let Some(p) = self.panel.borrow_mut().as_mut() {
                     p.add(&self.rows.borrow());
@@ -1734,6 +2480,29 @@ impl NativeApp {
                     p.close_result();
                 }
                 self.cancel_panel_result();
+            }
+            AppEvent::CopyResult => {
+                if let Some(panel) = self.panel.borrow().as_ref() {
+                    let body = panel.ui.get_result_body();
+                    if !body.is_empty() && crate::clipboard::set_text(body.as_str()) {
+                        panel.ui.set_result_copied(true);
+                    }
+                }
+            }
+            AppEvent::CancelPreview => {
+                self.cancel_panel_result();
+                if let Some(panel) = self.panel.borrow().as_ref() {
+                    panel.ui.set_result_cancel_visible(false);
+                    panel.ui.set_result_error(false);
+                    panel.ui.set_result_cancelled(true);
+                    panel.ui.set_result_visible(true);
+                }
+            }
+            AppEvent::RetryPreview => {
+                let text = self.last_preview_text.borrow().clone();
+                if !text.is_empty() {
+                    self.start_translation_preview(&text);
+                }
             }
             AppEvent::AIConsentDecision(approved) => {
                 let confirmation = self
@@ -1780,8 +2549,15 @@ impl NativeApp {
                         self.file_hits.borrow_mut().clear();
                         self.file_icon_pixels.borrow_mut().clear();
                         self.targets.borrow_mut().clear();
+                        self.launcher.set_file_category_counts(ModelRc::new(VecModel::from(
+                            vec![0; crate::file_search::FileCategory::ALL.len()],
+                        )));
                         self.launcher
                             .set_rows(ModelRc::new(VecModel::from(Vec::<crate::VisualRow>::new())));
+                        self.launcher.set_status_is_error(true);
+                        self.launcher.set_file_retry_visible(true);
+                        self.launcher.set_file_settings_visible(true);
+                        self.launcher.set_file_engine_source("Everything · 启动失败".into());
                         self.launcher.set_status(error.into());
                     }
                 }
@@ -1847,6 +2623,12 @@ impl NativeApp {
                                     let _ = reply.send(target.paste_text(&text));
                                 }));
                             }
+                            webtools_ipc::session::SurfaceRequest::PasteClipboard => {
+                                let target = self.external.get();
+                                self.workers.borrow_mut().push(std::thread::spawn(move || {
+                                    let _ = reply.send(target.paste_current_clipboard());
+                                }));
+                            }
                             webtools_ipc::session::SurfaceRequest::WindowPresented {
                                 request_id,
                                 window_handle,
@@ -1874,16 +2656,16 @@ impl NativeApp {
                         }
                         self.refresh_shortcuts();
                         let query = self.launcher.get_query().to_string();
-                        if !query.is_empty() {
-                            self.query(&query);
+                        if !query.is_empty() && !self.launcher.get_file_search_mode() {
+                            self.query_preserving_selection(&query);
                         }
                     }
                     HostEvent::Websites(websites) => {
                         self.settings.borrow_mut()["websites"] = websites;
                         self.refresh_shortcuts();
                         let query = self.launcher.get_query().to_string();
-                        if !query.is_empty() {
-                            self.query(&query);
+                        if !query.is_empty() && !self.launcher.get_file_search_mode() {
+                            self.query_preserving_selection(&query);
                         }
                     }
                     HostEvent::Result {
@@ -1901,11 +2683,14 @@ impl NativeApp {
                             current.cancellable = false;
                             if let Some(panel) = self.panel.borrow_mut().as_mut() {
                                 panel.clear_confirmation();
+                                panel.ui.set_result_error(false);
+                                panel.ui.set_result_cancelled(false);
+                                panel.ui.set_result_copied(false);
                                 panel.ui.set_result_source(
                                     if plugin == "webtools.translation"
                                         && feature == "translate-text"
                                     {
-                                        "翻译预览".into()
+                                        "自动翻译 · 预览结果".into()
                                     } else {
                                         format!("{plugin} · {feature}").into()
                                     },
@@ -1948,10 +2733,12 @@ impl NativeApp {
                             if self.state.borrow().active == pending.source {
                                 match pending.source {
                                     Surface::Launcher => {
-                                        self.launcher.set_status("窗口未能打开，请重试。".into())
+                                        self.launcher.set_status_is_error(true);
+                                        self.launcher.set_status("窗口未能打开，请重试。".into());
                                     }
                                     Surface::Panel => {
                                         if let Some(panel) = self.panel.borrow().as_ref() {
+                                            panel.ui.set_status_is_error(true);
                                             panel
                                                 .ui
                                                 .set_status_text("窗口未能打开，请重试。".into());
@@ -1976,7 +2763,14 @@ impl NativeApp {
                                 current.cancellable = false;
                                 if let Some(panel) = self.panel.borrow().as_ref() {
                                     panel.ui.set_result_cancel_visible(false);
-                                    panel.ui.set_result_body(format!("翻译预览未完成（{reason}），可打开翻译页面查看服务状态。").into());
+                                    if status == "cancelled" {
+                                        panel.ui.set_result_error(false);
+                                        panel.ui.set_result_cancelled(true);
+                                    } else {
+                                        panel.ui.set_result_cancelled(false);
+                                        panel.ui.set_result_error(true);
+                                        panel.ui.set_result_body(format!("翻译预览未完成（{reason}），可打开翻译页面查看服务状态。").into());
+                                    }
                                 }
                             }
                         }
@@ -2113,6 +2907,7 @@ pub fn run(panel_first: bool) -> Result<(), Box<dyn std::error::Error>> {
         mcp_server: RefCell::new(None),
         ownership: webtools_ipc::HostOwnership::default(),
         active_session: RefCell::new(None),
+        hover_prewarm_generation: Rc::new(Cell::new(0)),
         pending_handoff: RefCell::new(None),
         focus_request_pending: Cell::new(false),
         launcher_focus_pending: Rc::new(Cell::new(false)),
@@ -2134,6 +2929,9 @@ pub fn run(panel_first: bool) -> Result<(), Box<dyn std::error::Error>> {
         file_hits: RefCell::new(Vec::new()),
         file_icon_pixels: RefCell::new(Vec::new()),
         file_category: Cell::new(crate::file_search::FileCategory::All),
+        selected_web_engine: RefCell::new(None),
+        last_preview_text: RefCell::new(String::new()),
+        clipboard_capsule: RefCell::new(None),
     });
     let catalog_events = events.clone();
     let _catalog_watch = crate::catalog_watch::start(move || {

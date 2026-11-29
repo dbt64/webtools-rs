@@ -37,7 +37,9 @@ function applyState(state: PluginWindowChromeState): void {
   root.dataset.pinned = String(state.alwaysOnTop)
   root.dataset.maximized = String(state.maximized)
   root.dataset.theme = /--webtools-color-scheme:\s*dark/.test(state.themeCss) ? 'dark' : 'light'
-  document.querySelector<HTMLButtonElement>('.menu-trigger')!.textContent = state.mode === 'attached' ? '⋮' : '☰'
+  const menuTrigger = document.querySelector<HTMLButtonElement>('.menu-trigger')!
+  menuTrigger.querySelector<SVGElement>('.menu-icon-attached')?.toggleAttribute('hidden', state.mode === 'detached')
+  menuTrigger.querySelector<SVGElement>('.menu-icon-detached')?.toggleAttribute('hidden', state.mode !== 'detached')
   let style = document.querySelector<HTMLStyleElement>('#plugin-window-theme')
   if (!style) { style = document.createElement('style'); style.id = 'plugin-window-theme'; document.head.append(style) }
   style.textContent = state.themeCss

@@ -7,8 +7,7 @@ import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { validatePackageV3ForRuntime } from '../../electron/plugins/package-validator.ts'
 
-const repository = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..')
-const sdkDirectory = path.join(repository, 'plugin-sdk', 'declarative-v1')
+const sdkDirectory = path.dirname(fileURLToPath(import.meta.resolve('webtools-plugin-sdk/package.json')))
 
 function psQuote(value) { return `'${String(value).replaceAll("'", "''")}'` }
 
@@ -69,7 +68,7 @@ test('external author installs the SDK tarball, packs a Node plugin, and Host-va
   await writeFile(path.join(author, 'manifest.json'), JSON.stringify(manifest, null, 2))
   await writeFile(path.join(author, 'package.json'), JSON.stringify({
     name: 'external-node-plugin', version: '1.0.0', private: true, type: 'module', packageManager: 'pnpm@9.15.9',
-    devDependencies: { '@webtools/plugin-sdk': `file:../../sdk artifacts/${tarballName}` },
+    devDependencies: { 'webtools-plugin-sdk': `file:../../sdk artifacts/${tarballName}` },
     dependencies: { '@example/scoped-fixture': 'file:../../fixture-dependencies/scoped' },
   }, null, 2))
   await writeFile(path.join(author, 'web', 'index.html'), '<!doctype html><html><body><main id="app">Node Plugin</main></body></html>\n')
@@ -91,7 +90,7 @@ test('external author installs the SDK tarball, packs a Node plugin, and Host-va
 
   runPnpm(['install', '--offline', '--ignore-scripts'], author)
   runPnpm(['install', '--offline', '--frozen-lockfile', '--ignore-scripts'], author)
-  const installedThemeCss = await readFile(path.join(author, 'node_modules', '@webtools', 'plugin-sdk', 'web', 'theme.css'), 'utf8')
+  const installedThemeCss = await readFile(path.join(author, 'node_modules', 'webtools-plugin-sdk', 'web', 'theme.css'), 'utf8')
   assert.match(installedThemeCss, /--webtools-color-background/u)
   const packed = JSON.parse(runPnpm(['exec', 'webtools-plugin', 'pack', '.', '--out', output, '--host-version', '0.1.0', '--json'], author).trim())
   assert.equal(packed.ok, true)

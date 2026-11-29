@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { validatePackageV3, validatePackageV3ForRuntime } from '../../plugin-sdk/runtime-v3/package-v3.mjs'
+import { validatePackageV3, validatePackageV3ForRuntime } from 'webtools-plugin-sdk/internal/runtime-v3/package-v3.mjs'
 import { zip } from '../../electron/plugins/fixtures.mjs'
 import { isValidatedPluginRuntimeSnapshot, validateIncomingPackage } from '../../electron/plugins/package-validator.ts'
 

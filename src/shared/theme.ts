@@ -1,4 +1,4 @@
-import type { ThemePreference } from './domain'
+import type { ThemePalette, ThemePreference } from './domain'
 
 let activeMediaQuery: MediaQueryList | undefined
 let activeChangeHandler: ((event: MediaQueryListEvent) => void) | undefined
@@ -9,8 +9,20 @@ function setResolvedTheme(theme: 'light' | 'dark'): void {
   root.style.colorScheme = theme
 }
 
-/** Apply a saved theme preference and track system changes only in system mode. */
-export function applyTheme(theme: ThemePreference): void {
+function setResolvedPalette(palette: ThemePalette): void {
+  const root = document.documentElement
+  if (palette === 'fluenzy') {
+    root.dataset.palette = 'fluenzy'
+  } else {
+    delete root.dataset.palette
+  }
+}
+
+/** Apply a saved theme preference and palette, tracking system changes only in system mode. */
+export function applyTheme(theme: ThemePreference, palette?: ThemePalette): void {
+  if (palette !== undefined) {
+    setResolvedPalette(palette)
+  }
   if (activeMediaQuery && activeChangeHandler) {
     activeMediaQuery.removeEventListener('change', activeChangeHandler)
   }

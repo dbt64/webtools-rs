@@ -8,7 +8,7 @@ use std::{
 };
 
 pub fn default_launcher_state() -> Value {
-    json!({"schemaVersion":1,"quickSearchShortcut":"Control+Alt+Space","theme":"dark",
+    json!({"schemaVersion":1,"quickSearchShortcut":"Control+Alt+Space","theme":"dark","palette":"minimal",
         "launcherDisplayMode":"compact","launchOnStartup":false,
         "searchEngines":[
             {"id":"google","name":"Google","template":"https://www.google.com/search?q=%s","enabled":true,"builtIn":true,"order":0},
@@ -98,6 +98,8 @@ pub fn valid_launcher_state(state: &Value) -> bool {
             .as_str()
             .is_some_and(is_valid_hotkey)
         || !matches!(state["theme"].as_str(), Some("light" | "dark" | "system"))
+        || !(state["palette"].is_null()
+            || matches!(state["palette"].as_str(), Some("minimal" | "fluenzy")))
         || !matches!(
             state["launcherDisplayMode"].as_str(),
             Some("compact" | "expanded")
@@ -423,6 +425,7 @@ impl LauncherStateStore {
 const SETTINGS: &[&str] = &[
     "quickSearchShortcut",
     "theme",
+    "palette",
     "launcherDisplayMode",
     "launchOnStartup",
     "searchEngines",

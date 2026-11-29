@@ -1,10 +1,11 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { readFile } from 'node:fs/promises'
-import { ACTION_TYPES_V1, API_MAJOR_V1, BLOCK_TYPES_V1, CAPABILITIES_V1, LIMITS_V1, MANIFEST_VERSION_V1 } from '../../plugin-sdk/declarative-v1/index.mjs'
+import { fileURLToPath } from 'node:url'
+import { ACTION_TYPES_V1, API_MAJOR_V1, BLOCK_TYPES_V1, CAPABILITIES_V1, LIMITS_V1, MANIFEST_VERSION_V1 } from 'webtools-plugin-sdk'
 import { parseManifest } from '../../electron/plugins/manifest.ts'
 
-const root = new URL('../../plugin-sdk/declarative-v1/', import.meta.url)
+const root = new URL('./', import.meta.resolve('webtools-plugin-sdk/package.json'))
 const schema = JSON.parse(await readFile(new URL('manifest.schema.json', root), 'utf8'))
 
 test('published schema is closed and declares only the host v1 authoring surface', () => {

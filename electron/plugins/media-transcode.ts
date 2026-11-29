@@ -3,8 +3,8 @@ import { rename, rm } from 'node:fs/promises'
 import { dirname, join, resolve } from 'node:path'
 import { randomUUID } from 'node:crypto'
 import ffmpeg from 'ffmpeg-static'
-import { BridgeWireError } from '../../plugin-sdk/declarative-v1/web/protocol.mjs'
-import type { MediaTranscode } from '../../plugin-sdk/declarative-v1/web/capability-methods.mjs'
+import { BridgeWireError } from 'webtools-plugin-sdk/internal/web/protocol.mjs'
+import type { MediaTranscode } from 'webtools-plugin-sdk/internal/web/capability-methods.mjs'
 
 /** Write a sibling temporary file; failed/cancelled jobs never replace an existing destination. */
 export async function transcodeMedia(input: MediaTranscode, destination: string, signal: AbortSignal): Promise<{ path: string }> {

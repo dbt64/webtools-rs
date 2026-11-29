@@ -1,5 +1,5 @@
 import type { PluginCapability, PluginJson, PluginManifest, PluginSetting } from '../../src/shared/plugin-contracts.ts'
-import * as canonical from '../../plugin-sdk/declarative-v1/runtime/manifest-v1.mjs'
+import * as canonical from 'webtools-plugin-sdk/internal/runtime/manifest-v1.mjs'
 import { fail } from './errors.ts'
 
 declare const validated: unique symbol

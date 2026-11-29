@@ -1,7 +1,7 @@
 import { contextBridge, ipcRenderer } from 'electron'
 import { appendFileSync, readFileSync, statSync } from 'node:fs'
 import { isAbsolute, join } from 'node:path'
-import { LIMITS_V3 } from '../plugin-sdk/runtime-v3/manifest-v3.mjs'
+import { LIMITS_V3 } from 'webtools-plugin-sdk/internal/runtime-v3/manifest-v3.mjs'
 import { loadNodePluginPreload } from './plugins/node-plugin-preload-bootstrap.ts'
 import { PLUGIN_BRIDGE_CLIENT_ROUTE, PLUGIN_BRIDGE_HOST_ROUTE, PLUGIN_RUNTIME_PRELOAD_ERROR_ROUTE } from './plugins/web-plugin-bridge-routes.ts'
 import { registerWebPluginPreload } from './plugins/web-plugin-preload-registration.ts'

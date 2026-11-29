@@ -6,7 +6,7 @@ import { join } from 'node:path'
 import { PluginManager } from './plugin-manager.ts'
 import { runtimeV3Manifest, runtimeV3Package } from './fixtures.mjs'
 import { WebHostCapabilities } from './web-host-capabilities.ts'
-import { createBridgeConnection } from '../../plugin-sdk/declarative-v1/web/bridge-client.mjs'
+import { createBridgeConnection } from 'webtools-plugin-sdk/internal/web/bridge-client.mjs'
 import { createPluginHandlers } from '../ipc/plugin-handlers.ts'
 import { IPC_CHANNELS } from '../../src/shared/ipc.ts'
 

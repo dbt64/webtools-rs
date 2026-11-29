@@ -256,12 +256,15 @@ fn is_valid_context(context: &Value, source: &str) -> bool {
     let items = object.get("items").filter(|value| !value.is_null());
 
     if kind == "text" {
-        let expected = if source == "launcher" {
-            "launcher-input"
+        let valid_source = if source == "launcher" {
+            matches!(
+                context_source,
+                "launcher-input" | "clipboard" | "selected-text"
+            )
         } else {
-            "selected-text"
+            context_source == "selected-text"
         };
-        if context_source != expected || items.is_some() {
+        if !valid_source || items.is_some() {
             return false;
         }
         let Some(text) = object.get("text").and_then(Value::as_str) else {
@@ -270,7 +273,7 @@ fn is_valid_context(context: &Value, source: &str) -> bool {
         if text.trim().is_empty() {
             return false;
         }
-        let limit = if source == "launcher" {
+        let limit = if context_source == "launcher-input" {
             MAX_TEXT_LAUNCHER
         } else {
             MAX_TEXT_SUPER_PANEL
@@ -281,7 +284,9 @@ fn is_valid_context(context: &Value, source: &str) -> bool {
     if kind != "files" && kind != "directories" {
         return false;
     }
-    if (source != "super-panel" && source != "hotkey") || context_source != "explorer-selection" {
+    if (source != "launcher" && source != "super-panel" && source != "hotkey")
+        || context_source != "explorer-selection"
+    {
         return false;
     }
     if object.get("text").is_some_and(|value| !value.is_null()) {
@@ -426,8 +431,21 @@ mod tests {
     }
 
     #[test]
-    fn rejects_files_context_from_launcher() {
-        let payload = json!({
+    fn launcher_accepts_explorer_selection_and_clipboard_text_but_rejects_unknown_sources() {
+        let valid_files = json!({
+            "requestId": request_id(),
+            "ref": { "pluginId": "org.example.plugin", "featureId": "image" },
+            "source": "launcher",
+            "context": {
+                "type": "files",
+                "source": "explorer-selection",
+                "capturedAtUnixMs": 1u64,
+                "items": [{ "kind": "file", "path": "C:\\a.txt" }],
+            },
+        });
+        assert!(is_valid_feature_invoke(&valid_files));
+
+        let invalid_source = json!({
             "requestId": request_id(),
             "ref": { "pluginId": "webtools.translation", "featureId": "translate-text" },
             "source": "launcher",
@@ -438,7 +456,20 @@ mod tests {
                 "items": [{ "kind": "file", "path": "C:\\a.txt" }],
             },
         });
-        assert!(!is_valid_feature_invoke(&payload));
+        assert!(!is_valid_feature_invoke(&invalid_source));
+
+        let clipboard_text = json!({
+            "requestId": request_id(),
+            "ref": { "pluginId": "org.example.plugin", "featureId": "clip" },
+            "source": "launcher",
+            "context": {
+                "type": "text",
+                "source": "clipboard",
+                "text": "hello",
+                "capturedAtUnixMs": 1u64,
+            },
+        });
+        assert!(is_valid_feature_invoke(&clipboard_text));
     }
 
     #[test]

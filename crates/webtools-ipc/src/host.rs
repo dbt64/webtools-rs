@@ -19,6 +19,8 @@ pub struct HostOptions {
     pub profile: PathBuf,
     pub trace_dir: Option<PathBuf>,
     pub temp_dir: Option<PathBuf>,
+    /// 透传给 Electron 的空闲宽限期（毫秒）；None 表示不覆盖默认立即退出行为。
+    pub idle_grace_ms: Option<u64>,
 }
 
 pub struct HostProcess {
@@ -71,6 +73,11 @@ impl HostProcess {
         }
         if let Some(trace) = &options.trace_dir {
             command.env("WEBTOOLS_STARTUP_TRACE_DIR", trace);
+        }
+        if let Some(grace_ms) = options.idle_grace_ms {
+            command.env("WEBTOOLS_IDLE_GRACE_MS", grace_ms.to_string());
+        } else {
+            command.env_remove("WEBTOOLS_IDLE_GRACE_MS");
         }
         let child = command.spawn()?;
         let job = JobHandle::create_and_assign(&child)?;
@@ -278,5 +285,6 @@ pub fn isolated_options(exe: impl Into<PathBuf>, temp_root: &Path, run_id: &str)
         profile,
         trace_dir: Some(trace),
         temp_dir: Some(temp_root.to_path_buf()),
+        idle_grace_ms: None,
     }
 }

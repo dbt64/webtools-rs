@@ -165,24 +165,35 @@ onBeforeUnmount(() => { pageGeneration.value++; cancelReview() })
 </script>
 
 <template>
-  <section class="content-page declarative-plugin-page">
-    <header class="plugin-page-heading">
-      <div><p class="eyebrow">插件页面</p><h1>{{ pluginName }}</h1><p>{{ visiblePage?.title ?? page.entry.label }}</p></div>
-      <button type="button" class="secondary-button" @click="emit('leave')"><ArrowLeft :size="14" />返回插件管理</button>
+  <section class="content-page declarative-plugin-page sec-stack">
+    <header class="plugin-page-heading flex-row top">
+      <div class="plugin-page-identity row-copy">
+        <img v-if="page.entry.iconDataUrl" :src="page.entry.iconDataUrl" alt="" class="plugin-page-icon" />
+        <div>
+          <div class="plugin-title-line">
+            <h1 class="page-h1">{{ pluginName }}</h1>
+            <span class="pill-tag decl-badge">插件内嵌页</span>
+          </div>
+          <p v-if="visiblePage?.title !== pluginName" class="page-sub">{{ visiblePage?.title ?? page.entry.label }}</p>
+        </div>
+      </div>
+      <div class="row-ctrl">
+        <button type="button" class="secondary-button wt-btn-sec" @click="emit('leave')"><ArrowLeft :size="14" />返回插件管理</button>
+      </div>
     </header>
 
-    <nav v-if="page.pages.length > 1" class="plugin-page-tabs" aria-label="插件页面">
-      <button v-for="pageOption in page.pages" :key="pageOption.id" type="button" :aria-pressed="activePageId === pageOption.id" :class="{ selected: activePageId === pageOption.id }" @click="goPage(pageOption)">{{ pageOption.title }}</button>
+    <nav v-if="page.pages.length > 1" class="plugin-page-tabs pd-nav-bar" aria-label="插件页面">
+      <button v-for="pageOption in page.pages" :key="pageOption.id" type="button" class="pd-nav-tab" :aria-pressed="activePageId === pageOption.id" :class="{ 'is-active': activePageId === pageOption.id, selected: activePageId === pageOption.id }" @click="goPage(pageOption)">{{ pageOption.title }}</button>
     </nav>
 
-    <article v-if="visiblePage" class="declarative-plugin-content">
+    <article v-if="visiblePage" class="declarative-plugin-content wt-card">
       <template v-for="(block, index) in visiblePage.blocks" :key="`${visiblePage.id}-${index}`">
         <h2 v-if="block.type === 'heading'" class="plugin-block-heading">{{ block.text }}</h2>
         <p v-else-if="block.type === 'paragraph'" class="plugin-block-paragraph">{{ block.text }}</p>
         <hr v-else-if="block.type === 'divider'" class="plugin-block-divider" />
         <PluginSettingEditor v-else-if="block.type === 'text-input' || block.type === 'select' || block.type === 'checkbox'" :setting="settingFor(block.settingKey)!" :value="displayedValue(block.settingKey)" :error="fieldErrors[block.settingKey]" :busy="busyAction === actionForSetting(block.settingKey)?.id" :can-save="Boolean(actionForSetting(block.settingKey))" :id-suffix="`${visiblePage.id}-${index}`" @update:value="updateValue(settingFor(block.settingKey)!, $event)" @save="saveSetting(settingFor(block.settingKey)!)" />
         <div v-else-if="block.type === 'button'" class="plugin-action-block">
-          <button type="button" class="secondary-button" :disabled="Boolean(busyAction) || Boolean(aiReview) || Boolean(actionInput)" @click="beginAction(block.actionId)">
+          <button type="button" class="secondary-button wt-btn-sec" :disabled="Boolean(busyAction) || Boolean(aiReview) || Boolean(actionInput)" @click="beginAction(block.actionId)">
             <LoaderCircle v-if="busyAction === block.actionId" :size="14" class="plugin-action-spin" /><Send v-else :size="14" />{{ busyAction === block.actionId ? '正在执行…' : block.label }}
           </button>
         </div>
@@ -190,15 +201,28 @@ onBeforeUnmount(() => { pageGeneration.value++; cancelReview() })
     </article>
 
     <section v-if="additionalSettings.length" class="plugin-settings-editor" aria-labelledby="plugin-settings-title">
-      <div><h2 id="plugin-settings-title">插件设置</h2><p>保存前会按插件声明检查类型和值的范围。</p></div>
-      <PluginSettingEditor v-for="setting in additionalSettings" :key="setting.key" :setting="setting" :value="displayedValue(setting.key)" :error="fieldErrors[setting.key]" :busy="busyAction === actionForSetting(setting.key)?.id" :can-save="Boolean(actionForSetting(setting.key))" id-suffix="extra" @update:value="updateValue(setting, $event)" @save="saveSetting(setting)" />
+      <div class="page-head">
+        <h2 id="plugin-settings-title" class="sec-h2">插件设置</h2>
+        <p class="sec-sub">保存前会按插件声明检查类型和值的范围。</p>
+      </div>
+      <div class="pd-panel">
+        <PluginSettingEditor v-for="setting in additionalSettings" :key="setting.key" :setting="setting" :value="displayedValue(setting.key)" :error="fieldErrors[setting.key]" :busy="busyAction === actionForSetting(setting.key)?.id" :can-save="Boolean(actionForSetting(setting.key))" id-suffix="extra" @update:value="updateValue(setting, $event)" @save="saveSetting(setting)" />
+      </div>
     </section>
 
-    <div v-if="actionInput" class="plugin-action-input">
-      <label for="plugin-action-input">{{ actionInput.action.type === 'sharedAI.complete' ? '要发送给共享 AI 的完整内容' : actionInput.action.type === 'clipboard.write' ? '要复制到剪贴板的内容' : '要保存到插件私有数据的内容' }}</label>
-      <textarea id="plugin-action-input" v-model="actionInput.value" rows="5" :maxlength="actionInputLimit" :aria-describedby="actionInput.action.type === 'clipboard.write' ? 'plugin-action-input-limit' : undefined" />
-      <div class="plugin-action-input-footer"><small>{{ actionInput.value.length }} / {{ actionInputLimit.toLocaleString() }}</small><button type="button" class="secondary-button" @click="actionInput = null">取消</button><button type="button" class="primary-button" :disabled="Boolean(busyAction) || actionInput.value.length > actionInputLimit" @click="submitTextAction">{{ actionInput.action.type === 'sharedAI.complete' ? '检查 AI 请求' : '执行操作' }}</button></div>
-      <small v-if="actionInput.action.type === 'clipboard.write'" id="plugin-action-input-limit" class="plugin-action-input-note">宿主确认对话框最多显示 24,000 个字符，因此剪贴板内容限制为 24,000 个字符。</small>
+    <div v-if="actionInput" class="plugin-action-input wt-card">
+      <div class="wt-field">
+        <div class="wt-field-head">
+          <label class="wt-field-label" for="plugin-action-input">{{ actionInput.action.type === 'sharedAI.complete' ? '要发送给共享 AI 的完整内容' : actionInput.action.type === 'clipboard.write' ? '要复制到剪贴板的内容' : '要保存到插件私有数据的内容' }}</label>
+          <span class="wt-field-hint wt-mono">{{ actionInput.value.length }} / {{ actionInputLimit.toLocaleString() }}</span>
+        </div>
+        <textarea id="plugin-action-input" v-model="actionInput.value" class="wt-textarea" rows="5" :maxlength="actionInputLimit" :aria-describedby="actionInput.action.type === 'clipboard.write' ? 'plugin-action-input-limit' : undefined" />
+        <small v-if="actionInput.action.type === 'clipboard.write'" id="plugin-action-input-limit" class="plugin-action-input-note">宿主确认对话框最多显示 24,000 个字符，因此剪贴板内容限制为 24,000 个字符。</small>
+      </div>
+      <div class="plugin-action-input-footer">
+        <button type="button" class="wt-btn-ghost secondary-button" @click="actionInput = null">取消</button>
+        <button type="button" class="primary-button wt-btn-pri" :disabled="Boolean(busyAction) || actionInput.value.length > actionInputLimit" @click="submitTextAction">{{ actionInput.action.type === 'sharedAI.complete' ? '检查 AI 请求' : '执行操作' }}</button>
+      </div>
     </div>
 
     <p v-if="actionMessage" class="plugin-action-result" :class="{ 'is-error': actionMessage.kind === 'error' }" :role="actionMessage.kind === 'error' ? 'alert' : 'status'" aria-live="polite"><CircleAlert v-if="actionMessage.kind === 'error'" :size="15" /><Check v-else :size="15" /><span>{{ actionMessage.text }}</span></p>
@@ -207,33 +231,178 @@ onBeforeUnmount(() => { pageGeneration.value++; cancelReview() })
 </template>
 
 <style scoped>
-.declarative-plugin-page { width: min(920px, 100%); max-width: 920px; align-self: stretch; }
-.plugin-page-heading { display: flex; align-items: flex-start; justify-content: space-between; gap: 14px; margin-bottom: 18px; }
-.plugin-page-heading h1 { margin: 0; overflow-wrap: anywhere; font-size: 22px; }
-.plugin-page-heading p:last-child { margin: 7px 0 0; color: var(--muted); font-size: 10px; }
-.plugin-page-heading .secondary-button { flex: 0 0 auto; }
-.plugin-page-tabs { display: flex; flex-wrap: wrap; gap: 5px; padding-bottom: 11px; margin-bottom: 15px; border-bottom: 1px solid var(--line); }
-.plugin-page-tabs button { padding: 7px 10px; border: 0; border-radius: 7px; color: var(--muted); background: transparent; font: inherit; font-size: 10px; cursor: pointer; }
-.plugin-page-tabs button:hover, .plugin-page-tabs button.selected { color: var(--text); background: var(--hover); }
-.declarative-plugin-content { display: grid; gap: 13px; }
-.plugin-block-heading { margin: 7px 0 0; font-size: 17px; font-weight: 620; }
-.plugin-block-paragraph { margin: 0; color: var(--muted); font-size: 11px; line-height: 1.7; white-space: pre-wrap; overflow-wrap: anywhere; }
-.plugin-block-divider { width: 100%; border: 0; border-top: 1px solid var(--line); }
-.plugin-settings-editor { display: grid; gap: 13px; padding-top: 18px; border-top: 1px solid var(--line); }
-.plugin-settings-editor h2 { margin: 0; font-size: 13px; }
-.plugin-settings-editor p { margin: 4px 0 0; color: var(--muted); font-size: 9px; }
-.plugin-action-block { display: grid; justify-items: start; gap: 9px; }
-.plugin-action-input { display: grid; width: min(620px, 100%); gap: 8px; padding: 12px; border: 1px solid var(--line); border-radius: 9px; background: var(--surface); }
-.plugin-action-input label { font-size: 10px; font-weight: 550; }
-.plugin-action-input textarea { min-height: 100px; resize: vertical; line-height: 1.5; }
-.plugin-action-input-footer { display: flex; align-items: center; justify-content: flex-end; gap: 7px; }
-.plugin-action-input-footer small { margin-right: auto; color: var(--muted); font-size: 9px; }
-.plugin-action-input-note { color: var(--muted); font-size: 9px; line-height: 1.5; }
-.plugin-action-result { display: flex; align-items: flex-start; gap: 8px; padding: 11px; margin: 16px 0 0; border-radius: 8px; color: #82cb9c; background: var(--surface); font-size: 10px; white-space: pre-wrap; overflow-wrap: anywhere; }
-.plugin-action-result span { max-height: 35vh; overflow: auto; }
-.plugin-action-result.is-error { color: #e69b93; }
-.plugin-action-spin { animation: plugin-spin 1.2s linear infinite; }
-@keyframes plugin-spin { to { transform: rotate(360deg); } }
-@media (max-width: 680px) { .plugin-page-heading { flex-direction: column; } }
-@media (prefers-reduced-motion: reduce) { .plugin-action-spin { animation: none; } }
+.declarative-plugin-page {
+  max-width: 780px;
+  gap: 18px;
+}
+
+.plugin-page-identity {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}
+
+.plugin-page-icon {
+  width: 40px;
+  height: 40px;
+  flex-shrink: 0;
+  object-fit: contain;
+  background: var(--bg-subcard);
+  border-radius: 10px;
+  padding: 6px;
+}
+
+.plugin-title-line {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.decl-badge {
+  background: var(--accent-soft);
+  color: var(--accent-text);
+}
+
+.pd-nav-bar {
+  display: flex;
+  align-items: center;
+  gap: 22px;
+  flex-wrap: wrap;
+  border-bottom: 1px solid var(--divider);
+}
+
+.pd-nav-tab {
+  position: relative;
+  height: 36px;
+  padding: 0 2px;
+  border: 0;
+  background: transparent;
+  font-size: 13.5px;
+  font-weight: 500;
+  color: var(--text-secondary);
+  cursor: pointer;
+}
+
+.pd-nav-tab:hover,
+.pd-nav-tab.selected {
+  color: var(--text-primary);
+}
+
+.pd-nav-tab.selected {
+  font-weight: 600;
+}
+
+.pd-nav-tab.selected::after {
+  content: '';
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: -1px;
+  height: 2px;
+  border-radius: 99px;
+  background: var(--accent);
+}
+
+.declarative-plugin-content {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.plugin-block-heading {
+  margin: 4px 0 0;
+  font-size: 15px;
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.plugin-block-paragraph {
+  margin: 0;
+  color: var(--text-secondary);
+  font-size: 13px;
+  line-height: 1.65;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.plugin-block-divider {
+  width: 100%;
+  border: 0;
+  border-top: 1px solid var(--divider);
+}
+
+.plugin-settings-editor {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.plugin-action-block {
+  display: flex;
+  justify-content: flex-start;
+}
+
+.plugin-action-input {
+  background: var(--bg-subcard);
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.plugin-action-input-footer {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+}
+
+.plugin-action-input-note {
+  color: var(--text-secondary);
+  font-size: 12px;
+  line-height: 1.5;
+}
+
+.plugin-action-result {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 12px 14px;
+  margin: 0;
+  border: 1px solid var(--card-border);
+  border-radius: var(--r-ctrl);
+  color: var(--text-primary);
+  background: var(--bg-card);
+  font-size: 13px;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.plugin-action-result span {
+  max-height: 35vh;
+  overflow: auto;
+}
+
+.plugin-action-result.is-error {
+  color: var(--danger);
+  background: rgba(239, 68, 68, 0.09);
+  border-color: rgba(239, 68, 68, 0.28);
+}
+
+.plugin-action-spin {
+  animation: plugin-spin 1.2s linear infinite;
+}
+
+@keyframes plugin-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .plugin-action-spin {
+    animation: none;
+  }
+}
 </style>

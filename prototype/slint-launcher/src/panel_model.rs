@@ -12,17 +12,30 @@ use webtools_ipc::projection::{
 use crate::shell_context::ShellContext;
 
 /// Builds the invocation context for the current surface, or none for the board.
-pub fn selection_for(context: &Option<ShellContext>, text: &str) -> Option<Selection> {
+pub fn selection_for(
+    context: &Option<ShellContext>,
+    text: &str,
+    image: Option<&crate::clipboard::CapturedImage>,
+) -> Option<Selection> {
     if let Some(context) = context {
         if matches!(
             context.kind,
-            crate::shell_context::ShellKind::Explorer
-                | crate::shell_context::ShellKind::DesktopEmpty
+            crate::shell_context::ShellKind::DesktopEmpty
                 | crate::shell_context::ShellKind::TooManyItems
         ) {
-            // These states carry no invokable selection: Explorer's current
-            // directory is display-only; empty/overflow contexts have no items.
+            // Empty/overflow contexts have no invokable selection.
             return None;
+        }
+        if context.kind == crate::shell_context::ShellKind::Explorer {
+            // 资源管理器空白处：复用现有 Directories 上下文契约（0 改动 plugin-sdk）。
+            let folder = context.folder_path.trim();
+            if folder.is_empty() {
+                return None;
+            }
+            return Some(Selection::items(vec![(
+                ContextKind::Directories,
+                folder.to_owned(),
+            )]));
         }
         let items: Vec<(ContextKind, String)> = context
             .items
@@ -43,6 +56,12 @@ pub fn selection_for(context: &Option<ShellContext>, text: &str) -> Option<Selec
             return None;
         }
         return Some(Selection::items(items));
+    }
+    if let Some(img) = image.filter(|img| !img.png_path.trim().is_empty()) {
+        return Some(Selection::items(vec![(
+            ContextKind::Files,
+            img.png_path.clone(),
+        )]));
     }
     let text = text.trim();
     if text.is_empty() {
@@ -155,7 +174,7 @@ mod tests {
     #[test]
     fn text_selection_hides_folder_and_general_features() {
         let rows = rows();
-        let selection = selection_for(&None, "hello");
+        let selection = selection_for(&None, "hello", None);
         assert_eq!(titles(&visible(&rows, selection.as_ref())), vec!["翻译"]);
     }
 
@@ -167,7 +186,82 @@ mod tests {
 
     #[test]
     fn blank_text_has_no_selection() {
-        assert!(selection_for(&None, "   ").is_none());
+        assert!(selection_for(&None, "   ", None).is_none());
+    }
+
+    #[test]
+    fn captured_image_matches_png_file_plugins_only() {
+        let snapshot = json!({
+            "projectionVersion": 2,
+            "hostSessionId": "0f1e2d3c-4b5a-4978-8a9b-0c1d2e3f4a5b",
+            "revision": 1,
+            "generatedAtUnixMs": 1,
+            "features": [
+                {
+                    "ref": { "pluginId": "webtools.translation", "featureId": "translate-text" },
+                    "pluginName": "翻译", "title": "翻译", "commands": [],
+                    "acceptedContexts": [{ "type": "text", "sources": ["selected-text"] }],
+                    "iconToken": "translate", "featureKind": "runtime-v3"
+                },
+                {
+                    "ref": { "pluginId": "dev.webtools.ocr", "featureId": "ocr-image" },
+                    "pluginName": "OCR 文字识别", "title": "识别图片文字", "commands": [],
+                    "acceptedContexts": [{
+                        "type": "files",
+                        "sources": ["explorer-selection"],
+                        "extensions": [".png", ".jpg"],
+                        "maxItems": 1
+                    }],
+                    "iconToken": "sparkles", "featureKind": "runtime-v3"
+                },
+                {
+                    "ref": { "pluginId": "webtools.files", "featureId": "open-folder" },
+                    "pluginName": "文件", "title": "打开文件夹", "commands": [],
+                    "acceptedContexts": [{ "type": "directories", "sources": ["explorer-selection"] }],
+                    "iconToken": "document", "featureKind": "runtime-v3"
+                },
+                {
+                    "ref": { "pluginId": "webtools.core", "featureId": "open-manager" },
+                    "pluginName": "核心", "title": "打开管理端", "commands": [],
+                    "acceptedContexts": [{ "type": "none", "sources": [] }],
+                    "iconToken": "plugin", "featureKind": "built-in"
+                }
+            ]
+        });
+        let rows = parse_projection(&snapshot).unwrap().features;
+        let image = crate::clipboard::CapturedImage {
+            png_path: r"C:\Temp\capture-1.png".into(),
+            width: 320,
+            height: 200,
+            preview_rgba: Vec::new(),
+            preview_width: 0,
+            preview_height: 0,
+            byte_len: 1024,
+        };
+        let selection = selection_for(&None, "", Some(&image));
+        assert_eq!(titles(&visible(&rows, selection.as_ref())), vec!["识别图片文字"]);
+    }
+
+    #[test]
+    fn explorer_blank_context_maps_to_directories_selection() {
+        let rows = rows();
+        let explorer = Some(ShellContext {
+            kind: crate::shell_context::ShellKind::Explorer,
+            items: Vec::new(),
+            folder_name: "Demo".into(),
+            folder_path: r"C:\Work\Demo".into(),
+        });
+        let selection = selection_for(&explorer, "", None);
+        assert!(selection.is_some());
+        assert_eq!(titles(&visible(&rows, selection.as_ref())), vec!["打开文件夹"]);
+
+        let empty_explorer = Some(ShellContext {
+            kind: crate::shell_context::ShellKind::Explorer,
+            items: Vec::new(),
+            folder_name: String::new(),
+            folder_path: "   ".into(),
+        });
+        assert!(selection_for(&empty_explorer, "", None).is_none());
     }
 
     #[test]

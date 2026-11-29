@@ -88,8 +88,8 @@ test('preload dispose clears timers/correlation/subscriptions and stale delivery
 
 
 test('late SDK connection receives the current enter and visibility, with no replay after close', async () => {
-  const { encodeMessage } = await import('../../plugin-sdk/declarative-v1/web/protocol.mjs')
-  const { createBridgeConnection } = await import('../../plugin-sdk/declarative-v1/web/bridge-client.mjs')
+  const { encodeMessage } = await import('webtools-plugin-sdk/internal/web/protocol.mjs')
+  const { createBridgeConnection } = await import('webtools-plugin-sdk/internal/web/bridge-client.mjs')
   const h = harness()
   h.deliver('{"type":"ready","protocolMajor":1,"accepted":true}')
   const event = (phase, entryCount) => h.deliver(encodeMessage({ type: 'event', protocolMajor: 1, event: 'lifecycle.changed',

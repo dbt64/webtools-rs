@@ -13,8 +13,8 @@ import { isWebFeatureAuthority } from './web-feature-authority.ts'
 import { WebHostCapabilities } from './web-host-capabilities.ts'
 import { buildRuntimeCsp, buildRuntimeResourceUrl, createRuntimeOrigin, parseRuntimePackageUrl, selectValidatedWebFeature } from './web-runtime-policy.ts'
 import { resolvePluginWindowTheme } from './plugin-window-theme.ts'
-import { createBridgeConnection } from '../../plugin-sdk/declarative-v1/web/bridge-client.mjs'
-import { encodeMessage } from '../../plugin-sdk/declarative-v1/web/protocol.mjs'
+import { createBridgeConnection } from 'webtools-plugin-sdk/internal/web/bridge-client.mjs'
+import { encodeMessage } from 'webtools-plugin-sdk/internal/web/protocol.mjs'
 
 const source = stripTypeScriptTypes(
   (await readFile(new URL('./web-plugin-runtime.ts', import.meta.url), 'utf8'))
@@ -663,4 +663,68 @@ test('lifecycle is opt-in, replays current state, and distinguishes recall from 
   assert.equal(h.views[1].webContents.sent.some(entry => entry.message.event === 'lifecycle.changed'), false)
   assert.notEqual(h.runtime.status.generation, generation)
   await h.runtime.close()
+})
+
+test('runtime applies pre-configured bounds and hidden state immediately on child view mount without 1x1 layout pass', async () => {
+  const h = harness()
+  const appliedBounds = []
+  const appliedVisible = []
+  const origAddChildView = h.window.contentView.addChildView
+  h.window.getContentSize = () => [960, 680]
+  h.window.contentView.addChildView = view => {
+    const origSetBounds = view.setBounds.bind(view)
+    const origSetVisible = view.setVisible.bind(view)
+    view.setBounds = bounds => { appliedBounds.push(bounds); origSetBounds(bounds) }
+    view.setVisible = visible => { appliedVisible.push(visible); origSetVisible(visible) }
+    origAddChildView(view)
+  }
+  h.runtime.setBounds({ x: 0, y: 42, width: 960, height: 638 })
+  h.runtime.setVisible(false)
+  await h.runtime.open(await runtimeSnapshot(), 'hello')
+  assert.deepEqual({ ...appliedBounds[0] }, { x: 0, y: 42, width: 960, height: 638 })
+  assert.equal(appliedVisible[0], false)
+  await h.runtime.close()
+})
+
+test('unfocusable floating window satisfies foreground gesture when visible with recent mouseDown', async t => {
+  const { PluginManager } = await import('./plugin-manager.ts')
+  const { mkdtemp, rm } = await import('node:fs/promises'); const { tmpdir } = await import('node:os')
+  const root = await mkdtemp(join(tmpdir(), 'webtools-floating-gesture-')); t.after(() => rm(root, { recursive: true, force: true }))
+  let clipboardWriteCount = 0
+  const manager = new PluginManager({ userData: root, hostVersion: '0.1.0', confirm: async () => true, externalOpen: async () => {}, clipboardWrite() {},
+    ai: { complete: async () => ({ text: '' }), getDefaultProviderInfo: async () => ({ providerName: 'test', model: 'test' }) } })
+  await manager.initialize(); t.after(() => manager.close())
+  const base = runtimeV3Manifest(); const grants = ['clipboard.write']
+  const manifest = runtimeV3Manifest({ requestedCapabilities: grants, features: [{ ...base.features[0], requiredCapabilities: grants }] })
+  await manager.install(runtimeV3Package(manifest), manager.session)
+  await manager.setEnabled(manifest.id, true, manager.session)
+  const h = harness(true, true, undefined, () => ({
+    store: manager.store,
+    effects: {
+      confirm: async () => true,
+      hasForegroundGesture: () => false,
+      isAIConfigured: async () => false,
+      completeAI: async () => ({ text: '' }),
+      clipboardWrite: () => { clipboardWriteCount++ },
+    },
+  }))
+  t.after(() => h.runtime.close())
+  h.window.isFocusable = () => false
+  h.window.isVisible = () => true
+  h.window.isFocused = () => false
+  const ticket = await manager.authorizeWebFeature({ pluginId: manifest.id, featureId: 'hello' }, null, a => h.runtime.openAuthority(a, undefined, { windowId: 'floating-1', ownsAuthority: false }).then(() => {}))
+  await ticket.completion
+  const view = h.views[0]
+  view.getBounds = () => ({ x: 0, y: 0, width: 360, height: 585 })
+  const contents = view.webContents
+  contents.isFocused = () => false
+  contents.emit('before-mouse-event', {}, { type: 'mouseDown', x: 10, y: 10 })
+  const replies = []
+  const origSend = contents.send.bind(contents)
+  contents.send = (route, raw) => { origSend(route, raw); replies.push(JSON.parse(raw)) }
+  h.ipcMain.emit(PLUGIN_BRIDGE_CLIENT_ROUTE, { sender: contents, senderFrame: contents.mainFrame }, encodeMessage({ type: 'request', protocolMajor: 1, requestId: '1', method: 'clipboard.write', payload: { text: 'floating copy' } }, 'client'))
+  await waitUntil(() => replies.some(m => m.type === 'response' && m.requestId === '1'))
+  const resp = replies.find(m => m.type === 'response' && m.requestId === '1')
+  assert.equal(resp.ok, true, JSON.stringify(resp))
+  assert.equal(clipboardWriteCount, 1)
 })

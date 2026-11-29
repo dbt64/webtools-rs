@@ -464,3 +464,110 @@ test('AI timeout measures provider work, and cancelled lookup never opens a late
   t.mock.timers.tick(60_000); assert.equal(invoked, false); consent(true)
   assert.deepEqual(await call, { status: 'success', value: { text: 'safe' } }); t.mock.timers.reset()
 })
+
+test('cached v3 web plugin skips redundant archive parsing while still rejecting on-disk .wtplugin tampering', async t => {
+  const env = await setup(t)
+  const m = runtimeV3Manifest({ id: 'org.example.web-cached' })
+  await env.manager.install(runtimeV3Package(m), env.session)
+  await env.manager.setEnabled(m.id, true, env.session)
+  const summary = (await env.manager.list()).find(item => item.id === m.id)
+
+  const seenSnapshots = []
+  for (let i = 0; i < 2; i++) {
+    const dispatch = await env.manager.authorizeWebFeature({ pluginId: m.id, featureId: 'hello' }, env.session, authority => {
+      seenSnapshots.push(authority.snapshot)
+      authority.revoke()
+    })
+    await dispatch.completion
+  }
+  assert.equal(seenSnapshots.length, 2)
+  assert.equal(seenSnapshots[0], seenSnapshots[1], 'warm cache should reuse validated v3 snapshot instance')
+
+  await writeFile(join(env.root, 'plugins', 'packages', m.id, summary.version, `${summary.hash}.wtplugin`), 'tampered')
+  await assert.rejects(
+    () => env.manager.authorizeWebFeature({ pluginId: m.id, featureId: 'hello' }, env.session, () => Promise.resolve()),
+    error => error.code === 'INTEGRITY_FAILED',
+  )
+  env.manager.close()
+})
+
+test('cached v3 node plugin reuses preloadHash across calls and still rejects materialized file tampering', async t => {
+  const env = await setup(t)
+  const m = runtimeV3Manifest({
+    id: 'org.example.node-cached',
+    runtime: { kind: 'node', preload: 'runtime/preload.cjs' },
+    compatibility: { platforms: ['win32'], architectures: ['x64'], nodeAbi: process.versions.modules },
+    runtimeFiles: [
+      { path: 'web/index.html', role: 'web', mediaType: 'text/html' },
+      { path: 'runtime/preload.cjs', role: 'node-preload', mediaType: 'text/javascript' },
+    ],
+  })
+  const pkgBytes = runtimeV3Package(m, [
+    { name: 'web/index.html', data: '<!doctype html>' },
+    { name: 'runtime/preload.cjs', data: 'module.exports = {}' },
+  ])
+  await env.manager.install(pkgBytes, env.session)
+  await env.manager.setEnabled(m.id, true, env.session)
+  const summary = (await env.manager.list()).find(item => item.id === m.id)
+
+  const hashes = []
+  for (let i = 0; i < 2; i++) {
+    const dispatch = await env.manager.authorizeWebFeature({ pluginId: m.id, featureId: 'hello' }, env.session, async authority => {
+      const resolved = await env.manager.resolveNodeRuntimePaths(authority)
+      hashes.push(resolved.preloadHash)
+      authority.revoke()
+    })
+    await dispatch.completion
+  }
+  assert.equal(hashes.length, 2)
+  assert.equal(hashes[0], hashes[1])
+
+  await writeFile(join(env.root, 'plugins', 'runtime', m.id, summary.version, summary.hash, 'runtime', 'preload.cjs'), 'tampered')
+  await assert.rejects(
+    () => env.manager.authorizeWebFeature({ pluginId: m.id, featureId: 'hello' }, env.session, () => Promise.resolve()),
+    error => error.code === 'INTEGRITY_FAILED',
+  )
+  env.manager.close()
+})
+
+test('warm-cache listRuntimeFeatureCandidates does not block behind an unrelated queued disk validation', async t => {
+  const env = await setup(t)
+  const cachedManifest = runtimeV3Manifest({ id: 'org.example.fast-candidate' })
+  await env.manager.install(runtimeV3Package(cachedManifest), env.session)
+  await env.manager.setEnabled(cachedManifest.id, true, env.session)
+
+  let releaseSlowRead
+  const slowReadReached = new Promise(resolve => {
+    const origRead = env.manager.fs.read.bind(env.manager.fs)
+    env.manager.fs.read = async (...args) => {
+      if (args[0].startsWith(`packages/${cachedManifest.id}/`)) {
+        resolve()
+        await new Promise(done => { releaseSlowRead = done })
+      }
+      return origRead(...args)
+    }
+  })
+
+  // 前台授权实时校验磁盘，使 this.queue 进入等待磁盘读取的阻塞态。
+  const blockedForeground = env.manager.authorizeWebFeature({ pluginId: cachedManifest.id, featureId: 'hello' }, env.session, authority => {
+    authority.revoke()
+    return Promise.resolve()
+  })
+  await slowReadReached
+
+  let iconReads = 0
+  env.deps.projectFeatureIcon = snapshot => {
+    if (snapshot.manifest.id === cachedManifest.id) iconReads++
+    return undefined
+  }
+  const candidates = await Promise.race([
+    env.manager.listRuntimeFeatureCandidates(),
+    new Promise((_, reject) => setTimeout(() => reject(new Error('listRuntimeFeatureCandidates blocked by this.queue')), 500)),
+  ])
+  assert.equal(iconReads, 1)
+  assert.ok(candidates.some(item => item.feature.ref.pluginId === cachedManifest.id))
+
+  releaseSlowRead()
+  await blockedForeground
+  env.manager.close()
+})

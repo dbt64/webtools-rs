@@ -48,6 +48,27 @@ test('paste sends text to the original application only with permission and a fo
   const background = await setup(t, { pasteText: async () => {}, hasForegroundGesture: () => false }, ['system.input.paste'])
   await assert.rejects(() => background.call('system.pasteText', { text: 'x' }), e => e.code === 'USER_CANCELLED')
 })
+test('pasteImage and pasteFiles write clipboard payload then trigger native pasteClipboard', async t => {
+  const png = 'data:image/png;base64,iVBORw0KGgo='
+  const trace = []
+  const env = await setup(t, {
+    clipboardWriteImage: async dataUrl => { trace.push(['writeImage', dataUrl]) },
+    clipboardWriteFiles: async paths => { trace.push(['writeFiles', paths]) },
+    pasteClipboard: async () => { trace.push(['pasteClipboard']) },
+  }, ['system.input.paste'])
+  assert.equal(await env.call('system.pasteImage', { dataUrl: png }), null)
+  assert.equal(await env.call('system.pasteFiles', { paths: ['D:\\a.png', 'D:\\dir'] }), null)
+  assert.deepEqual(trace, [
+    ['writeImage', png],
+    ['pasteClipboard'],
+    ['writeFiles', ['D:\\a.png', 'D:\\dir']],
+    ['pasteClipboard'],
+  ])
+  const denied = await setup(t, { clipboardWriteImage: async () => {}, pasteClipboard: async () => {} }, [])
+  await assert.rejects(() => denied.call('system.pasteImage', { dataUrl: png }), e => e.code === 'PERMISSION_DENIED')
+  const background = await setup(t, { clipboardWriteFiles: async () => {}, pasteClipboard: async () => {}, hasForegroundGesture: () => false }, ['system.input.paste'])
+  await assert.rejects(() => background.call('system.pasteFiles', { paths: ['D:\\a.png'] }), e => e.code === 'USER_CANCELLED')
+})
 test('system notifications require the declared grant and deliver title and body', async t => {
   const notifications = []
   const env = await setup(t, { notify: async (title, body) => notifications.push({ title, body }) }, ['system.notification'])
@@ -145,6 +166,30 @@ test('context exposes only immutable invocation text and expires; revoked contex
   assert.deepEqual(await env.call('context.current', null), { type: 'text', source: 'launcher-input', text: ' 中文 exact 😀 ' })
   env.setNow(600000); await assert.rejects(() => env.call('context.current', null), e => e.code === 'CONTEXT_EXPIRED')
   env.authority.revoke(); await assert.rejects(() => env.call('context.current', null))
+})
+test('clipboard text context requires clipboard.read or clipboard.current.read capability', async t => {
+  const root = await mkdtemp(join(tmpdir(), 'webtools-clip-ctx-')); t.after(() => rm(root, { recursive: true, force: true }))
+  const make = async capabilities => {
+    const base = runtimeV3Manifest()
+    const m = runtimeV3Manifest({ id: `org.example.${capabilities.length}`, requestedCapabilities: capabilities,
+      features: [{ ...base.features[0], requiredCapabilities: capabilities, acceptedContexts: [{ type: 'text', sources: ['clipboard'] }] }] })
+    const manager = new PluginManager({ userData: join(root, String(capabilities.length)), hostVersion: '0.1.0', confirm: async () => true,
+      externalOpen: async () => {}, clipboardWrite: () => {}, ai: { complete: async () => ({ text: 'unused' }), getDefaultProviderInfo: async () => ({ providerName: 'test', model: 'test' }) } })
+    await manager.initialize(); t.after(() => manager.close())
+    await manager.install(runtimeV3Package(m), manager.session); await manager.setEnabled(m.id, true, manager.session)
+    let authority; const ticket = await manager.authorizeWebFeature({ pluginId: m.id, featureId: m.features[0].id }, manager.session, async a => { authority = a }); await ticket.completion
+    return { manager, authority }
+  }
+  const denied = await make([])
+  assert.throws(() => new WebHostCapabilities({ authority: denied.authority, store: denied.manager.store,
+    effects: { confirm: async () => true, hasForegroundGesture: () => true, isAIConfigured: async () => false, completeAI: async () => ({ text: '' }), clipboardWrite: () => {} },
+    isRuntimeCurrent: () => true, context: { type: 'text', source: 'clipboard', text: 'secret', ageMs: 0 } }), e => e.code === 'PERMISSION_DENIED')
+  const allowed = await make(['clipboard.current.read'])
+  const service = new WebHostCapabilities({ authority: allowed.authority, store: allowed.manager.store,
+    effects: { confirm: async () => true, hasForegroundGesture: () => true, isAIConfigured: async () => false, completeAI: async () => ({ text: '' }), clipboardWrite: () => {} },
+    isRuntimeCurrent: () => true, context: { type: 'text', source: 'clipboard', text: 'copied', ageMs: 0 } })
+  t.after(() => service.dispose())
+  assert.deepEqual(await service.dispatch({ method: 'context.current', payload: null }, new AbortController().signal), { type: 'text', source: 'clipboard', text: 'copied' })
 })
 test('undelivered context expires without revoking the running feature', async t => {
   const env = await setup(t); env.setNow(30000)

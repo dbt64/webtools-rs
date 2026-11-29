@@ -1,5 +1,5 @@
-import type { ManifestV3 } from '../../plugin-sdk/runtime-v3/manifest-v3.mjs'
-import type { ValidatedRuntimeResourceV3 } from '../../plugin-sdk/runtime-v3/package-v3.mjs'
+import type { ManifestV3 } from 'webtools-plugin-sdk/internal/runtime-v3/manifest-v3.mjs'
+import type { ValidatedRuntimeResourceV3 } from 'webtools-plugin-sdk/internal/runtime-v3/package-v3.mjs'
 
 export interface ValidatedPluginResourceMetadataV3 {
   readonly canonicalPath: string

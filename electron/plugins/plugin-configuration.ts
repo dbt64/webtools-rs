@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto'
-import type { ManifestV3 } from '../../plugin-sdk/runtime-v3/manifest-v3.mjs'
-import { CONFIGURATION_LIMITS, resolveConfigurationValues, type ConfigurationValue, type PluginConfiguration } from '../../plugin-sdk/declarative-v1/runtime-v3/configuration.mjs'
+import type { ManifestV3 } from 'webtools-plugin-sdk/internal/runtime-v3/manifest-v3.mjs'
+import { CONFIGURATION_LIMITS, resolveConfigurationValues, type ConfigurationValue, type PluginConfiguration } from 'webtools-plugin-sdk/internal/runtime-v3/configuration.mjs'
 import { record, parseStrictJson, validPluginId, validateSettingValue } from './manifest.ts'
 import { ManagedFs, SerialQueue, isMissing } from './managed-fs.ts'
 import { fail } from './errors.ts'

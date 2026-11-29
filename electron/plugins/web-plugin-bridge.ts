@@ -1,5 +1,5 @@
-import { BRIDGE_MAJOR, BridgeWireError, decodeRaw, encodeMessage, validateParsed, validRequestId, type JsonValue, type BridgeErrorCode, type ClientMessage, type HostMessage } from '../../plugin-sdk/declarative-v1/web/protocol.mjs'
-import { validateCapabilityRequest, validateCapabilityResult, type CapabilityRequest } from '../../plugin-sdk/declarative-v1/web/capability-methods.mjs'
+import { BRIDGE_MAJOR, BridgeWireError, decodeRaw, encodeMessage, validateParsed, validRequestId, type JsonValue, type BridgeErrorCode, type ClientMessage, type HostMessage } from 'webtools-plugin-sdk/internal/web/protocol.mjs'
+import { validateCapabilityRequest, validateCapabilityResult, type CapabilityRequest } from 'webtools-plugin-sdk/internal/web/capability-methods.mjs'
 
 interface BridgeOptions {
   authenticate(event: unknown): 'current' | 'invalid' | 'unrelated'
@@ -179,18 +179,18 @@ export class WebPluginBridge {
     if (this.closed) return
     try { this.options.send(encodeMessage(message, 'host')) } catch { this.fatal('host-send-failed') }
   }
-  publishEvent(event: 'tasks.trigger', payload: import('../../plugin-sdk/declarative-v1/web/protocol.mjs').ScheduledTrigger): void
+  publishEvent(event: 'tasks.trigger', payload: import('webtools-plugin-sdk/internal/web/protocol.mjs').ScheduledTrigger): void
   publishEvent(event: 'subInput.change', payload: { value: string; revision: number }): void
-  publishEvent(event: 'lifecycle.changed', payload: import('../../plugin-sdk/declarative-v1/web/protocol.mjs').PluginLifecycleEvent): void
+  publishEvent(event: 'lifecycle.changed', payload: import('webtools-plugin-sdk/internal/web/protocol.mjs').PluginLifecycleEvent): void
   publishEvent(event: 'context.changed', payload: null): void
   publishEvent(event: 'search.result-selected', payload: { id: string; query: string; revision: number; item: { id: string; title: string; description: string; icon: string } }): void
-  publishEvent(event: 'window.message', payload: { from: string; data: import('../../plugin-sdk/declarative-v1/web/protocol.mjs').JsonValue }): void
+  publishEvent(event: 'window.message', payload: { from: string; data: import('webtools-plugin-sdk/internal/web/protocol.mjs').JsonValue }): void
   publishEvent(event: 'window.closed', payload: { id: string }): void
-  publishEvent(event: 'tasks.trigger' | 'subInput.change' | 'search.result-selected' | 'context.changed' | 'lifecycle.changed' | 'window.message' | 'window.closed', payload: import('../../plugin-sdk/declarative-v1/web/protocol.mjs').ScheduledTrigger | import('../../plugin-sdk/declarative-v1/web/protocol.mjs').PluginLifecycleEvent | { value: string; revision: number } | { id: string; query: string; revision: number; item: { id: string; title: string; description: string; icon: string } } | { from: string; data: import('../../plugin-sdk/declarative-v1/web/protocol.mjs').JsonValue } | { id: string } | null): void {
-    if (event === 'tasks.trigger') { this.send({ type: 'event', protocolMajor: BRIDGE_MAJOR, event, payload: payload as import('../../plugin-sdk/declarative-v1/web/protocol.mjs').ScheduledTrigger }); return }
-    if (event === 'window.message') { this.send({ type: 'event', protocolMajor: BRIDGE_MAJOR, event, payload: payload as { from: string; data: import('../../plugin-sdk/declarative-v1/web/protocol.mjs').JsonValue } }); return }
+  publishEvent(event: 'tasks.trigger' | 'subInput.change' | 'search.result-selected' | 'context.changed' | 'lifecycle.changed' | 'window.message' | 'window.closed', payload: import('webtools-plugin-sdk/internal/web/protocol.mjs').ScheduledTrigger | import('webtools-plugin-sdk/internal/web/protocol.mjs').PluginLifecycleEvent | { value: string; revision: number } | { id: string; query: string; revision: number; item: { id: string; title: string; description: string; icon: string } } | { from: string; data: import('webtools-plugin-sdk/internal/web/protocol.mjs').JsonValue } | { id: string } | null): void {
+    if (event === 'tasks.trigger') { this.send({ type: 'event', protocolMajor: BRIDGE_MAJOR, event, payload: payload as import('webtools-plugin-sdk/internal/web/protocol.mjs').ScheduledTrigger }); return }
+    if (event === 'window.message') { this.send({ type: 'event', protocolMajor: BRIDGE_MAJOR, event, payload: payload as { from: string; data: import('webtools-plugin-sdk/internal/web/protocol.mjs').JsonValue } }); return }
     if (event === 'window.closed') { this.send({ type: 'event', protocolMajor: BRIDGE_MAJOR, event, payload: payload as { id: string } }); return }
-    if (event === 'lifecycle.changed') { this.send({ type: 'event', protocolMajor: BRIDGE_MAJOR, event, payload: payload as import('../../plugin-sdk/declarative-v1/web/protocol.mjs').PluginLifecycleEvent }); return }
+    if (event === 'lifecycle.changed') { this.send({ type: 'event', protocolMajor: BRIDGE_MAJOR, event, payload: payload as import('webtools-plugin-sdk/internal/web/protocol.mjs').PluginLifecycleEvent }); return }
     if (event === 'context.changed') { this.send({ type: 'event', protocolMajor: BRIDGE_MAJOR, event, payload: null }); return }
     if (event === 'subInput.change') {
       this.send({ type: 'event', protocolMajor: BRIDGE_MAJOR, event, payload: payload as { value: string; revision: number } })

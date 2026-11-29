@@ -62,6 +62,12 @@ test('mounted settings can hide, show, reorder websites and select AI with clone
   await state.selectService('ai:deepseek')
   assert.deepEqual(persisted.selectedService, { kind: 'ai', providerId: 'deepseek' })
   assert.equal(writes.length, 4)
+  const beforeGen = state.state.contentGeneration
+  await state.selectService('ai:deepseek')
+  assert.equal(writes.length, 4)
+  state.pickSourceLanguage('auto')
+  state.pickTargetLanguage('zh-CN')
+  assert.equal(state.state.contentGeneration, beforeGen)
   await Promise.all([state.toggleWebsite('youdao', true), state.toggleWebsite('microsoft', true)])
   assert.equal(persisted.visibleWebsiteIds.includes('youdao'), true)
   assert.equal(persisted.visibleWebsiteIds.includes('microsoft'), true)

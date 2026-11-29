@@ -29,6 +29,9 @@ importers:
       vue:
         specifier: ^3.5.43
         version: 3.5.43(typescript@5.9.3)
+      webtools-plugin-sdk:
+        specifier: file:../webtools-plugin/declarative-v1
+        version: file:../webtools-plugin/declarative-v1
       yauzl:
         specifier: 3.4.0
         version: 3.4.0
@@ -2107,6 +2110,11 @@ packages:
 
   webcrypto-core@1.9.2:
     resolution: {integrity: sha512-gsXecm82UQNlTBURJGuqOWy1Ww08S3kZUcr3aOJS02Pk0xLtkfeUAVC0u0xhgdonFme80edSJUIJyuvL/7250Q==}
+
+  webtools-plugin-sdk@file:../webtools-plugin/declarative-v1:
+    resolution: {directory: ../webtools-plugin/declarative-v1, type: directory}
+    engines: {node: '>=22.12'}
+    hasBin: true
 
   which@2.0.2:
     resolution: {integrity: sha512-BLI3Tl1TW3Pvl70l3yq3Y64i+awpwXqsGBYWkkqMtnbXgrMD+yj7rhW0kuEDxzJaYXGjEW5ogapKNMEKNMjibA==}
@@ -4303,6 +4311,10 @@ snapshots:
       '@peculiar/utils': 2.0.3
       asn1js: 3.0.10
       tslib: 2.8.1
+
+  webtools-plugin-sdk@file:../webtools-plugin/declarative-v1:
+    dependencies:
+      yauzl: 3.4.0
 
   which@2.0.2:
     dependencies:

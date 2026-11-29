@@ -53,7 +53,80 @@ test('DeepL key form creates a usable named API instance without a definition fi
   await manager.update(id, { secret: 'changed-key' })
   await manager.execute(id, { text: 'hello', sourceLanguage: 'auto', targetLanguage: 'zh-CN', signal: new AbortController().signal })
   assert.equal(requests[1].secret, 'changed-key')
+  const updated = await manager.saveDeepL({ instanceId: id, name: 'DeepL Pro Renamed', apiPlan: 'pro' })
+  assert.equal(updated.machineServices.filter(s => s.adapterId === 'deepl').length, 1)
+  assert.equal(updated.machineServices.find(s => s.id === id).name, 'DeepL Pro Renamed')
+  assert.equal(updated.machineServices.find(s => s.id === id).apiPlan, 'pro')
+  await manager.testDeepLDraft({ instanceId: id, apiPlan: 'pro' })
+  assert.equal(requests[2].secret, 'changed-key')
+  assert.equal(requests[2].apiPlan, 'pro')
+  const customSaved = await manager.save({ definition, name: 'Custom JSON', secret: 'other-provider-secret' })
+  const customId = customSaved.selectedService.instanceId
+  await assert.rejects(() => manager.testDeepLDraft({ instanceId: customId, apiPlan: 'free' }), /DeepL/)
+  assert.equal(requests.length, 3)
+  await manager.delete(customId)
   await manager.delete(id); assert.equal(keys.size, 0)
+})
+
+test('DeepL edit rolls back secret when settings update fails', async () => {
+  let data = createDefaultAppData()
+  let failUpdate = false
+  const keys = new Map()
+  const settings = new Translation2SettingsService({
+    snapshot: () => data,
+    update: async fn => {
+      if (failUpdate) throw new Error('disk write failed')
+      return (data = fn(data))
+    },
+  })
+  const manager = new Translation2ImportedServiceManager({
+    settings,
+    secrets: { getSecret: async id => keys.get(id) ?? null, setSecret: async (id, key) => { keys.set(id, key) }, deleteSecret: async id => { keys.delete(id) } },
+    executor: { translate: async () => '' },
+    deepl: { translate: async () => '你好' },
+  })
+  const saved = await manager.saveDeepL({ name: 'DeepL Free', secret: 'old-secret', apiPlan: 'free' })
+  const id = saved.selectedService.instanceId
+  const key = `translation2-${id.slice('imported-'.length)}`
+  failUpdate = true
+  await assert.rejects(() => manager.saveDeepL({ instanceId: id, name: 'DeepL Pro', secret: 'new-secret', apiPlan: 'pro' }), /disk write failed/)
+  assert.equal(keys.get(key), 'old-secret')
+  assert.equal(settings.get().machineServices.find(s => s.id === id).apiPlan, 'free')
+})
+
+test('concurrent DeepL edit rollback does not overwrite a newer committed secret', async () => {
+  let data = createDefaultAppData()
+  let releaseFirst
+  let updateCount = 0
+  const keys = new Map()
+  const settings = new Translation2SettingsService({
+    snapshot: () => data,
+    update: async fn => {
+      updateCount++
+      if (updateCount === 1) return (data = fn(data))
+      if (updateCount === 2) {
+        await new Promise(resolve => { releaseFirst = resolve })
+        throw new Error('first edit failed')
+      }
+      return (data = fn(data))
+    },
+  })
+  const manager = new Translation2ImportedServiceManager({
+    settings,
+    secrets: { getSecret: async id => keys.get(id) ?? null, setSecret: async (id, key) => { keys.set(id, key) }, deleteSecret: async id => { keys.delete(id) } },
+    executor: { translate: async () => '' },
+    deepl: { translate: async () => '你好' },
+  })
+  const saved = await manager.saveDeepL({ name: 'DeepL 1', secret: 'secret-v1', apiPlan: 'free' })
+  const id = saved.selectedService.instanceId
+  const key = `translation2-${id.slice('imported-'.length)}`
+  const firstEdit = manager.saveDeepL({ instanceId: id, name: 'DeepL Fail', secret: 'secret-v2', apiPlan: 'pro' })
+  while (!releaseFirst) await new Promise(resolve => setImmediate(resolve))
+  await manager.saveDeepL({ instanceId: id, name: 'DeepL Winner', secret: 'secret-v3', apiPlan: 'pro' })
+  releaseFirst()
+  await assert.rejects(() => firstEdit, /first edit failed/)
+  assert.equal(keys.get(key), 'secret-v3')
+  assert.equal(settings.get().machineServices.find(s => s.id === id).name, 'DeepL Winner')
 })
 
 function setup({ fail = false } = {}) {

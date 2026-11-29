@@ -1,6 +1,14 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { buildFavoriteSections } from './favorites-model.ts'
+import { buildFavoriteSections, moveFavoriteRelativeTo } from './favorites-model.ts'
+
+test('places a dragged website on the selected side of a target in the complete collection order', () => {
+  const ids = ['first', 'hidden', 'middle', 'last']
+  assert.deepEqual(moveFavoriteRelativeTo(ids, 'first', 'middle', false), ['hidden', 'first', 'middle', 'last'])
+  assert.deepEqual(moveFavoriteRelativeTo(ids, 'last', 'first', true), ['first', 'last', 'hidden', 'middle'])
+  assert.equal(moveFavoriteRelativeTo(ids, 'hidden', 'first', true), null)
+  assert.equal(moveFavoriteRelativeTo(ids, 'missing', 'first', false), null)
+})
 
 test('groups saved websites into their folders and keeps unassigned sites visible', () => {
   const folders = [

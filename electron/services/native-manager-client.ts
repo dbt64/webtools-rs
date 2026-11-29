@@ -10,7 +10,7 @@ import {
   type NativeManagerAck,
   type NativeManagerEnvelope,
 } from './native-manager-protocol.ts'
-import type { AppSettings, SearchEngine, ThemePreference, LauncherDisplayMode, WebsiteSearchEntry, PluginFeatureShortcut } from '../../src/shared/domain'
+import type { AppSettings, SearchEngine, ThemePalette, ThemePreference, LauncherDisplayMode, WebsiteSearchEntry, PluginFeatureShortcut } from '../../src/shared/domain'
 import { QUICK_RESULT_CAPABILITY, parseFeatureResultControl } from '../../src/shared/feature-quick-result-contracts.ts'
 
 export interface NativeAppSearchMemoryRecord { query: string; appId: string; lastUsedAt: number }
@@ -28,6 +28,7 @@ export interface NativeLauncherState {
   schemaVersion: number
   quickSearchShortcut: string
   theme: ThemePreference
+  palette?: ThemePalette
   launcherDisplayMode: LauncherDisplayMode
   launchOnStartup: boolean
   searchEngines: SearchEngine[]
@@ -40,7 +41,7 @@ export interface NativeLauncherState {
 }
 
 export type NativeLauncherSettingsUpdate = Partial<Pick<AppSettings,
-  'quickSearchShortcut' | 'theme' | 'launcherDisplayMode' | 'launchOnStartup' | 'searchEngines'
+  'quickSearchShortcut' | 'theme' | 'palette' | 'launcherDisplayMode' | 'launchOnStartup' | 'searchEngines'
   | 'defaultSearchEngineId' | 'everythingEnabled' | 'everythingEsPath' | 'pluginFeatureShortcuts'>>
 
 export function parseNativeLauncherState(value: unknown): NativeLauncherState {
@@ -48,6 +49,7 @@ export function parseNativeLauncherState(value: unknown): NativeLauncherState {
     || value.schemaVersion !== 1
     || typeof value.quickSearchShortcut !== 'string'
     || !['light', 'dark', 'system'].includes(String(value.theme))
+    || (value.palette !== undefined && !['minimal', 'fluenzy'].includes(String(value.palette)))
     || !['compact', 'expanded'].includes(String(value.launcherDisplayMode))
     || typeof value.launchOnStartup !== 'boolean'
     || !Array.isArray(value.searchEngines)

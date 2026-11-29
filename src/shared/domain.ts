@@ -57,6 +57,7 @@ export type AppSearchMemory = Record<string, AppSearchMemoryEntry>
 export interface PluginFeatureShortcut { pluginId: string; featureId: string; shortcut: string; autoCopy?: boolean }
 
 export type ThemePreference = 'light' | 'dark' | 'system'
+export type ThemePalette = 'minimal' | 'fluenzy'
 export type LauncherDisplayMode = 'compact' | 'expanded'
 
 export interface AppSettings {
@@ -74,6 +75,7 @@ export interface AppSettings {
   translation: TranslationSettings
   translation2: Translation2WorkspaceSettings
   theme: ThemePreference
+  palette?: ThemePalette
   launcherDisplayMode: LauncherDisplayMode
 }
 
@@ -113,6 +115,7 @@ export const DEFAULT_APP_DATA: AppData = {
     translation: createDefaultTranslationSettings(),
     translation2: createDefaultTranslation2WorkspaceSettings(),
     theme: 'dark',
+    palette: 'minimal',
     launcherDisplayMode: 'compact',
   },
 }

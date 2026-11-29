@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, reactive, watch } from 'vue'
+import { RefreshCw } from '@lucide/vue'
 import type { PluginConfigurationIdentity } from '../../shared/plugin-contracts.ts'
 import { PluginConfigurationEditorModel } from './plugin-configuration-editor-model.ts'
 import PluginSettingEditor from './PluginSettingEditor.vue'
@@ -24,34 +25,71 @@ function reload(): void {
 
 <template>
   <div class="plugin-configuration-editor" :aria-busy="model.loading || model.busy">
-    <p class="configuration-note">设置由 WebTools 管理，插件停用时也可以编辑。此处用于普通偏好，不用于保存密钥。</p>
-    <p v-if="model.loading" role="status">正在读取插件设置…</p>
-    <p v-else-if="model.state?.status === 'unavailable'" class="configuration-note">此插件没有声明可用配置。</p>
-    <template v-else-if="model.state">
-      <p v-if="model.state.status === 'incompatible'" role="alert" class="configuration-error">保存的设置与当前插件版本不兼容，原文件仍已保留。确认恢复默认设置后可以重新编辑。</p>
-      <div v-else class="configuration-fields">
-        <PluginSettingEditor v-for="setting in model.settings" :key="setting.key" :setting="setting" :value="model.draft[setting.key]" :error="model.errors[setting.key]" :can-save="editing" :busy="model.busy" :show-save-button="false" :id-suffix="identity.pluginId" @update:value="model.draft[setting.key] = $event" />
-        <p v-if="model.settings.length === 0" class="configuration-note">此插件暂未提供配置项。</p>
+    <p v-if="model.loading" class="configuration-note" role="status">正在读取插件设置…</p>
+    <div v-else-if="model.state?.status === 'unavailable'" class="pd-empty-card">
+      <div class="row-title">此插件没有声明可用配置</div>
+      <p class="sec-sub">仅声明 Manifest 偏好的插件会在此生成配置表单；私有数据仍按规则保留。</p>
+      <div class="row-ctrl">
+        <button type="button" class="wt-btn-ghost text-button" :disabled="model.loading || model.busy" @click="reload"><RefreshCw :size="13" />重新读取设置</button>
       </div>
-      <div class="configuration-actions">
+    </div>
+    <template v-else-if="model.state">
+      <div class="flex-row">
+        <div class="row-copy">
+          <p class="configuration-note">设置由 WebTools 管理，插件停用时也可以编辑。此处用于普通偏好，不用于保存密钥。</p>
+        </div>
+        <div class="row-ctrl">
+          <button type="button" class="wt-btn-ghost text-button" :disabled="model.loading || model.busy" @click="reload"><RefreshCw :size="13" />重新读取设置</button>
+        </div>
+      </div>
+      <p v-if="model.state.status === 'incompatible'" role="alert" class="inline-error configuration-error">保存的设置与当前插件版本不兼容，原文件仍已保留。确认恢复默认设置后可以重新编辑。</p>
+      <div v-else-if="model.settings.length > 0" class="configuration-fields pd-panel">
+        <PluginSettingEditor v-for="setting in model.settings" :key="setting.key" :setting="setting" :value="model.draft[setting.key]" :error="model.errors[setting.key]" :can-save="editing" :busy="model.busy" :show-save-button="false" :id-suffix="identity.pluginId" @update:value="model.draft[setting.key] = $event" />
+      </div>
+      <div v-else class="pd-empty-card">
+        <div class="row-title">此插件暂未提供配置项</div>
+      </div>
+      <div class="configuration-actions row-ctrl">
+        <button type="button" class="secondary-button wt-btn-sec" :disabled="model.busy" @click="model.reset()">恢复默认设置</button>
         <template v-if="model.state.status === 'ready'">
-          <button type="button" class="primary-button" :disabled="!editing || !model.dirty || Object.keys(model.errors).length > 0" @click="model.save()">{{ model.busy ? '正在保存…' : '保存设置' }}</button>
-          <button type="button" class="secondary-button" :disabled="model.busy || !model.dirty" @click="model.cancel()">取消修改</button>
+          <button type="button" class="secondary-button wt-btn-sec" :disabled="model.busy || !model.dirty" @click="model.cancel()">取消修改</button>
+          <button type="button" class="primary-button wt-btn-pri" :disabled="!editing || !model.dirty || Object.keys(model.errors).length > 0" @click="model.save()">{{ model.busy ? '正在保存…' : '保存设置' }}</button>
         </template>
-        <button type="button" class="secondary-button" :disabled="model.busy" @click="model.reset()">恢复默认设置</button>
       </div>
     </template>
-    <p v-if="model.message" :role="model.messageKind === 'error' ? 'alert' : 'status'" :class="{ 'configuration-error': model.messageKind === 'error' }">{{ model.message }}</p>
-    <button type="button" class="text-button" :disabled="model.loading || model.busy" @click="reload">重新读取设置</button>
+    <p v-if="model.message" :role="model.messageKind === 'error' ? 'alert' : 'status'" :class="model.messageKind === 'error' ? 'inline-error configuration-error' : 'configuration-note'">{{ model.message }}</p>
   </div>
 </template>
 
 <style scoped>
-.plugin-configuration-editor { display: grid; gap: calc(var(--manager-unit) * 1.25); color: var(--text); font-size: var(--manager-font-small); }
-.plugin-configuration-editor p { margin: 0; line-height: 1.6; }
-.configuration-note { color: var(--muted); }
-.configuration-fields { display: grid; gap: calc(var(--manager-unit) * 1.75); }
-.configuration-actions { display: flex; flex-wrap: wrap; align-items: center; gap: var(--manager-unit); }
-.configuration-error { color: var(--plugin-danger, #c65f55); }
-.plugin-configuration-editor > .text-button { justify-self: start; }
+.plugin-configuration-editor {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  color: var(--text-primary);
+  font-size: 13px;
+}
+
+.plugin-configuration-editor p {
+  margin: 0;
+  line-height: 1.55;
+}
+
+.configuration-note {
+  color: var(--text-secondary);
+  font-size: 12px;
+}
+
+.configuration-fields {
+  display: flex;
+  flex-direction: column;
+}
+
+.configuration-actions {
+  justify-content: flex-end;
+}
+
+.configuration-error {
+  color: var(--danger);
+}
 </style>

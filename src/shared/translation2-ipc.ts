@@ -1,6 +1,6 @@
 import type { AIProviderId, AIProviderConfig } from './ai-config.ts'
 import type { IpcResult } from './ipc.ts'
-import type { ThemePreference } from './domain.ts'
+import type { ThemePalette, ThemePreference } from './domain.ts'
 import type { TranslationRequest, TranslationResult, TranslationSourceLanguage, TranslationLanguageCode } from './translation-contracts.ts'
 import type { Translation2OpenProjection } from '../../electron/plugins/builtin-translation-window.ts'
 import type { Translation2TabSelection, Translation2WebsiteProviderDescriptor, Translation2WorkspaceSettings } from './translation2-contracts.ts'
@@ -45,6 +45,7 @@ export interface Translation2Bootstrap {
   aiProviders: Translation2AIProviderProjection[]
   languageDefaults: { sourceLanguage: TranslationSourceLanguage; targetLanguage: TranslationLanguageCode }
   theme: ThemePreference
+  palette?: ThemePalette
   machineConfigured: Record<string, boolean>
 }
 
@@ -53,8 +54,8 @@ export interface Translation2Api {
   getAIConfiguration(providerId: AIProviderId): Promise<IpcResult<{ providerId: AIProviderId; name: string; defaultModel: string; config: AIProviderConfig; hasApiKey: boolean; configured: boolean }>>
   saveAIConfiguration(input: { providerId: AIProviderId; config: AIProviderConfig; secret?: string }): Promise<IpcResult<unknown>>
   testAIConnection(providerId: AIProviderId): Promise<IpcResult<{ connected: true }>>
-  saveDeepL(input: { name: string; secret: string; apiPlan: 'free' | 'pro' }): Promise<IpcResult<Translation2WorkspaceSettings>>
-  testDeepL(input: { secret: string; apiPlan: 'free' | 'pro' }): Promise<IpcResult<{ translation: string }>>
+  saveDeepL(input: { instanceId?: string; name: string; secret?: string; apiPlan: 'free' | 'pro' }): Promise<IpcResult<Translation2WorkspaceSettings>>
+  testDeepL(input: { instanceId?: string; secret?: string; apiPlan: 'free' | 'pro' }): Promise<IpcResult<{ translation: string }>>
   bootstrap(): Promise<IpcResult<Translation2Bootstrap>>
   updateSettings(settings: Translation2WorkspaceSettings): Promise<IpcResult<Translation2WorkspaceSettings>>
   restoreDefaults(): Promise<IpcResult<Translation2WorkspaceSettings>>

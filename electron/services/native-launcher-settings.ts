@@ -6,6 +6,7 @@ export function overlayNativeLauncherSettings(base: AppSettings, nativeState: Na
     ...base,
     quickSearchShortcut: nativeState.quickSearchShortcut,
     theme: nativeState.theme,
+    palette: nativeState.palette ?? base.palette ?? 'minimal',
     launcherDisplayMode: nativeState.launcherDisplayMode,
     launchOnStartup: nativeState.launchOnStartup,
     searchEngines: structuredClone(nativeState.searchEngines),

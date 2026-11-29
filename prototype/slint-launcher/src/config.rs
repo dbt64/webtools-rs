@@ -57,6 +57,12 @@ pub struct Config {
     /// Idle seconds before the manager working set is trimmed; defaults to 30.
     #[serde(rename = "idleTrimSeconds", default)]
     pub idle_trim_seconds: Option<u64>,
+    /// 空闲宽限期（秒）：所有窗口与会话释放后 Electron 主进程继续保活的时长，默认 180（3 分钟），设为 0 表示立即退出。
+    #[serde(rename = "managerGracePeriodSeconds", default)]
+    pub manager_grace_period_seconds: Option<u64>,
+    /// 搜索框自动带入剪贴板的有效期（秒），默认 3 秒；设为 0 表示关闭自动带入。
+    #[serde(rename = "clipboardAutoPasteSeconds", default)]
+    pub clipboard_auto_paste_seconds: Option<u64>,
     /// Extra arguments passed to the manager (defaults keep it isolated).
     #[serde(rename = "managerArgs", default)]
     pub manager_args: Option<Vec<String>>,
@@ -81,6 +87,26 @@ impl Config {
             .ok()
             .or_else(|| self.prewarm_mode.clone())
             .unwrap_or_else(|| "on-input".into())
+    }
+
+    /// 返回 Electron 空闲宽限期；环境变量 `WT_MANAGER_GRACE_PERIOD_SECONDS` 优先。
+    pub fn manager_grace_period(&self) -> std::time::Duration {
+        if let Ok(raw) = std::env::var("WT_MANAGER_GRACE_PERIOD_SECONDS") {
+            if let Ok(seconds) = raw.trim().parse::<u64>() {
+                return std::time::Duration::from_secs(seconds);
+            }
+        }
+        std::time::Duration::from_secs(self.manager_grace_period_seconds.unwrap_or(180))
+    }
+
+    /// 返回搜索框自动带入剪贴板的有效期；环境变量 `WT_CLIPBOARD_AUTO_PASTE_SECONDS` 优先，默认 3 秒，0 表示关闭。
+    pub fn clipboard_auto_paste_ttl(&self) -> std::time::Duration {
+        if let Ok(raw) = std::env::var("WT_CLIPBOARD_AUTO_PASTE_SECONDS") {
+            if let Ok(seconds) = raw.trim().parse::<u64>() {
+                return std::time::Duration::from_secs(seconds);
+            }
+        }
+        std::time::Duration::from_secs(self.clipboard_auto_paste_seconds.unwrap_or(3))
     }
 }
 
@@ -141,5 +167,36 @@ mod integration_tests {
     fn manager_arguments_distinguish_installed_and_isolated_modes() {
         assert_eq!(default_manager_args(true), vec!["--manager-only"]);
         assert_eq!(default_manager_args(false), vec!["--phase4g-manager-test", "--manager-only"]);
+    }
+
+    #[test]
+    fn manager_grace_period_defaults_to_three_minutes_and_respects_config() {
+        assert_eq!(Config::default().manager_grace_period(), std::time::Duration::from_secs(180));
+        let zero = Config {
+            manager_grace_period_seconds: Some(0),
+            ..Default::default()
+        };
+        assert_eq!(zero.manager_grace_period(), std::time::Duration::ZERO);
+    }
+
+    #[test]
+    fn clipboard_auto_paste_ttl_defaults_to_three_seconds_and_respects_config() {
+        assert_eq!(
+            Config::default().clipboard_auto_paste_ttl(),
+            std::time::Duration::from_secs(3)
+        );
+        let custom = Config {
+            clipboard_auto_paste_seconds: Some(1),
+            ..Default::default()
+        };
+        assert_eq!(
+            custom.clipboard_auto_paste_ttl(),
+            std::time::Duration::from_secs(1)
+        );
+        let disabled = Config {
+            clipboard_auto_paste_seconds: Some(0),
+            ..Default::default()
+        };
+        assert_eq!(disabled.clipboard_auto_paste_ttl(), std::time::Duration::ZERO);
     }
 }

@@ -33,7 +33,7 @@ interface PluginRuntimeAcceptanceOverrides {
   webEffects?: Partial<Omit<WebCapabilityEffects, 'hasForegroundGesture' | 'confirm'>>
 }
 
-export function createElectronPluginHost(deps: { userData: string; hostVersion: string; sharedAI: SharedAIService; dataStore: DataStore; getWindow(): BrowserWindow | null; nativeHostExecutable?: string; pasteText?(text: string): Promise<void>; deleteRuntimeData?(pluginId: string): Promise<void>; closeFeatureWindows?(pluginId: string): Promise<void>; clearTemporaryWindowTarget?(pluginId: string): void; getFeatureShortcut?(pluginId: string, featureId: string): string | null }, acceptance?: PluginRuntimeAcceptanceOverrides) {
+export function createElectronPluginHost(deps: { userData: string; hostVersion: string; sharedAI: SharedAIService; dataStore: DataStore; getWindow(): BrowserWindow | null; nativeHostExecutable?: string; pasteText?(text: string): Promise<void>; pasteClipboard?(): Promise<void>; deleteRuntimeData?(pluginId: string): Promise<void>; closeFeatureWindows?(pluginId: string): Promise<void>; clearTemporaryWindowTarget?(pluginId: string): void; getFeatureShortcut?(pluginId: string, featureId: string): string | null }, acceptance?: PluginRuntimeAcceptanceOverrides) {
   const window = () => { const w = deps.getWindow(); if (!w || w.isDestroyed() || w.webContents.isDestroyed()) fail('SESSION_EXPIRED'); return w }
   const confirmForWindow = async (getWindow: () => BrowserWindow | null, request: PluginConsent, signal?: AbortSignal, allowNoWindow = false): Promise<boolean> => {
     if (acceptance) return acceptance.confirm(request)
@@ -56,6 +56,7 @@ export function createElectronPluginHost(deps: { userData: string; hostVersion: 
     return !signal?.aborted && (!w || !w.isDestroyed() && getWindow() === w) && result.response === 1
   }
   const confirm = (request: PluginConsent, signal?: AbortSignal) => confirmForWindow(deps.getWindow, request, signal)
+  const featureIconCache = new Map<string, string | undefined>()
   const manager = new PluginManager({
     userData: deps.userData, hostVersion: deps.hostVersion, confirm,
     externalOpen: url => shell.openExternal(url), clipboardWrite: text => clipboard.writeText(text),
@@ -64,17 +65,24 @@ export function createElectronPluginHost(deps: { userData: string; hostVersion: 
     closeFeatureWindows: deps.closeFeatureWindows,
     clearTemporaryWindowTarget: deps.clearTemporaryWindowTarget,
     projectFeatureIcon: (snapshot, featureId) => {
+      const cacheKey = `${snapshot.manifest.id}\0${snapshot.packageHash}\0${featureId}`
+      if (featureIconCache.has(cacheKey)) return featureIconCache.get(cacheKey)
+      const cacheResult = (value: string | undefined): string | undefined => {
+        if (featureIconCache.size >= 256) featureIconCache.clear()
+        featureIconCache.set(cacheKey, value)
+        return value
+      }
       const features = snapshot.manifest.features
       const target = features.find(feature => feature.id === featureId)?.icon
-      if (target?.kind === 'host') return undefined // Keep the declared Host token ahead of package asset fallback.
+      if (target?.kind === 'host') return cacheResult(undefined) // Keep the declared Host token ahead of package asset fallback.
       const icon = target?.kind === 'asset' ? target : features.find(feature => feature.icon?.kind === 'asset')?.icon
-      if (icon?.kind !== 'asset') return undefined
+      if (icon?.kind !== 'asset') return cacheResult(undefined)
       const bytes = snapshot.getResource(icon.path)?.bytes
-      if (!bytes) return undefined
+      if (!bytes) return cacheResult(undefined)
       const image = nativeImage.createFromBuffer(bytes)
-      if (image.isEmpty()) return undefined
+      if (image.isEmpty()) return cacheResult(undefined)
       const png = image.resize({ width: 24, height: 24 }).toPNG()
-      return png.length <= 4096 ? `data:image/png;base64,${png.toString('base64')}` : undefined
+      return cacheResult(png.length <= 4096 ? `data:image/png;base64,${png.toString('base64')}` : undefined)
     },
     ai: {
       complete: (messages, signal, tokens) => deps.sharedAI.complete(messages, signal, tokens),
@@ -141,6 +149,7 @@ export function createElectronPluginHost(deps: { userData: string; hostVersion: 
     clipboardWriteFiles: async paths => { await clipboardFiles(deps.nativeHostExecutable, { operation: 'write', paths }) },
     openPath: path => shell.openPath(path),
     pasteText: deps.pasteText,
+    pasteClipboard: deps.pasteClipboard,
     notify: async (title, body) => { if (!Notification.isSupported()) throw new Error('Notifications unavailable'); const notification = new Notification({ title, body }); notifications.add(notification); notification.once('close', () => notifications.delete(notification)); notification.show() },
     getDisplays,
     captureScreen,

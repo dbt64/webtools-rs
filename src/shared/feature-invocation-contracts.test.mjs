@@ -13,11 +13,15 @@ test('panel dismissal is an optional completed-only Host disposition with an exa
     assert.equal(parseFeatureInvocationResult(bad), null)
   }
 })
-test('typed Launcher context preserves exact text and rejects generic payload, clipboard source, excess and malformed timestamp', () => {
+test('typed Launcher context preserves exact text, clipboard, selected-text and files while rejecting forged payload, excess and malformed timestamp', () => {
   const context = { type: 'text', source: 'launcher-input', text: ' 中文 exact 😀 ', capturedAtUnixMs: 123456 }
   const value = { requestId, ref, source: 'launcher', context }
   assert.deepEqual(parseFeatureInvocationRequest(value), value)
-  for (const bad of [{ ...context, pluginId: 'forged' }, { ...context, source: 'clipboard' }, { ...context, text: 'x'.repeat(301) },
+  assert.deepEqual(parseFeatureInvocationRequest({ ...value, context: { ...context, source: 'clipboard' } }), { ...value, context: { ...context, source: 'clipboard' } })
+  assert.deepEqual(parseFeatureInvocationRequest({ ...value, context: { ...context, source: 'selected-text' } }), { ...value, context: { ...context, source: 'selected-text' } })
+  const filesContext = { type: 'files', source: 'explorer-selection', items: [{ kind: 'file', path: 'D:\\demo.png' }], capturedAtUnixMs: 123456 }
+  assert.deepEqual(parseFeatureInvocationRequest({ requestId, ref, source: 'launcher', context: filesContext }), { requestId, ref, source: 'launcher', context: filesContext })
+  for (const bad of [{ ...context, pluginId: 'forged' }, { ...context, text: 'x'.repeat(301) },
     { ...context, capturedAtUnixMs: -1 }, { ...context, capturedAtUnixMs: Infinity }]) {
     assert.equal(parseFeatureInvocationRequest({ ...value, context: bad }), null)
   }

@@ -5,7 +5,7 @@ import { registerPluginMcpIpc } from './ipc/plugin-mcp-handlers.ts'
 import { McpAgentConfig } from './plugins/mcp-agent-config.ts'
 import { app, BrowserWindow, dialog, ipcMain, nativeTheme, protocol, session, utilityProcess, WebContentsView, type WebContents } from 'electron'
 import { randomUUID } from 'node:crypto'
-import type { JsonValue } from '../plugin-sdk/declarative-v1/web/protocol.mjs'
+import type { JsonValue } from 'webtools-plugin-sdk/internal/web/protocol.mjs'
 import { ScheduledTaskExecution } from './plugins/scheduled-task-execution.ts'
 import { registerScheduledTasksIpc } from './ipc/scheduled-tasks-handlers.ts'
 import type { ManagedScheduledTask } from '../src/shared/ipc.ts'
@@ -48,6 +48,7 @@ import { isNativeManagerOnly } from './services/native-manager-mode'
 import { NativeManagerClient, nativeManagerReply, parseNativeLauncherState, type NativeLauncherSettingsUpdate, type NativeLauncherState } from './services/native-manager-client'
 import { NativeManagerRequestError, type NativeManagerEnvelope } from './services/native-manager-protocol'
 import { ElectronHostOwnership, type HostOwnershipSnapshot } from './services/electron-host-ownership.ts'
+import { IdleQuitController, parseIdleGraceMs } from './services/idle-quit-controller.ts'
 import { parseNativeManagerCommand } from './services/native-manager-commands'
 import { FeatureInvocationService } from './services/feature-invocation-service'
 import { overlayNativeLauncherSettings, projectWebsitesForNative } from './services/native-launcher-settings'
@@ -107,6 +108,7 @@ const nativeHostProcessId = Number(process.env.WEBTOOLS_NATIVE_HOST_PID)
 const nativeHostExecutable = process.env.WEBTOOLS_NATIVE_HOST_EXE
 const nativePipeName = process.env.WEBTOOLS_NATIVE_PIPE ?? 'WebTools.NativeHost.Manager.v1'
 const nativePipeAuthenticationToken = process.env.WEBTOOLS_NATIVE_PIPE_TOKEN
+const idleGraceMs = parseIdleGraceMs(process.env.WEBTOOLS_IDLE_GRACE_MS)
 const managerDirectory = dirname(process.execPath)
 const managerTestInstallRoot = app.isPackaged
   ? basename(managerDirectory).toLowerCase() === 'manager' ? dirname(managerDirectory) : managerDirectory
@@ -144,6 +146,7 @@ if (pluginRuntimeAcceptanceOptions
 delete process.env.WEBTOOLS_NATIVE_PIPE
 delete process.env.WEBTOOLS_NATIVE_PIPE_TOKEN
 delete process.env.WEBTOOLS_NATIVE_HOST_EXE
+delete process.env.WEBTOOLS_IDLE_GRACE_MS
 
 let dataStore: DataStore
 let secretStore: SecretStore
@@ -389,6 +392,7 @@ async function handleNativeManagerCommand(message: NativeManagerEnvelope): Promi
     return nativeManagerReply({ synchronized: true })
   }
   if (message.type === 'mcp-call-v1') {
+    if (!quitting && !nativeMcpGateway) await syncNativeMcpTools().catch(() => {})
     if (quitting || !nativeMcpGateway || !message.payload || typeof message.payload !== 'object' || !('callId' in message.payload) || typeof message.payload.callId !== 'string') throw new NativeManagerRequestError('MCP_UNAVAILABLE', 'MCP 执行引擎不可用。')
     const gateway = nativeMcpGateway
     return hostOwnership.execute(message.payload.callId, async () => {
@@ -412,8 +416,9 @@ async function handleNativeManagerCommand(message: NativeManagerEnvelope): Promi
   if (message.type === 'host-ownership-sync') {
     if (quitting) throw new NativeManagerRequestError('HOST_CLOSING', 'Electron Host is closing.')
     hostOwnership.replace(message.payload)
+    if (hostOwnership.hasOwnership) idleQuitController.cancel()
     traceWindowStartup('ownership-snapshot-synchronized')
-    return nativeManagerReply({ exiting: canQuitIdleElectronHost() }, maybeQuitIdleElectronHost)
+    return nativeManagerReply({ exiting: idleQuitController.shouldQuitImmediately() }, maybeQuitIdleElectronHost)
   }
   if (['open-page', 'open-plugin', 'translation-prefill', 'feature-invoke'].includes(message.type)) {
     const command = parseNativeManagerCommand(message)
@@ -427,6 +432,7 @@ async function handleNativeManagerCommand(message: NativeManagerEnvelope): Promi
     const outcome = await hostOwnership.execute(requestId, async () => {
       executed = true
       activationInFlight++
+      idleQuitController.cancel()
       try {
         const reply = await withWindowRequest(context, () => { traceWindowStartup('target-request-received'); return executeNativeManagerCommand(message) })
         return { reply, presented: context.presented }
@@ -473,6 +479,7 @@ async function executeNativeManagerCommand(message: NativeManagerEnvelope): Prom
   }
   if (command.kind === 'shutdown-manager') {
     return () => {
+      idleQuitController.cancel()
       quitting = true
       app.quit()
     }
@@ -568,7 +575,12 @@ function canQuitIdleElectronHost(): boolean {
     && !pluginWindows?.hasSurfaces && !translationWindow?.hasSurface && !pluginCommands?.hasActiveWork
     && (!managerWindow || managerWindow.isDestroyed())
 }
-function maybeQuitIdleElectronHost(): void { if (canQuitIdleElectronHost()) app.quit() }
+const idleQuitController = new IdleQuitController({
+  gracePeriodMs: idleGraceMs,
+  canQuit: canQuitIdleElectronHost,
+  onQuit: () => app.quit(),
+})
+function maybeQuitIdleElectronHost(): void { idleQuitController.evaluate() }
 
 async function synchronizeNativeOwnership(client: NativeManagerClient): Promise<void> {
   hostOwnership.replace(await client.request('electron-host-ownership-get', {}))
@@ -641,6 +653,7 @@ async function reconnectNativeHost(): Promise<void> {
 }
 
 function createWindow(): void {
+  idleQuitController.cancel()
   if (managerWindow && !managerWindow.isDestroyed()) {
     managerWindow.show()
     managerWindow.focus()
@@ -652,9 +665,9 @@ function createWindow(): void {
   const window = new BrowserWindow({
     width: DEFAULT_HOST_WIDTH,
     height: DEFAULT_HOST_HEIGHT,
-    minWidth: 840,
+    minWidth: 520,
     minHeight: 600,
-    backgroundColor: '#10151c',
+    backgroundColor: '#171717',
     title: 'WebTools',
     icon: brandResourcePath('app.ico'),
     show: false,
@@ -669,6 +682,11 @@ function createWindow(): void {
     },
   })
   managerWindow = window
+  const sendMaximizedState = () => {
+    if (!window.webContents.isDestroyed()) window.webContents.send(IPC_CHANNELS.managerWindowMaximized, window.isMaximized())
+  }
+  window.on('maximize', sendMaximizedState)
+  window.on('unmaximize', sendMaximizedState)
   if (nativeManaged) window.setOpacity(0)
   window.setMenu(null)
   const detachManagerDialogs = pluginRuntimeSession.registerManagerWindow(window)
@@ -756,8 +774,16 @@ app.whenReady().then(async () => {
   app.setAppUserModelId('dev.nook.launcher')
   dataStore = new DataStore(join(app.getPath('userData'), 'nook-data.json'))
   secretStore = new SecretStore(join(app.getPath('userData'), 'secrets.json'))
+  builtinTranslationLifecycle = new BuiltinTranslationLifecycle(
+    new BuiltinPluginStateStore(app.getPath('userData')),
+    () => { translationPreview?.invalidate(); translationService?.cancelAll(); void translationWindow?.close() },
+  )
+  // 并行启动互不依赖的数据加载、内置翻译状态与 Named Pipe 建链，减少冷启动串行阻塞。
+  const dataStoreLoad = dataStore.load()
+  const translationLifecycleLoad = builtinTranslationLifecycle.initialize()
+  const nativeConnectTask = nativeManaged ? connectNativeHost().catch(error => ({ error })) : Promise.resolve(null)
   try {
-    await dataStore.load()
+    await dataStoreLoad
   } catch (error) {
     dialog.showErrorBox('WebTools 本地数据无法读取', error instanceof Error ? error.message : '请检查本机数据文件和权限。')
     app.quit()
@@ -767,12 +793,10 @@ app.whenReady().then(async () => {
   if (recoveryMessage) await dialog.showMessageBox({ type: 'info', title: 'WebTools 本地数据', message: '本机数据已完成升级或恢复。', detail: recoveryMessage, buttons: ['确定'] })
 
   if (nativeManaged) {
-    try {
-      await connectNativeHost()
-      await syncNativeWebsiteProjection()
-    } catch (error) {
+    const connectOutcome = await nativeConnectTask
+    if (connectOutcome && 'error' in connectOutcome) {
       if (!nativeLauncherState) {
-        dialog.showErrorBox('WebTools Native Host 连接失败', error instanceof Error ? error.message : '无法连接常驻启动器。')
+        dialog.showErrorBox('WebTools Native Host 连接失败', connectOutcome.error instanceof Error ? connectOutcome.error.message : '无法连接常驻启动器。')
         app.quit()
         return
       }
@@ -780,7 +804,7 @@ app.whenReady().then(async () => {
     }
   }
 
-  pluginTheme = new PluginThemeController(() => currentSettings().theme, nativeTheme)
+  pluginTheme = new PluginThemeController(() => currentSettings().theme, nativeTheme, () => currentSettings().palette ?? 'minimal')
   const runtimeDiagnostics = new PluginRuntimeDiagnostics(
     [app.getPath('userData'), process.env.USERPROFILE ?? '', __dirname, dirname(process.execPath)],
     [nativePipeAuthenticationToken ?? '', ...Object.entries(process.env).filter(([name]) => /TOKEN|SECRET|PASSWORD|API_KEY/i.test(name)).map(([, value]) => value ?? '')],
@@ -918,11 +942,7 @@ app.whenReady().then(async () => {
     openAICompatibleAdapter: new OpenAICompatibleAdapter(),
     anthropicAdapter: new AnthropicMessagesAdapter(),
   })
-  builtinTranslationLifecycle = new BuiltinTranslationLifecycle(
-    new BuiltinPluginStateStore(app.getPath('userData')),
-    () => { translationPreview?.invalidate(); translationService?.cancelAll(); void translationWindow?.close() },
-  )
-  await builtinTranslationLifecycle.initialize()
+  await translationLifecycleLoad
   translation2Settings = new Translation2SettingsService(dataStore)
   const translation2ImportedServices = new Translation2ImportedServiceManager({
     settings: translation2Settings,
@@ -1063,6 +1083,7 @@ app.whenReady().then(async () => {
       return { sourceLanguage: value.sourceLanguage, targetLanguage: value.targetLanguage }
     },
     theme: () => currentSettings().theme,
+    palette: () => currentSettings().palette ?? 'minimal',
   })
   translationPreview = new BuiltinTranslationPreview({
     service: translationService,
@@ -1074,8 +1095,19 @@ app.whenReady().then(async () => {
   const pluginHost = createElectronPluginHost({ userData: app.getPath('userData'), hostVersion: app.getVersion(), sharedAI: sharedAIService, dataStore, nativeHostExecutable, getWindow: () => managerWindow,
     getFeatureShortcut: (pluginId, featureId) => currentSettings().pluginFeatureShortcuts.find(item => item.pluginId === pluginId && item.featureId === featureId)?.shortcut ?? null,
     pasteText: async text => {
-      if (!nativeManagerClient?.isConnected || !await prepareNativeLauncherFocus()) throw new Error('Native focus handoff unavailable')
+      if (!nativeManagerClient?.isConnected) throw new Error('Native focus handoff unavailable')
+      const hidPluginWindow = pluginWindows?.hideFocusedWindowForPaste() ?? false
+      if (!await prepareNativeLauncherFocus()) throw new Error('Native focus handoff unavailable')
+      if (hidPluginWindow) await new Promise(resolve => setTimeout(resolve, 25))
       const result = await nativeManagerClient.request<{ pasted: boolean }>('plugin-paste-text-v1', { text }, 5000)
+      if (!result.pasted) throw new Error('Original application unavailable')
+    },
+    pasteClipboard: async () => {
+      if (!nativeManagerClient?.isConnected) throw new Error('Native focus handoff unavailable')
+      const hidPluginWindow = pluginWindows?.hideFocusedWindowForPaste() ?? false
+      if (!await prepareNativeLauncherFocus()) throw new Error('Native focus handoff unavailable')
+      if (hidPluginWindow) await new Promise(resolve => setTimeout(resolve, 40))
+      const result = await nativeManagerClient.request<{ pasted: boolean }>('plugin-paste-clipboard-v1', {}, 5000)
       if (!result.pasted) throw new Error('Original application unavailable')
     },
     deleteRuntimeData: async pluginId => { await webPluginRuntime?.clearPluginData(pluginId); await clearPluginBrowserData(pluginId) },
@@ -1145,7 +1177,6 @@ app.whenReady().then(async () => {
   try { await pluginHost.manager.initialize(); pluginManager = pluginHost.manager }
   catch { pluginHost.manager.close() } // Fail closed without preventing existing Manager pages from opening.
   const mcpAgents = new McpAgentConfig()
-  await syncNativeMcpTools().catch(() => console.warn('[mcp] Tool catalog synchronization unavailable.'))
   featureRegistry = new FeatureRegistry({
     listDeclarativeFeatures: () => pluginManager?.listFeatureCandidates() ?? Promise.resolve([]),
     listRuntimeFeatures: () => pluginManager?.listRuntimeFeatureCandidates() ?? Promise.resolve([]),
@@ -1170,7 +1201,6 @@ app.whenReady().then(async () => {
       void refreshFeatureRegistry()
     })
   }
-  await refreshFeatureRegistry()
   pluginCatalog = new PluginCatalog(app.getVersion(), () => pluginManager, builtinTranslationLifecycle, undefined, async ref => {
     if (!featureActivation) throw new Error('Feature activation unavailable')
     await featureActivation.activate({ ref, surface: 'manager' })
@@ -1222,23 +1252,19 @@ app.whenReady().then(async () => {
       if (!nativeManagerClient?.isConnected) throw new Error('Native Host is disconnected.')
       return nativeManagerClient.request('plugins-update', projection)
     })
-    await syncNativePluginProjection()
-    if (nativeManaged) {
-      nativeFeatureProjectionPublisher = new NativeFeatureProjectionPublisher(
-        async () => {
-          const registry = featureRegistry
-          if (!registry) throw new Error('Feature registry is unavailable.')
-          return registry.snapshot(nativeManagerClient?.supportsLauncherFeatures ?? false, nativeManagerClient?.supportsSuperPanel ?? false,
-            nativeManagerClient?.supportsSelectedTextMatching ?? false)
-        },
-        async (_projection, serialized) => {
-          const client = nativeManagerClient
-          if (!client?.supportsFeatureProjectionV2) throw new Error('Native Host did not negotiate Feature Projection v2.')
-          return client.request('features-update', JSON.parse(serialized) as unknown)
-        },
-      )
-      await syncNativeFeatureProjection()
-    }
+    nativeFeatureProjectionPublisher = new NativeFeatureProjectionPublisher(
+      async () => {
+        const registry = featureRegistry
+        if (!registry) throw new Error('Feature registry is unavailable.')
+        return registry.snapshot(nativeManagerClient?.supportsLauncherFeatures ?? false, nativeManagerClient?.supportsSuperPanel ?? false,
+          nativeManagerClient?.supportsSelectedTextMatching ?? false)
+      },
+      async (_projection, serialized) => {
+        const client = nativeManagerClient
+        if (!client?.supportsFeatureProjectionV2) throw new Error('Native Host did not negotiate Feature Projection v2.')
+        return client.request('features-update', JSON.parse(serialized) as unknown)
+      },
+    )
   }
   disposeCatalogHandlers = registerPluginCatalogIpcHandlers(ipcMain, {
     getCatalog: () => pluginCatalog,
@@ -1289,10 +1315,18 @@ app.whenReady().then(async () => {
     performManagerWindowAction: async action => {
       const window = managerWindow
       if (!window || window.isDestroyed()) return { ok: false, error: { code: 'MANAGER_WINDOW_UNAVAILABLE', message: 'Manager 窗口当前不可用。' } }
+      if (action === 'escape') {
+        pluginWindows?.handleEscape(window)
+        return { ok: true, data: { maximized: !window.isDestroyed() && window.isMaximized() } }
+      }
       if (action === 'toggle-detach') {
         return pluginWindows?.toggleManagerDetached(window)
-          ? { ok: true, data: { maximized: window.isMaximized() } }
+          ? { ok: true, data: { maximized: window.isMaximized(), pinned: window.isAlwaysOnTop() } }
           : { ok: false, error: { code: 'MANAGER_WINDOW_MODE_FAILED', message: 'Manager 窗口模式切换失败。' } }
+      }
+      if (action === 'toggle-pin') {
+        window.setAlwaysOnTop(!window.isAlwaysOnTop())
+        return { ok: true, data: { maximized: window.isMaximized(), pinned: window.isAlwaysOnTop() } }
       }
       if (action === 'exit-background') {
         const exited = await pluginWindows?.exitManagerToBackground(window) ?? false
@@ -1367,6 +1401,20 @@ app.whenReady().then(async () => {
       startNativeReconnect()
       await reconnectingNativeHost
     }
+    // 4 项全量投影与 MCP 目录同步放到 electron-host-ready 接单之后后台并行执行，不阻塞首窗弹出。
+    if (!quitting) {
+      setTimeout(() => {
+        if (quitting) return
+        void Promise.all([
+          syncNativeWebsiteProjection().catch(() => console.warn('[native-websites] Startup projection sync unavailable.')),
+          syncNativeMcpTools().catch(() => console.warn('[mcp] Tool catalog synchronization unavailable.')),
+          syncNativePluginProjection(),
+          refreshFeatureRegistry().catch(() => console.warn('[native-features] Startup feature refresh unavailable.')),
+        ])
+      }, 0)
+    }
+  } else {
+    void refreshFeatureRegistry().catch(() => {})
   }
   if (quitting) return
   if (!hostOnly) createWindow()
@@ -1380,6 +1428,7 @@ app.whenReady().then(async () => {
 app.on('window-all-closed', maybeQuitIdleElectronHost)
 
 app.on('before-quit', event => {
+  idleQuitController.cancel()
   nativeMcpGateway?.close()
   if (webPluginRuntime && !runtimeQuitPrepared) {
     event.preventDefault()

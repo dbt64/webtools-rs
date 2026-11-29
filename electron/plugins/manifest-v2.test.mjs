@@ -1,7 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { parseManifestV2 } from '../../plugin-sdk/declarative-v1/runtime/manifest-v2.mjs'
-import { parseStrictJsonV1 } from '../../plugin-sdk/declarative-v1/runtime/manifest-v1.mjs'
+import { parseManifestV2 } from 'webtools-plugin-sdk/internal/runtime/manifest-v2.mjs'
+import { parseStrictJsonV1 } from 'webtools-plugin-sdk/internal/runtime/manifest-v1.mjs'
 import { webManifest } from './fixtures.mjs'
 
 function parse(value, hostVersion = '0.1.0', reserved) {

@@ -69,6 +69,11 @@ const desktopApi: DesktopApi = {
   managerReady: () => ipcRenderer.send(IPC_CHANNELS.managerReady),
   managerWindow: {
     perform: action => ipcRenderer.invoke(IPC_CHANNELS.managerWindowAction, action),
+    onMaximizedChange: handler => {
+      const listener = (_event: Electron.IpcRendererEvent, maximized: boolean) => handler(maximized)
+      ipcRenderer.on(IPC_CHANNELS.managerWindowMaximized, listener)
+      return () => ipcRenderer.removeListener(IPC_CHANNELS.managerWindowMaximized, listener)
+    },
   },
   onNativeManagerIntent: (handler) => {
     const listener = (_event: Electron.IpcRendererEvent, value: unknown): void => {

@@ -37,7 +37,7 @@ test('built-in presentation reflects runtime status without unsigned package tru
 test('Manager center manages the bundled Translation state separately from package operations', async () => {
   const app = await readFile(new URL('../../App.vue', import.meta.url), 'utf8')
   const center = await readFile(new URL('./PluginManagerView.vue', import.meta.url), 'utf8')
-  assert.ok(app.includes('<span>插件</span>'))
+  assert.match(app, /@click="showPluginCenter">\s*<Puzzle[^>]*\/>\s*<span>插件管理<\/span>/)
   assert.ok(app.includes("'插件管理'"), 'the plugin overview remains the empty-selection route')
   assert.ok(app.includes('catalogInstalledNavigationItems(catalogEntries.value)'))
   assert.ok(app.includes('window.desktop.pluginCatalog.open'))

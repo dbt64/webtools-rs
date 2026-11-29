@@ -5,7 +5,7 @@ import type { PluginApi } from './plugin-contracts.ts'
 
 export type { McpGatewayStatus as PluginMcpStatus } from './plugin-mcp-contracts.ts'
 import type { McpGatewayStatus as PluginMcpStatus } from './plugin-mcp-contracts.ts'
-export type ManagedScheduledTask = import('../../plugin-sdk/declarative-v1/web/index').ScheduledTask & {
+export type ManagedScheduledTask = import('webtools-plugin-sdk/web').ScheduledTask & {
   pluginName: string
   logs?: readonly { executeAtMs: number; durationMs: number; success: boolean; error: string | null }[]
 }
@@ -58,7 +58,8 @@ export interface DesktopApi {
 
   managerReady(): void
   managerWindow: {
-    perform(action: ManagerWindowAction): Promise<IpcResult<{ maximized: boolean }>>
+    perform(action: ManagerWindowAction): Promise<IpcResult<{ maximized: boolean; pinned?: boolean }>>
+    onMaximizedChange(handler: (maximized: boolean) => void): () => void
   }
   onNativeManagerIntent(handler: (intent: NativeManagerIntent) => void): () => void
   acknowledgeNativeManagerIntent(requestId: string, outcome?: 'accepted' | 'rejected'): void
@@ -94,7 +95,7 @@ export interface DesktopApi {
   }
 }
 
-export type ManagerWindowAction = 'toggle-detach' | 'minimize' | 'toggle-maximize' | 'close' | 'exit-background' | 'end-run'
+export type ManagerWindowAction = 'toggle-detach' | 'toggle-pin' | 'minimize' | 'toggle-maximize' | 'close' | 'exit-background' | 'end-run' | 'escape'
 
 export type NativeManagerIntent =
   | { requestId: string; kind: 'open-plugin'; ref: import('./plugin-catalog-contracts.ts').PluginRef }
@@ -143,6 +144,7 @@ export const IPC_CHANNELS = {
   pluginUninstall: 'plugins:uninstall',
   managerReady: 'window:manager-ready',
   managerWindowAction: 'window:manager-action',
+  managerWindowMaximized: 'window:manager-maximized',
   nativeManagerIntent: 'native-manager:intent',
   acknowledgeNativeManagerIntent: 'native-manager:acknowledge-intent',
   getVersion: 'app:get-version',

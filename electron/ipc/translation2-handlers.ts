@@ -1,7 +1,7 @@
 import { TRANSLATION2_WEBSITE_PROVIDERS, type Translation2TabSelection } from '../../src/shared/translation2-contracts.ts'
 import { TRANSLATION2_IPC_CHANNELS, type Translation2Bootstrap } from '../../src/shared/translation2-ipc.ts'
 import type { IpcResult } from '../../src/shared/ipc.ts'
-import type { ThemePreference } from '../../src/shared/domain.ts'
+import type { ThemePalette, ThemePreference } from '../../src/shared/domain.ts'
 import type { TranslationLanguageCode, TranslationRequest, TranslationSourceLanguage } from '../../src/shared/translation-contracts.ts'
 import type { Translation2SettingsService } from '../services/translation2-settings.ts'
 import type { TranslationService } from '../services/translation-service.ts'
@@ -33,6 +33,7 @@ interface Dependencies {
   websites: Pick<Translation2WebsiteHost, 'select' | 'setBounds'>
   languageDefaults(): { sourceLanguage: TranslationSourceLanguage; targetLanguage: TranslationLanguageCode }
   theme(): ThemePreference
+  palette?: () => ThemePalette
   aiConfiguration?: Pick<Translation2AIConfiguration, 'get' | 'save' | 'test'>
 }
 
@@ -62,12 +63,16 @@ export function createTranslation2Handlers(deps: Dependencies): { handlers: Reco
   }
   const handlers: Record<string, Handler> = {
     [TRANSLATION2_IPC_CHANNELS.saveDeepL]: authorized(async (_event, value) => {
-      if (!value || typeof value !== 'object' || Array.isArray(value) || Object.keys(value).some(key => !['name', 'secret', 'apiPlan'].includes(key)) || !deps.importedServices.saveDeepL) return fail('INVALID_SERVICE', 'DeepL 配置无效。')
+      if (!value || typeof value !== 'object' || Array.isArray(value) || Object.keys(value).some(key => !['instanceId', 'name', 'secret', 'apiPlan'].includes(key)) || !deps.importedServices.saveDeepL) return fail('INVALID_SERVICE', 'DeepL 配置无效。')
+      const input = value as Record<string, unknown>
+      if (input.instanceId !== undefined && (typeof input.instanceId !== 'string' || !/^imported-[a-z0-9-]{8,64}$/i.test(input.instanceId))) return fail('INVALID_SERVICE', 'DeepL 配置无效。')
       try { return { ok: true, data: await deps.importedServices.saveDeepL(value as Parameters<Translation2ImportedServiceManager['saveDeepL']>[0]) } }
       catch { return fail('SERVICE_SAVE_FAILED', '无法保存 DeepL 服务，请检查名称、API 类型和密钥。') }
     }),
     [TRANSLATION2_IPC_CHANNELS.testDeepL]: authorized(async (_event, value) => {
-      if (!value || typeof value !== 'object' || Array.isArray(value) || Object.keys(value).some(key => !['secret', 'apiPlan'].includes(key)) || !deps.importedServices.testDeepLDraft) return fail('INVALID_SERVICE', 'DeepL 配置无效。')
+      if (!value || typeof value !== 'object' || Array.isArray(value) || Object.keys(value).some(key => !['instanceId', 'secret', 'apiPlan'].includes(key)) || !deps.importedServices.testDeepLDraft) return fail('INVALID_SERVICE', 'DeepL 配置无效。')
+      const input = value as Record<string, unknown>
+      if (input.instanceId !== undefined && (typeof input.instanceId !== 'string' || !/^imported-[a-z0-9-]{8,64}$/i.test(input.instanceId))) return fail('INVALID_SERVICE', 'DeepL 配置无效。')
       try { return { ok: true, data: await deps.importedServices.testDeepLDraft(value as Parameters<Translation2ImportedServiceManager['testDeepLDraft']>[0]) } }
       catch { return fail('SERVICE_TEST_FAILED', 'DeepL 连接失败，请检查 API Free/Pro、API Key 和网络。') }
     }),
@@ -104,6 +109,7 @@ export function createTranslation2Handlers(deps: Dependencies): { handlers: Reco
           aiProviders,
           languageDefaults: deps.languageDefaults(),
           theme: deps.theme(),
+          palette: deps.palette?.() ?? 'minimal',
           machineConfigured,
         } }
       } catch (error) {

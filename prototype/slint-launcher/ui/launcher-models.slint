@@ -3,10 +3,17 @@ export struct HighlightPart {
     highlighted: bool,
 }
 
+export struct WebEngineOption {
+    id: string,
+    name: string,
+    active: bool,
+}
+
 export struct VisualRow {
     title: string,
     title-parts: [HighlightPart],
     subtitle: string,
+    badge: string,
     icon-index: int,
     has-icon: bool,
     icon: image,

@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto'
-import { BridgeWireError } from '../../plugin-sdk/declarative-v1/web/protocol.mjs'
+import { BridgeWireError } from 'webtools-plugin-sdk/internal/web/protocol.mjs'
 import { hasExactResultFields, parseFeatureResultControl, type FeatureResultControl } from '../../src/shared/feature-quick-result-contracts.ts'
 import { isFeatureInvocationRequestId } from '../../src/shared/feature-invocation-contracts.ts'
 import type { FeatureRef } from '../../src/shared/feature-contracts.ts'

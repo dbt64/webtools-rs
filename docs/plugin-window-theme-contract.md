@@ -30,17 +30,20 @@ Theme is optional presentation. If insertion fails, the plugin keeps its fallbac
 
 The entire Host stylesheet is one `:root` rule containing only the following custom properties. Other selectors, element styles, page colors, control styling, fonts, layout, animations and `!important` rules are excluded. The values are fixed Host literals, never plugin CSS or user configuration strings.
 
-| Custom property | Light | Dark |
-| --- | --- | --- |
-| `--webtools-color-scheme` | `light` | `dark` |
-| `--webtools-color-background` | `#f3f5f8` | `#0b0c0e` |
-| `--webtools-color-surface` | `#ffffff` | `#18191b` |
-| `--webtools-color-surface-raised` | `#f7f9fb` | `#202124` |
-| `--webtools-color-text` | `#1b2633` | `#f4f4f5` |
-| `--webtools-color-muted` | `#5f6f80` | `#a1a1aa` |
-| `--webtools-color-border` | `#e5eaf0` | `#303237` |
-| `--webtools-color-accent` | `#2477f3` | `#91baff` |
-| `--webtools-color-accent-foreground` | `#ffffff` | `#111b2c` |
+| Custom property | Minimal Light | Minimal Dark | Fluenzy Light | Fluenzy Dark |
+| --- | --- | --- | --- | --- |
+| `--webtools-color-scheme` | `light` | `dark` | `light` | `dark` |
+| `--webtools-color-background` | `#ffffff` | `#171717` | `#ffffff` | `#18181b` |
+| `--webtools-color-surface` | `#fdfdfd` | `#121212` | `#ffffff` | `#1f1f23` |
+| `--webtools-color-surface-raised` | `#f4f4f5` | `#1d1d1d` | `#f5f5f5` | `#242429` |
+| `--webtools-color-text` | `#0f0f0f` | `#f5f5f5` | `#0a0a0a` | `#fafafa` |
+| `--webtools-color-muted` | `#666666` | `#9a9a9a` | `#737373` | `#a1a1a1` |
+| `--webtools-color-border` | `#e8e8e8` | `#282828` | `#e5e5e5` | `#282828` |
+| `--webtools-color-accent` | `#171717` | `#e5e5e5` | `#171717` | `#f8fafc` |
+| `--webtools-color-accent-foreground` | `#fafafa` | `#171717` | `#fafafa` | `#171717` |
+| `--webtools-palette` | `minimal` | `minimal` | `fluenzy` | `fluenzy` |
+| `--webtools-radius-card` | `14px` | `14px` | `10px` | `10px` |
+| `--webtools-radius-ctrl` | `10px` | `10px` | `8px` | `8px` |
 
 `--webtools-color-scheme` is only a custom property. It does not automatically set the real CSS `color-scheme` property or recolor browser controls. A plugin must consume it explicitly. Likewise, color tokens do not style buttons, spacing, forms or icons automatically.
 

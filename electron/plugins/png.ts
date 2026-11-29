@@ -1,4 +1,4 @@
-import { validatePngV1 } from '../../plugin-sdk/declarative-v1/runtime/png-v1.mjs'
+import { validatePngV1 } from 'webtools-plugin-sdk/internal/runtime/png-v1.mjs'
 import { fail } from './errors.ts'
 
 export function validatePng(bytes: Buffer): void {

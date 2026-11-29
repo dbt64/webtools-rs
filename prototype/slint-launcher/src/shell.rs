@@ -104,13 +104,30 @@ pub fn open_terminal(path: &str) -> bool {
     if windows_terminal.is_ok() {
         return true;
     }
+    open_powershell(path)
+}
+
+/// 在指定目录打开独立 CMD 命令提示符窗口（纯本地执行，不经过 Electron）。
+pub fn open_cmd(path: &str) -> bool {
+    use std::os::windows::process::CommandExt;
+    use std::process::Command;
+    const CREATE_NEW_CONSOLE: u32 = 0x0000_0010;
+    Command::new("cmd.exe")
+        .current_dir(path)
+        .creation_flags(CREATE_NEW_CONSOLE)
+        .spawn()
+        .is_ok()
+}
+
+/// 在指定目录打开独立 PowerShell 窗口（纯本地执行，不经过 Electron）。
+pub fn open_powershell(path: &str) -> bool {
+    use std::os::windows::process::CommandExt;
+    use std::process::Command;
+    const CREATE_NEW_CONSOLE: u32 = 0x0000_0010;
     Command::new("powershell.exe")
-        .args([
-            "-NoExit",
-            "-Command",
-            &format!("Set-Location -LiteralPath '{path}'"),
-        ])
-        .stdin(Stdio::null())
+        .args(["-NoExit"])
+        .current_dir(path)
+        .creation_flags(CREATE_NEW_CONSOLE)
         .spawn()
         .is_ok()
 }

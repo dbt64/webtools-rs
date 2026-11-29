@@ -48,18 +48,56 @@ export class Translation2ImportedServiceManager {
     this.deepl = deps.deepl ?? new Translation2DeepLAdapter()
   }
 
-  async saveDeepL(value: { name: string; secret: string; apiPlan: 'free' | 'pro' }): Promise<Translation2WorkspaceSettings> {
-    if (!validName(value.name) || !['free', 'pro'].includes(value.apiPlan) || typeof value.secret !== 'string' || !value.secret.trim() || value.secret.length > 4096 || /[\r\n]/.test(value.secret)) throw new Error('DeepL 服务配置无效。')
-    const instanceId = `imported-${this.createId()}`
+  async saveDeepL(value: { instanceId?: string; name: string; secret?: string; apiPlan: 'free' | 'pro' }): Promise<Translation2WorkspaceSettings> {
+    if (!validName(value.name) || !['free', 'pro'].includes(value.apiPlan)) throw new Error('DeepL 服务配置无效。')
+    const hasSecret = typeof value.secret === 'string' && value.secret.trim().length > 0
+    if (value.secret !== undefined && (typeof value.secret !== 'string' || value.secret.length > 4096 || /[\r\n]/.test(value.secret))) {
+      throw new Error('DeepL 服务配置无效。')
+    }
     const current = this.settings.get()
-    await this.secrets.setSecret(secretKey(instanceId), value.secret.trim())
+    if (value.instanceId) {
+      const service = this.requireImported(current, value.instanceId)
+      if (service.adapterId !== 'deepl') throw new Error('DeepL 服务配置无效。')
+      const key = secretKey(value.instanceId)
+      const nextSecret = hasSecret ? value.secret!.trim() : null
+      const previousSecret = nextSecret !== null ? await this.secrets.getSecret(key) : null
+      if (nextSecret !== null) await this.secrets.setSecret(key, nextSecret)
+      const next = structuredClone(current)
+      const target = next.machineServices.find(item => item.id === value.instanceId)!
+      target.name = value.name.trim()
+      target.apiPlan = value.apiPlan
+      target.testStatus = 'untested'
+      target.revision = (service.revision ?? 0) + 1
+      try {
+        return await this.settings.update(next)
+      } catch (error) {
+        if (nextSecret !== null) {
+          const currentSecret = await this.secrets.getSecret(key).catch(() => null)
+          if (currentSecret === nextSecret) {
+            if (previousSecret !== null) await this.secrets.setSecret(key, previousSecret).catch(() => undefined)
+            else await this.secrets.deleteSecret(key).catch(() => undefined)
+          }
+        }
+        throw error
+      }
+    }
+    if (!hasSecret) throw new Error('DeepL 服务配置无效。')
+    const instanceId = `imported-${this.createId()}`
+    await this.secrets.setSecret(secretKey(instanceId), value.secret!.trim())
     try { return await this.settings.update({ ...current, selectedService: { kind: 'machine', instanceId },
       machineServices: [...current.machineServices, { id: instanceId, name: value.name.trim(), adapterId: 'deepl', enabled: true, builtIn: false, apiPlan: value.apiPlan, testStatus: 'untested' }] }) }
     catch (error) { await this.secrets.deleteSecret(secretKey(instanceId)); throw error }
   }
 
-  async testDeepLDraft(value: { secret: string; apiPlan: 'free' | 'pro' }) {
-    return { translation: await this.deepl.translate({ ...value, text: 'Hello', sourceLanguage: 'auto', targetLanguage: 'zh-CN', signal: new AbortController().signal }) }
+  async testDeepLDraft(value: { instanceId?: string; secret?: string; apiPlan: 'free' | 'pro' }) {
+    let resolvedSecret: string | null = value.secret?.trim() ? value.secret.trim() : null
+    if (!resolvedSecret && value.instanceId) {
+      const service = this.requireImported(this.settings.get(), value.instanceId)
+      if (service.adapterId !== 'deepl') throw new Error('DeepL 服务配置无效。')
+      resolvedSecret = await this.secrets.getSecret(secretKey(value.instanceId))
+    }
+    if (!resolvedSecret) throw new Error('DeepL API 密钥无效。')
+    return { translation: await this.deepl.translate({ apiPlan: value.apiPlan, secret: resolvedSecret, text: 'Hello', sourceLanguage: 'auto', targetLanguage: 'zh-CN', signal: new AbortController().signal }) }
   }
 
   parseDefinition(value: unknown): Translation2ImportedApiDefinition {

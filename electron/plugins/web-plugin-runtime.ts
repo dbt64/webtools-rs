@@ -14,8 +14,8 @@ import type { PluginRuntimeDiagnostics } from './plugin-runtime-diagnostics.ts'
 import { pluginRuntimeSession } from './plugin-runtime-session.ts'
 import { nextRuntimeGeneration } from './runtime-generation.ts'
 import type { PluginThemeSource } from './plugin-window-theme.ts'
-import { BridgeWireError, type JsonValue } from '../../plugin-sdk/declarative-v1/web/protocol.mjs'
-import type { CapabilityRequest } from '../../plugin-sdk/declarative-v1/web/capability-methods.mjs'
+import { BridgeWireError, type JsonValue } from 'webtools-plugin-sdk/internal/web/protocol.mjs'
+import type { CapabilityRequest } from 'webtools-plugin-sdk/internal/web/capability-methods.mjs'
 import type { PluginSearchUiAction } from './plugin-window-chrome-contract.ts'
 
 const LOAD_TIMEOUT_MS = 15_000
@@ -99,10 +99,12 @@ export class WebPluginRuntime {
   private operationQueue: Promise<void> = Promise.resolve()
   private readonly listeners = new Set<(status: WebRuntimeStatus) => void>()
   private taskSubscribed = false
-  private scheduledWork?: { event: import('../../plugin-sdk/declarative-v1/web/protocol.mjs').ScheduledTrigger; resolve(): void; reject(error: Error): void; published: boolean }
+  private pendingBounds: Rectangle | null = null
+  private pendingVisible: boolean | null = null
+  private scheduledWork?: { event: import('webtools-plugin-sdk/internal/web/protocol.mjs').ScheduledTrigger; resolve(): void; reject(error: Error): void; published: boolean }
 
   /** Used only by an execution-owned hidden runtime, never a user's open window. */
-  async runScheduledTask(event: import('../../plugin-sdk/declarative-v1/web/protocol.mjs').ScheduledTrigger): Promise<void> {
+  async runScheduledTask(event: import('webtools-plugin-sdk/internal/web/protocol.mjs').ScheduledTrigger): Promise<void> {
     if (this.scheduledWork || this.active?.state !== 'READY') throw new Error('Scheduled runtime unavailable')
     let timer: ReturnType<typeof setTimeout> | undefined
     try {
@@ -147,15 +149,18 @@ export class WebPluginRuntime {
   authorityForWindow(): WebFeatureAuthority | undefined { return this.active?.authority }
 
   setBounds(bounds: Rectangle): void {
+    if (![bounds.x, bounds.y, bounds.width, bounds.height].every(Number.isFinite) || bounds.width < 1 || bounds.height < 1) return
+    const normalized = { x: Math.round(bounds.x), y: Math.round(bounds.y), width: Math.round(bounds.width), height: Math.round(bounds.height) }
+    this.pendingBounds = normalized
     const active = this.active
     if (!active || active.state === 'CLOSING' || active.state === 'CLOSED') return
     const window = this.getWindow()
     if (!window || window.isDestroyed() || !window.contentView.children.includes(active.view)) return
-    if (![bounds.x, bounds.y, bounds.width, bounds.height].every(Number.isFinite) || bounds.width < 1 || bounds.height < 1) return
-    active.view.setBounds({ x: Math.round(bounds.x), y: Math.round(bounds.y), width: Math.round(bounds.width), height: Math.round(bounds.height) })
+    active.view.setBounds(normalized)
   }
 
   setVisible(visible: boolean): void {
+    this.pendingVisible = visible
     const active = this.active
     if (!active || active.state === 'CLOSING' || active.state === 'CLOSED') return
     const window = this.getWindow()
@@ -296,6 +301,16 @@ export class WebPluginRuntime {
       ownsAuthority: invocation?.ownsAuthority !== false, windowId: invocation?.windowId ?? 'main',
     }
     this.active = runtime
+    const windowGestureActive = () => {
+      const isFloatingUnfocusable = typeof (window as { isFocusable?: () => boolean }).isFocusable === 'function'
+        && !(window as { isFocusable(): boolean }).isFocusable()
+      if (isFloatingUnfocusable) {
+        return typeof (window as { isVisible?: () => boolean }).isVisible === 'function'
+          ? (window as { isVisible(): boolean }).isVisible()
+          : true
+      }
+      return window.isFocused() && view.webContents.isFocused()
+    }
     if (invocation && capabilityDependencies) {
       try {
         runtime.capabilities = new WebHostCapabilities({ authority: invocation.authority, store: capabilityDependencies.store,
@@ -304,7 +319,7 @@ export class WebPluginRuntime {
           effects: { ...capabilityDependencies.effects, hasForegroundGesture: () => {
             const gestureAt = runtime.gestureAt; runtime.gestureAt = undefined
             return gestureAt !== undefined && performance.now() - gestureAt >= 0 && performance.now() - gestureAt < 5000 && runtime.state === 'READY'
-              && this.active === runtime && window.isFocused() && runtime.view.webContents.isFocused()
+              && this.active === runtime && windowGestureActive()
           } } })
         runtime.removeAuthorityListener = invocation.authority.onRevoke(() => {
           traceAcceptanceRuntime('authority-revoked', { state: runtime.state, featureId: runtime.featureId })
@@ -321,7 +336,7 @@ export class WebPluginRuntime {
         foregroundGesture: consume => {
           const at = runtime.gestureAt
           const allowed = at !== undefined && performance.now() - at >= 0 && performance.now() - at < 5000
-            && runtime.state === 'READY' && window.isFocused() && view.webContents.isFocused()
+            && runtime.state === 'READY' && windowGestureActive()
           if (allowed && consume) runtime.gestureAt = undefined
           return allowed
         },
@@ -418,7 +433,16 @@ export class WebPluginRuntime {
     tracePluginRuntimeAcceptance('runtime-view-published', { pluginId: snapshot.manifest.id, featureId })
     window.contentView.addChildView(view)
     runtime.removeView = true
-    view.setBounds({ x: 1, y: 1, width: 1, height: 1 })
+    // 优先应用目标内容区尺寸与初始可见性，避免先以 1x1 渲染再二次全页重排。
+    if (this.pendingBounds) {
+      view.setBounds(this.pendingBounds)
+    } else if (typeof window.getContentSize === 'function') {
+      const [width, height] = window.getContentSize()
+      view.setBounds({ x: 0, y: 0, width: Math.max(1, Math.round(width)), height: Math.max(1, Math.round(height)) })
+    } else {
+      view.setBounds({ x: 1, y: 1, width: 1, height: 1 })
+    }
+    if (this.pendingVisible !== null) view.setVisible(this.pendingVisible)
     view.webContents.setWebRTCIPHandlingPolicy('disable_non_proxied_udp')
     view.webContents.setWindowOpenHandler(() => ({ action: 'deny' }))
     view.webContents.on('before-input-event', (event, input) => {

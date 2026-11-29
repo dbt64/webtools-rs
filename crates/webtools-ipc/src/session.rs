@@ -30,6 +30,7 @@ pub enum SurfaceRequest {
     ShowEmptyLauncher,
     FocusLauncher,
     PasteText { text: String },
+    PasteClipboard,
     WindowPresented {
         request_id: String,
         window_handle: u64,
@@ -314,6 +315,28 @@ impl HostSession {
         quick_result: bool,
         source: &str,
     ) -> Result<Ack> {
+        self.feature_invoke_with_text_context(
+            request_id,
+            plugin_id,
+            feature_id,
+            text,
+            quick_result,
+            source,
+            "selected-text",
+        )
+    }
+
+    /// Invokes one plugin feature with an explicit text context source.
+    pub fn feature_invoke_with_text_context(
+        &mut self,
+        request_id: &str,
+        plugin_id: &str,
+        feature_id: &str,
+        text: &str,
+        quick_result: bool,
+        source: &str,
+        context_source: &str,
+    ) -> Result<Ack> {
         let ownership = self.acquire(request_id)?;
         if !ownership.ok {
             return Ok(ownership);
@@ -328,7 +351,7 @@ impl HostSession {
             "requestId": request_id,
             "ref": { "pluginId": plugin_id, "featureId": feature_id },
             "source": source,
-            "context": { "type": "text", "source": "selected-text", "text": text, "capturedAtUnixMs": captured },
+            "context": { "type": "text", "source": context_source, "text": text, "capturedAtUnixMs": captured },
         });
         if quick_result {
             payload["quickResult"] = serde_json::json!({ "version": 1 });
@@ -1209,6 +1232,13 @@ impl HostSession {
                     return self.reply_error(&message, "INVALID_REQUEST", "Invalid paste text.");
                 };
                 let pasted = self.surface_request_handler.as_mut().is_some_and(|handler| handler(SurfaceRequest::PasteText { text: text.to_string() }));
+                self.connection.reply(&message, true, Some(serde_json::json!({ "pasted": pasted })))
+            }
+            "plugin-paste-clipboard-v1" => {
+                if !has_exact_fields(&message.payload, &[]) {
+                    return self.reply_error(&message, "INVALID_REQUEST", "Invalid paste clipboard request.");
+                }
+                let pasted = self.surface_request_handler.as_mut().is_some_and(|handler| handler(SurfaceRequest::PasteClipboard));
                 self.connection.reply(&message, true, Some(serde_json::json!({ "pasted": pasted })))
             }
             "launcher-show-empty" => {

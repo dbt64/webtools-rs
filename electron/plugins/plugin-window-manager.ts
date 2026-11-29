@@ -1,8 +1,8 @@
 import { BrowserWindow, nativeImage, screen, WebContentsView, type NativeImage, type WebContents, type WebFrameMain } from 'electron'
 import { Buffer } from 'node:buffer'
 import { randomUUID } from 'node:crypto'
-import { BridgeWireError, type JsonValue } from '../../plugin-sdk/declarative-v1/web/protocol.mjs'
-import type { CapabilityRequest } from '../../plugin-sdk/declarative-v1/web/capability-methods.mjs'
+import { BridgeWireError, type JsonValue } from 'webtools-plugin-sdk/internal/web/protocol.mjs'
+import type { CapabilityRequest } from 'webtools-plugin-sdk/internal/web/capability-methods.mjs'
 import type { FeatureRef, FeaturePresentation } from '../../src/shared/feature-contracts.ts'
 import { isWebFeatureAuthority, type WebFeatureAuthority } from './web-feature-authority.ts'
 import { WebPluginRuntime } from './web-plugin-runtime.ts'
@@ -34,6 +34,7 @@ interface WindowEntry {
   menuOverlayReady?: Promise<void>
   menuOpen: boolean
   alwaysOnTop: boolean
+  floatingDirect?: boolean
   search: { visible: boolean; placeholder: string; value: string; loading: boolean; error: string; items: PluginWindowChromeState['search']['items']; focusToken: number; valueToken: number; revision: number }
   returning?: Promise<void>
 }
@@ -45,7 +46,7 @@ interface ManagerEntry {
   closing?: Promise<void>
   returning?: Promise<void>
 }
-interface BusinessWindowEntry { id: string; owner: WindowEntry; window: BrowserWindow; runtime: WebPluginRuntime; title: string; chrome: 'host' | 'frameless' | 'native'; alwaysOnTop: boolean; closing?: Promise<void> }
+interface BusinessWindowEntry { id: string; owner: WindowEntry; window: BrowserWindow; runtime: WebPluginRuntime; title: string; chrome: 'host' | 'frameless' | 'native'; alwaysOnTop: boolean; detached: boolean; focusable: boolean; closing?: Promise<void> }
 interface TranslationEntry {
   kind: 'translation'
   window: BrowserWindow
@@ -108,16 +109,53 @@ export class PluginWindowManager {
       const id = randomUUID()
       const chrome = request.payload.chrome ?? 'host'
       const title = request.payload.title ?? owner.title
-      const window = new BrowserWindow({ parent: owner.window, title: request.payload.title ?? owner.title,
-        width: request.payload.width ?? 640, height: request.payload.height ?? 480, show: false, skipTaskbar: true, autoHideMenuBar: true,
-        frame: chrome === 'native', backgroundColor: this.deps.theme.current.backgroundColor,
+      const detached = request.payload.detached === true
+      const focusable = request.payload.focusable ?? true
+      const alwaysOnTop = request.payload.alwaysOnTop === true
+      const resizable = request.payload.resizable ?? true
+      const showInactive = request.payload.showInactive ?? !focusable
+      let width = request.payload.width ?? (request.payload.dock === 'right' ? 360 : 640)
+      let height = request.payload.height ?? 480
+      let x = request.payload.x
+      let y = request.payload.y
+      if (request.payload.dock === 'right') {
+        const workArea = screen.getDisplayNearestPoint(screen.getCursorScreenPoint()).workArea
+        if (request.payload.height === undefined) {
+          height = Math.max(request.payload.minHeight ?? 320, Math.round(workArea.height * 0.65))
+        }
+        width = Math.min(width, Math.max(1, workArea.width - 40))
+        height = Math.min(height, Math.max(1, workArea.height - 24))
+        if (x === undefined) x = workArea.x + workArea.width - width - 20
+        if (y === undefined) y = workArea.y + workArea.height - height - 20
+      }
+      const window = new BrowserWindow({
+        ...(detached ? {} : { parent: owner.window }),
+        ...(detached && typeof process !== 'undefined' && process.platform === 'win32' ? { type: 'toolbar' } : {}),
+        title,
+        width,
+        height,
+        ...(x !== undefined ? { x } : {}),
+        ...(y !== undefined ? { y } : {}),
+        ...(request.payload.minWidth !== undefined ? { minWidth: request.payload.minWidth } : {}),
+        ...(request.payload.maxWidth !== undefined ? { maxWidth: request.payload.maxWidth } : {}),
+        ...(request.payload.minHeight !== undefined ? { minHeight: request.payload.minHeight } : {}),
+        ...(request.payload.maxHeight !== undefined ? { maxHeight: request.payload.maxHeight } : {}),
+        focusable,
+        resizable,
+        alwaysOnTop,
+        show: false,
+        skipTaskbar: true,
+        autoHideMenuBar: true,
+        frame: chrome === 'native',
+        backgroundColor: this.deps.theme.current.backgroundColor,
         ...(chrome === 'host' ? { webPreferences: { ...(this.deps.chromePreload ? { preload: this.deps.chromePreload } : {}), sandbox: true, nodeIntegration: false, contextIsolation: true, webviewTag: false } } : {}) })
+      if (alwaysOnTop) window.setAlwaysOnTop(true, 'pop-up-menu')
       if (chrome === 'host') {
         window.webContents.setWindowOpenHandler(() => ({ action: 'deny' }))
         window.webContents.on('will-navigate', event => event.preventDefault())
       }
       const runtime = this.deps.createRuntime(() => window.isDestroyed() ? null : window)
-      const child: BusinessWindowEntry = { id, owner, window, runtime, title, chrome, alwaysOnTop: false }
+      const child: BusinessWindowEntry = { id, owner, window, runtime, title, chrome, alwaysOnTop, detached, focusable }
       this.businessWindows.set(id, child)
       const bounds = () => { if (!window.isDestroyed()) { const [width, height] = window.getContentSize(); const top = chrome === 'host' ? TITLEBAR_HEIGHT : 0; runtime.setBounds({ x: 0, y: top, width, height: height - top }) } }
       window.on('resize', bounds)
@@ -131,7 +169,8 @@ export class PluginWindowManager {
         if (owner.closing || window.isDestroyed()) throw new Error('Owner closed')
         bounds(); runtime.setVisible(true); this.publishBusinessChrome(child)
         if (chrome === 'host') window.setOpacity(1)
-        window.show(); this.deps.onSurfacesChanged()
+        if (showInactive || !focusable) window.showInactive(); else window.show()
+        this.deps.onSurfacesChanged()
         return { id }
       } catch (error) { await this.closeBusinessWindow(child); throw error }
     }
@@ -142,10 +181,16 @@ export class PluginWindowManager {
     if (targetId !== 'main' && (!child || child.owner !== owner || child.closing)) throw new BridgeWireError('INVALID_REQUEST')
     const window = child?.window ?? owner.window
     const runtime = child?.runtime ?? owner.runtime
-    if (request.method === 'window.show') { window.show(); window.focus() }
+    if (request.method === 'window.show') {
+      if (child && !child.focusable) window.showInactive(); else { window.show(); window.focus() }
+    }
     else if (request.method === 'window.hide') window.hide()
     else if (request.method === 'window.setBounds') window.setBounds({ x: payload.x!, y: payload.y!, width: payload.width!, height: payload.height! })
-    else if (request.method === 'window.setAlwaysOnTop') { window.setAlwaysOnTop(payload.enabled!); if (child) { child.alwaysOnTop = payload.enabled!; this.publishBusinessChrome(child) } }
+    else if (request.method === 'window.setAlwaysOnTop') {
+      if (payload.enabled && child && (child.detached || !child.focusable)) window.setAlwaysOnTop(true, 'pop-up-menu')
+      else window.setAlwaysOnTop(payload.enabled!)
+      if (child) { child.alwaysOnTop = payload.enabled!; this.publishBusinessChrome(child) }
+    }
     else if (request.method === 'window.postMessage') runtime.publishWindowMessage(sourceId, payload.data ?? null)
     else if (request.method === 'window.close') setImmediate(() => { if (child) void this.closeBusinessWindow(child); else void this.closeEntry(owner) })
     else throw new BridgeWireError('INVALID_REQUEST')
@@ -183,13 +228,13 @@ export class PluginWindowManager {
       if (this.managerEntry === entry) this.managerEntry = null
       this.deps.onSurfacesChanged()
     })
-    this.bindEscape(window)
   }
   toggleManagerDetached(window: BrowserWindow): boolean {
     const entry = this.managerEntry
     if (!entry || entry.window !== window || entry.closing || window.isDestroyed()) return false
     entry.detached = !entry.detached
     window.setSkipTaskbar(!entry.detached)
+    if (!entry.detached && window.isAlwaysOnTop()) window.setAlwaysOnTop(false)
     if (entry.detached && this.currentTemporaryTarget === entry) this.clearTemporaryTarget()
     if (!entry.detached) this.rememberFocused(entry)
     return true
@@ -257,9 +302,25 @@ export class PluginWindowManager {
     this.clearTemporaryTarget()
     if (previous && this.shouldCloseWhenSwitched(previous)) this.closeSwitchedTarget(previous)
   }
+  /** 供 system.pasteText 在粘贴前先隐藏当前插件窗以交还前台焦点（不关闭窗口以便继续保活与校验权限）。 */
+  hideFocusedWindowForPaste(): boolean {
+    const child = [...this.businessWindows.values()].find(item => !item.closing && !item.window.isDestroyed() && item.window.isFocused())
+    if (child) {
+      child.window.hide()
+      return true
+    }
+    const target = this.currentTemporaryTarget
+    const featureEntry = [...this.windows.values()].find(item => !item.closing && !item.window.isDestroyed() && item.window.isFocused())
+      ?? (target?.kind === 'feature' && !target.closing && !target.window.isDestroyed() && target.window.isVisible() ? target : undefined)
+    if (!featureEntry) return false
+    this.closeMenuOverlay(featureEntry)
+    featureEntry.window.hide()
+    return true
+  }
   private shouldCloseWhenSwitched(entry: TemporaryTarget): boolean {
-    return entry.kind === 'manager' ? !entry.detached : entry.kind === 'translation'
-      || entry.presentationMode === 'attached' && entry.blurBehavior === 'temporary-hide'
+    return entry.kind === 'manager' ? !entry.detached
+      : entry.kind === 'translation' ? !entry.window.isAlwaysOnTop?.()
+      : entry.presentationMode === 'attached' && entry.blurBehavior === 'temporary-hide'
   }
   private closeSwitchedTarget(entry: TemporaryTarget): void {
     void this.closeTemporaryTarget(entry).catch(() => console.warn('[plugin-window] Previous temporary interface could not be closed.'))
@@ -382,6 +443,7 @@ export class PluginWindowManager {
       if (noLongerOwned || entry.window.isDestroyed() || entry.closing
         || entry.window.isMinimized() || entry.window.isFocused() || !entry.window.isEnabled() || entry.kind === 'feature' && [...this.businessWindows.values()].some(child => child.owner === entry && child.window.isFocused()) || this.deps.hasPendingHostDialogs?.(entry.window)) return
       if (entry.kind === 'manager' && entry.detached) return
+      if (entry.kind === 'translation' && entry.window.isAlwaysOnTop?.()) return
       if (entry.kind === 'feature') this.closeMenuOverlay(entry)
       if (entry.kind !== 'feature' || entry.presentationMode === 'attached' && entry.blurBehavior === 'temporary-hide') entry.window.hide()
     })
@@ -428,12 +490,6 @@ export class PluginWindowManager {
       return true
     }
     return false
-  }
-  private bindEscape(window: BrowserWindow): void {
-    window.webContents.on('before-input-event', (event, input) => {
-      if (input.type === 'keyDown' && input.key === 'Escape' && !input.isAutoRepeat
-        && !input.isComposing && !input.control && !input.meta && !input.alt && !input.shift && this.handleEscape(window)) event.preventDefault()
-    })
   }
   private bindFeatureInput(window: BrowserWindow): void {
     window.webContents.on('before-input-event', (event, input) => {
@@ -760,52 +816,74 @@ export class PluginWindowManager {
     if (entry?.closing) { await entry.closing; entry = this.windows.get(identity) }
     if (entry?.opening) { await entry.opening.catch(() => {}); entry = this.windows.get(identity) }
     if (!authority.isCurrent()) throw new Error('Feature authority revoked during activation.')
+    const floatingDirect = preferences.blurBehavior === 'background' && authority.featureId === 'pinscreen'
     if (entry && entry.packageHash === authority.snapshot.packageHash && entry.runtime.status.state === 'READY') {
       try {
         entry.runtime.updateContext(currentContext())
         entry.runtime.notifyEnter()
-        if (this.deps.presentWindow) await this.deps.presentWindow(entry.window)
-        this.focus(entry)
+        if (entry.floatingDirect) {
+          entry.window.setAlwaysOnTop(true, 'pop-up-menu')
+          if (this.deps.presentWindow) await this.deps.presentWindow(entry.window)
+          else entry.window.showInactive()
+        } else {
+          const detachedChild = [...this.businessWindows.values()].find(c => c.owner === entry && c.detached && !c.closing && !c.window.isDestroyed())
+          if (detachedChild && !entry.window.isVisible()) {
+            detachedChild.window.setAlwaysOnTop(true, 'pop-up-menu')
+            if (this.deps.presentWindow) await this.deps.presentWindow(detachedChild.window)
+            else detachedChild.window.showInactive()
+          } else {
+            if (this.deps.presentWindow) await this.deps.presentWindow(entry.window)
+            this.focus(entry)
+          }
+        }
       } finally { authority.revoke() }
       return
     }
     if (!entry) {
       const area = screen.getDisplayNearestPoint(screen.getCursorScreenPoint()).workArea
-      const minWidth = Math.min(area.width, Math.max(240, preferences.minWidth ?? 360))
-      const minHeight = Math.min(area.height, Math.max(160, preferences.minHeight ?? 260))
-      const width = Math.min(area.width, Math.max(minWidth, preferences.defaultWidth ?? DEFAULT_HOST_WIDTH))
-      const height = Math.min(area.height, Math.max(minHeight, preferences.defaultHeight ?? DEFAULT_HOST_HEIGHT))
+      const minWidth = Math.min(area.width, Math.max(240, preferences.minWidth ?? (floatingDirect ? 320 : 360)))
+      const minHeight = Math.min(area.height, Math.max(160, preferences.minHeight ?? (floatingDirect ? 240 : 260)))
+      const width = Math.min(area.width, Math.max(minWidth, preferences.defaultWidth ?? (floatingDirect ? 360 : DEFAULT_HOST_WIDTH)))
+      const height = floatingDirect
+        ? Math.min(Math.max(1, area.height - 24), Math.max(minHeight, Math.round(area.height * 0.65)))
+        : Math.min(area.height, Math.max(minHeight, preferences.defaultHeight ?? DEFAULT_HOST_HEIGHT))
+      const x = floatingDirect ? Math.round(area.x + area.width - width - 20) : Math.round(area.x + (area.width - width) / 2)
+      const y = floatingDirect ? Math.round(area.y + area.height - height - 20) : Math.round(area.y + (area.height - height) / 2)
       const window = new BrowserWindow({ title: feature.title || manifest.name, icon: this.icon(authority),
-        width, height, minWidth, minHeight, x: Math.round(area.x + (area.width - width) / 2), y: Math.round(area.y + (area.height - height) / 2),
+        width, height, minWidth, minHeight, ...(floatingDirect ? { maxWidth: 600, focusable: false, alwaysOnTop: true, fullscreenable: false, minimizable: false, maximizable: false, ...(typeof process !== 'undefined' && process.platform === 'win32' ? { type: 'toolbar' as const } : {}) } : {}),
+        x, y,
         resizable: preferences.resizable ?? true, show: false, frame: false, skipTaskbar: true, autoHideMenuBar: true, backgroundColor: this.deps.theme.current.backgroundColor,
         // The shell gets only the fixed Host chrome API. The child Runtime owns
         // the plugin document and its separate Web/Node bootstrap preferences.
-        webPreferences: { ...(this.deps.chromePreload ? { preload: this.deps.chromePreload } : {}), sandbox: true, nodeIntegration: false, contextIsolation: true, webviewTag: false },
+        ...(floatingDirect ? {} : { webPreferences: { ...(this.deps.chromePreload ? { preload: this.deps.chromePreload } : {}), sandbox: true, nodeIntegration: false, contextIsolation: true, webviewTag: false } }),
       })
+      if (floatingDirect) { window.setOpacity(0); window.setAlwaysOnTop(true, 'pop-up-menu') }
       this.deps.startupStage?.('browser-window-created')
-      window.webContents.setWindowOpenHandler(() => ({ action: 'deny' }))
-      window.setMenu(null)
-      window.webContents.on('will-navigate', event => event.preventDefault())
+      if (!floatingDirect) {
+        window.webContents.setWindowOpenHandler(() => ({ action: 'deny' }))
+        window.setMenu(null)
+        window.webContents.on('will-navigate', event => event.preventDefault())
+      }
       const runtime = this.deps.createRuntime(() => window.isDestroyed() ? null : window)
       const title = feature.title || manifest.name
       entry = { kind: 'feature', key: identity, ref: { pluginId: authority.snapshot.manifest.id, featureId: authority.featureId },
         developmentSessionId: authority.development?.sessionId, window, runtime, restarting: false, packageHash: authority.snapshot.packageHash,
-        blurBehavior: preferences.blurBehavior ?? 'temporary-hide', presentationMode: 'attached', title,
+        blurBehavior: preferences.blurBehavior ?? 'temporary-hide', presentationMode: floatingDirect ? 'detached' : 'attached', title,
         iconDataUrl: this.iconDataUrl(authority), loading: true,
-        chromeReady: this.deps.loadChrome?.(window) ?? Promise.resolve(), menuOpen: false, alwaysOnTop: false,
+        chromeReady: floatingDirect ? Promise.resolve() : (this.deps.loadChrome?.(window) ?? Promise.resolve()), menuOpen: false, alwaysOnTop: floatingDirect, floatingDirect,
         search: { visible: false, placeholder: '搜索', value: '', loading: false, error: '', items: [], focusToken: 0, valueToken: 0, revision: 0 } }
       this.windows.set(identity, entry)
       const owned = entry
-      this.bindFeatureInput(window)
-      const bounds = () => { if (!window.isDestroyed()) { const [width, height] = window.getContentSize(); runtime.setBounds({ x: 0, y: TITLEBAR_HEIGHT, width, height: height - TITLEBAR_HEIGHT }); runtime.setVisible(!owned.loading && !owned.search.visible); this.windowGeometryChanged(window) } }
+      if (!floatingDirect) this.bindFeatureInput(window)
+      const bounds = () => { if (!window.isDestroyed()) { const [width, height] = window.getContentSize(); const top = owned.floatingDirect ? 0 : TITLEBAR_HEIGHT; runtime.setBounds({ x: 0, y: top, width, height: Math.max(1, height - top) }); runtime.setVisible(!owned.loading && !owned.search.visible); this.windowGeometryChanged(window) } }
       const unsubscribe = runtime.subscribe(status => {
         bounds()
         if (status.state === 'FAULTED' || status.state === 'CLOSED' && !owned.restarting && !owned.closing) void this.closeEntry(owned)
       })
-      window.on('show', () => runtime.notifyVisibility(true))
-      window.on('hide', () => runtime.notifyVisibility(false))
-      window.on('minimize', () => runtime.notifyVisibility(false))
-      window.on('restore', () => runtime.notifyVisibility(window.isVisible()))
+      window.on('show', () => { if (!owned.loading) runtime.notifyVisibility(true) })
+      window.on('hide', () => { if (!owned.loading) runtime.notifyVisibility(false) })
+      window.on('minimize', () => { if (!owned.loading) runtime.notifyVisibility(false) })
+      window.on('restore', () => { if (!owned.loading) runtime.notifyVisibility(window.isVisible()) })
       window.on('resize', bounds)
       window.on('maximize', () => this.publishChromeState(owned))
       window.on('unmaximize', () => this.publishChromeState(owned))
@@ -822,22 +900,60 @@ export class PluginWindowManager {
     owned.title = manifest.features.find(feature => feature.id === authority.featureId)?.title || manifest.name
     owned.iconDataUrl = this.iconDataUrl(authority)
     owned.loading = true
+    const [initialWidth, initialHeight] = owned.window.getContentSize()
+    const contentTop = owned.floatingDirect ? 0 : TITLEBAR_HEIGHT
+    owned.runtime.setBounds({ x: 0, y: contentTop, width: initialWidth, height: Math.max(1, initialHeight - contentTop) })
     owned.runtime.setVisible(false)
-    this.publishChromeState(owned)
+    if (!owned.floatingDirect) this.publishChromeState(owned)
     owned.window.setTitle(owned.title)
     owned.window.setIcon(this.icon(authority))
     const runtimeOpening = owned.runtime.openAuthority(authority, currentContext())
-    const opening = Promise.all([owned.chromeReady, runtimeOpening]).then(async () => {
+    let runtimeFailed = false
+    runtimeOpening.catch(() => { runtimeFailed = true })
+    let shellPresented = false
+    // 外壳 chrome 就绪后先呈现窗口与 Loading 骨架，与插件渲染视图并行加载；
+    // 直开悬浮窗同样立刻通过 presentWindow 通知 Rust 关闭搜索框并在右下角静默显现，避免误报打开失败和等待感。
+    const shellPresentation = owned.floatingDirect
+      ? (async () => {
+          if (runtimeFailed || owned.closing || owned.window.isDestroyed()) return
+          owned.window.setAlwaysOnTop(true, 'pop-up-menu')
+          if (this.deps.presentWindow) await this.deps.presentWindow(owned.window)
+          else owned.window.showInactive()
+          shellPresented = true
+        })()
+      : owned.chromeReady.then(async () => {
+          if (runtimeFailed || owned.closing || owned.window.isDestroyed() || !owned.loading) return
+          this.publishChromeState(owned)
+          if (this.deps.presentWindow) await this.deps.presentWindow(owned.window)
+          if (runtimeFailed || owned.closing || owned.window.isDestroyed()) return
+          this.focus(owned)
+          shellPresented = true
+        })
+    const opening = Promise.all([shellPresentation, runtimeOpening]).then(async () => {
       if (owned.closing || owned.window.isDestroyed()) throw new Error('Feature window closed during activation.')
       owned.loading = false
       const [width, height] = owned.window.getContentSize()
-      owned.runtime.setBounds({ x: 0, y: TITLEBAR_HEIGHT, width, height: height - TITLEBAR_HEIGHT })
-      owned.runtime.setVisible(true)
+      const top = owned.floatingDirect ? 0 : TITLEBAR_HEIGHT
+      owned.runtime.setBounds({ x: 0, y: top, width, height: Math.max(1, height - top) })
+      owned.runtime.setVisible(!owned.search.visible)
       owned.restarting = false
-      this.publishChromeState(owned)
+      if (!owned.floatingDirect) this.publishChromeState(owned)
       owned.runtime.notifyEnter()
-      if (this.deps.presentWindow) await this.deps.presentWindow(owned.window)
-      this.focus(owned)
+      if (owned.floatingDirect) {
+        owned.window.setAlwaysOnTop(true, 'pop-up-menu')
+        if (!shellPresented) {
+          if (this.deps.presentWindow) await this.deps.presentWindow(owned.window)
+          else owned.window.showInactive()
+        } else {
+          if (owned.window.isVisible?.() !== false && !owned.window.isMinimized()) owned.runtime.notifyVisibility(true)
+        }
+      } else if (!shellPresented) {
+        if (this.deps.presentWindow) await this.deps.presentWindow(owned.window)
+        this.focus(owned)
+      } else {
+        if (owned.window.isVisible?.() !== false && !owned.window.isMinimized()) owned.runtime.notifyVisibility(true)
+        if (owned.window.isFocused()) this.focusFeatureContent(owned)
+      }
       const previous = owned.previousTemporaryTarget
       owned.previousTemporaryTarget = undefined
       if (previous && (this.currentTemporaryTarget === owned || this.currentTemporaryTarget === null)

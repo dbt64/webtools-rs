@@ -53,12 +53,14 @@ fn manager_surfaces_release_ownership_and_exit() {
         launcher_icons: RefCell::new(std::collections::HashMap::new()),
         config: Config {
             manager_exe: Some(std::env::var("WT_LIFECYCLE_MANAGER").unwrap()),
+            manager_grace_period_seconds: Some(0),
             ..Default::default()
         },
         runtime: RefCell::new(None),
         mcp_server: RefCell::new(None),
         ownership: webtools_ipc::HostOwnership::default(),
         active_session: RefCell::new(None),
+        hover_prewarm_generation: Rc::new(Cell::new(0)),
         pending_handoff: RefCell::new(None),
         focus_request_pending: Cell::new(false),
         launcher_focus_pending: Rc::new(Cell::new(false)),
@@ -82,6 +84,9 @@ fn manager_surfaces_release_ownership_and_exit() {
         file_hits: RefCell::new(Vec::new()),
         file_icon_pixels: RefCell::new(Vec::new()),
         file_category: Cell::new(crate::file_search::FileCategory::All),
+        selected_web_engine: RefCell::new(None),
+        last_preview_text: RefCell::new(String::new()),
+        clipboard_capsule: RefCell::new(None),
     });
     app.wire();
     // Owns its tray/Manager only; no singleton, global hotkeys or foreign windows.

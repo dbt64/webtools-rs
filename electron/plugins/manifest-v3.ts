@@ -1,5 +1,5 @@
-import type { ManifestV3 } from '../../plugin-sdk/runtime-v3/manifest-v3.mjs'
-import * as canonical from '../../plugin-sdk/runtime-v3/manifest-v3.mjs'
+import type { ManifestV3 } from 'webtools-plugin-sdk/internal/runtime-v3/manifest-v3.mjs'
+import * as canonical from 'webtools-plugin-sdk/internal/runtime-v3/manifest-v3.mjs'
 import { fail } from './errors.ts'
 
 declare const validated: unique symbol

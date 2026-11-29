@@ -1,6 +1,6 @@
 import type { UtilityProcess, ForkOptions } from 'electron'
 import { dirname, join } from 'node:path'
-import { validateCapabilityRequest } from '../../plugin-sdk/declarative-v1/web/capability-methods.mjs'
+import { validateCapabilityRequest } from 'webtools-plugin-sdk/internal/web/capability-methods.mjs'
 import { WebHostCapabilities, type InvocationTextContext, type WebCapabilityEffects } from './web-host-capabilities.ts'
 import type { WebFeatureAuthority } from './web-feature-authority.ts'
 import type { PluginStore } from './plugin-store.ts'
@@ -12,7 +12,7 @@ import { hasExactResultFields, parseFeatureTextResult, type FeatureTextResult } 
 export type NodeCommandOutcome = { readonly status: 'completed'; readonly result?: FeatureTextResult; readonly externalOpened?: true; readonly mcpResult?: Record<string, unknown> } | { readonly status: 'cancelled' }
 export interface NodeCommandOptions {
   readonly mcpInput?: Readonly<Record<string, unknown>>
-  readonly task?: import('../../plugin-sdk/declarative-v1/web/protocol.mjs').ScheduledTrigger
+  readonly task?: import('webtools-plugin-sdk/internal/web/protocol.mjs').ScheduledTrigger
   readonly resultTarget?: 'super-panel'
   readonly signal?: AbortSignal
   readonly effects?: Partial<Omit<WebCapabilityEffects, 'hasForegroundGesture'>>

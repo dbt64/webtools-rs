@@ -1,14 +1,36 @@
-// Colors copied from WPF LauncherThemePalette, shared by both native surfaces.
+// Minimal Neutral & Fluenzy palettes synced byte-for-byte with Manager v22 & Launcher/Panel v7 prototypes.
 export global HostTheme {
     in-out property <bool> light: false;
-    out property <color> surface: light ? #ffffff : #18191b;
-    out property <color> raised: light ? #f7f9fb : #202124;
-    out property <color> line: light ? #d6dee7 : #2c2d30;
-    out property <color> text: light ? #1b2633 : #f4f4f5;
-    out property <color> muted: light ? #5f6f80 : #a1a1aa;
-    out property <color> quiet: light ? #8491a0 : #85858d;
-    out property <color> accent: light ? #2868b2 : #e4e4e7;
-    out property <color> accent-soft: light ? #e7f0fb : #27282b;
-    out property <color> hover: light ? #edf2f7 : #242528;
-    out property <color> selected: light ? #e2edf9 : #2b2c30;
+    in-out property <bool> fluenzy: false;
+    out property <length> r-win: fluenzy ? 10px : 14px;
+    out property <length> r-card: fluenzy ? 10px : 14px;
+    out property <length> r-ctrl: fluenzy ? 8px : 10px;
+    out property <length> r-item: fluenzy ? 6px : 7px;
+    out property <color> surface: fluenzy ? (light ? #ffffff : #18181b) : (light ? #ffffff : #171717);
+    out property <color> sidebar: fluenzy ? (light ? #fafafa : #1e1e22) : (light ? #f7f7f7 : #222222);
+    out property <color> card: fluenzy ? (light ? #ffffff : #1f1f23) : (light ? #fdfdfd : #121212);
+    out property <color> raised: fluenzy ? (light ? #f5f5f5 : #242429) : (light ? #f4f4f5 : #1d1d1d);
+    out property <color> line: fluenzy ? (light ? #e5e5e5 : #282828) : (light ? #e8e8e8 : #282828);
+    out property <color> divider: light ? #00000012 : #ffffff14;
+    out property <color> input-border: fluenzy ? (light ? #e5e5e5 : #343434) : (light ? #d4d4d8 : #363636);
+    out property <color> text: fluenzy ? (light ? #0a0a0a : #fafafa) : (light ? #0f0f0f : #f5f5f5);
+    out property <color> muted: fluenzy ? (light ? #737373 : #a1a1a1) : (light ? #666666 : #9a9a9a);
+    out property <color> quiet: fluenzy ? #737373 : (light ? #767676 : #7e7e7e);
+    out property <color> accent: fluenzy ? (light ? #171717 : #f8fafc) : (light ? #171717 : #e5e5e5);
+    out property <color> accent-hover: light ? #2e2e2e : #ffffff;
+    out property <color> accent-ink: light ? #fafafa : #171717;
+    out property <color> accent-soft: fluenzy ? (light ? #f5f5f5 : #27272a) : (light ? #ececec : #2e2e2e);
+    out property <color> accent-text: fluenzy ? (light ? #171717 : #fafafa) : (light ? #171717 : #f5f5f5);
+    out property <color> link: light ? #1f42d0 : #7aa7f2;
+    out property <color> match-bg: light ? #1f42d01f : #7aa7f229;
+    out property <color> match-fg: light ? #1f42d0 : #7aa7f2;
+    out property <color> hover: fluenzy ? (light ? #f5f5f5 : #27272a) : (light ? #efefef : #282828);
+    out property <color> pill: fluenzy ? (light ? #f5f5f5 : #27272a) : (light ? #ececec : #272727);
+    out property <color> selected: fluenzy ? (light ? #f5f5f5 : #27272a) : (light ? #e6e6e6 : #343434);
+    out property <color> ok: light ? #10b981 : #4ade80;
+    out property <color> ok-bg: light ? #10b9811c : #4ade8021;
+    out property <color> warn: light ? #b45309 : #fbbf24;
+    out property <color> warn-bg: light ? #b453091a : #fbbf2421;
+    out property <color> err: fluenzy ? (light ? #e7000b : #ff6467) : (light ? #dc2626 : #f87171);
+    out property <color> err-bg: fluenzy ? (light ? #e7000b17 : #ff646721) : (light ? #dc262617 : #f8717121);
 }

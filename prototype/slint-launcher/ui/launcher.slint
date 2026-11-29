@@ -1,9 +1,9 @@
 export { HostTheme } from "theme.slint";
 import { HostTheme } from "theme.slint";
 import { FixtureIcons } from "fixture-icons.slint";
-import { VisualRow, HighlightPart } from "launcher-models.slint";
+import { VisualRow, HighlightPart, WebEngineOption } from "launcher-models.slint";
 import { ShortcutSections } from "launcher-shortcuts.slint";
-import { LineEdit, Button, ListView, ScrollView } from "std-widgets.slint";
+import { LineEdit, Button, ListView } from "std-widgets.slint";
 
 component HighlightedTitle inherits Rectangle {
     in property <string> title;
@@ -14,24 +14,57 @@ component HighlightedTitle inherits Rectangle {
     background: transparent;
 
     if root.parts.length == 0: Text {
-        width: 100%; height: 100%; text: root.title;
-        color: HostTheme.text; font-size: root.text-size; font-weight: root.text-weight;
+        width: 100%;
+        height: 100%;
+        text: root.title;
+        color: HostTheme.text;
+        font-size: root.text-size;
+        font-weight: root.text-weight;
+        vertical-alignment: center;
         overflow: elide;
     }
     if root.parts.length > 0: Rectangle {
-        width: 100%; height: 100%; clip: true; background: transparent;
+        width: 100%;
+        height: 100%;
+        clip: true;
+        background: transparent;
         line := HorizontalLayout {
-            x: 0px; y: 0px; width: self.preferred-width; height: parent.height; spacing: 0px;
-            for part in root.parts: Text {
-                text: part.text; color: part.highlighted ? #F18325 : HostTheme.text;
-                font-size: root.text-size; font-weight: root.text-weight;
+            x: 0px;
+            y: 0px;
+            width: self.preferred-width;
+            height: parent.height;
+            spacing: 0px;
+            alignment: start;
+            for part in root.parts: Rectangle {
+                width: part-txt.preferred-width + (part.highlighted ? 4px : 0px);
+                height: parent.height;
+                border-radius: 3px;
+                background: part.highlighted ? HostTheme.match-bg : transparent;
+                part-txt := Text {
+                    x: part.highlighted ? 2px : 0px;
+                    height: 100%;
+                    text: part.text;
+                    color: part.highlighted ? HostTheme.match-fg : HostTheme.text;
+                    font-size: root.text-size;
+                    font-weight: part.highlighted ? 600 : root.text-weight;
+                    vertical-alignment: center;
+                }
             }
         }
         if line.preferred-width > root.width: Rectangle {
-            x: parent.width - 16px; width: 16px; height: parent.height;
+            x: parent.width - 16px;
+            width: 16px;
+            height: parent.height;
             background: root.row-background;
-            Text { width: 100%; height: 100%; text: "…"; color: HostTheme.text;
-                font-size: root.text-size; font-weight: root.text-weight; }
+            Text {
+                width: 100%;
+                height: 100%;
+                text: "…";
+                color: HostTheme.text;
+                font-size: root.text-size;
+                font-weight: root.text-weight;
+                vertical-alignment: center;
+            }
         }
     }
 }
@@ -40,7 +73,7 @@ export component Launcher inherits Window {
     title: "WebTools Slint · Stage 2 fixture";
     width: 850px;
     height: 550px;
-    background: #181b22;
+    background: #171717;
     default-font-family: "Microsoft YaHei UI";
     in-out property <string> query;
     in property <[string]> rows;
@@ -57,7 +90,7 @@ export component Launcher inherits Window {
     VerticalLayout {
         padding: 20px;
         spacing: 10px;
-        Text { text: "WEBTOOLS  /  SLINT EXPERIMENT"; color: #899bb6; font-size: 13px; }
+        Text { text: "WEBTOOLS  /  SLINT EXPERIMENT"; color: #9a9a9a; font-size: 13px; }
         input := LineEdit {
             text <=> root.query;
             placeholder-text: "输入 App、alpha-001 或记事本";
@@ -73,7 +106,7 @@ export component Launcher inherits Window {
         ListView {
             for row[index] in root.rows: Rectangle {
                 height: 40px;
-                background: index == root.selected ? #2d405c : #202631;
+                background: index == root.selected ? #343434 : #1d1d1d;
                 HorizontalLayout {
                     padding-left: 10px;
                     padding-right: 10px;
@@ -84,43 +117,61 @@ export component Launcher inherits Window {
                         source: root.row-icons[index];
                         image-fit: contain;
                     }
-                    Text { text: row; color: #e5eaf1; vertical-alignment: center; }
+                    Text { text: row; color: #f5f5f5; vertical-alignment: center; }
                 }
                 TouchArea { clicked => { root.selected = index; root.choose(); } }
             }
         }
-        Text { text: root.status; color: #aab5c5; font-size: 12px; wrap: word-wrap; }
+        Text { text: root.status; color: #9a9a9a; font-size: 12px; wrap: word-wrap; }
         HorizontalLayout {
             Button { text: "清空"; clicked => { root.query = ""; root.query-edited(""); input.focus(); } }
             Button { text: "隐藏（Ctrl+Alt+Shift+F11 唤回）"; clicked => { root.dismiss(); } }
         }
     }
 }
+
 export component Panel inherits Window {
     title: "WebTools Super Panel";
     width: 420px;
     height: 140px;
-    background: #202631;
-    Text { text: "Super Panel · 选区动作"; color: #e5eaf1; font-size: 14px; }
-    Text { y: 28px; text: "NOACTIVATE probe"; color: #899bb6; font-size: 12px; }
+    background: #171717;
+    Text { text: "Super Panel · 选区动作"; color: #f5f5f5; font-size: 14px; }
+    Text { y: 28px; text: "NOACTIVATE probe"; color: #9a9a9a; font-size: 12px; }
 }
-export { VisualRow, HighlightPart } from "launcher-models.slint";
-// Production geometry: transparent outer margins and footer, opaque inner card.
+
+export { VisualRow, HighlightPart, WebEngineOption } from "launcher-models.slint";
+
+// Production geometry: borderless uTools-inspired card without bottom footer.
 export component Baseline inherits Window {
     title: "WebTools Launcher Replica";
     no-frame: true;
     width: 850px;
-    height: plugin-loading ? 128px : (query != "" ? 466px : (expanded ? 266px + (websites-expanded ? clamp(ceil(website-shortcuts.length / 6), 1, 4) * 60px : 60px) : 128px));
+    height: plugin-loading
+        ? 88px
+        : (has-clipboard-capsule
+            ? clamp(106px + max(1, rows.length) * 52px, 166px, 466px)
+            : (query != ""
+                ? ((!file-search-mode && search-mode == "web")
+                    ? (rows.length > 0 ? 210px : 196px)
+                    : ((!file-search-mode && search-mode == "websites" && rows.length == 0) ? 156px : 466px))
+                : (expanded ? 268px + (websites-expanded ? clamp(ceil(website-shortcuts.length / 6), 1, 4) * 60px : 60px) : 88px)));
 
     background: transparent;
-    default-font-family: "Segoe UI Variable Text";
-    default-font-size: 14px;
+    default-font-family: "Segoe UI Variable";
+    default-font-size: 13.5px;
     in-out property <string> query;
+    in-out property <bool> has-clipboard-capsule: false;
+    in-out property <string> clipboard-capsule-label: "";
+    in-out property <string> clipboard-capsule-kind: "";
     in-out property <bool> expanded: false;
     in-out property <int> selected: -1;
     in property <[VisualRow]> rows;
     in property <string> status;
+    in-out property <bool> status-is-error: false;
     in property <string> connection-status: "";
+    in property <string> search-mode: "";
+    in property <string> active-engine-name: "Google";
+    in property <[WebEngineOption]> web-engines;
     in property <bool> plugin-loading: false;
     property <int> plugin-loading-frame: 0;
     in property <bool> acrylic: false;
@@ -133,9 +184,12 @@ export component Baseline inherits Window {
     in-out property <bool> websites-expanded: false;
     in-out property <bool> file-search-mode: false;
     in property <[string]> file-categories;
+    in property <[int]> file-category-counts;
     in-out property <int> file-category-selected: 0;
     in-out property <bool> file-category-focused: false;
     in property <string> file-engine-source: "";
+    in property <bool> file-retry-visible: false;
+    in property <bool> file-settings-visible: false;
     in-out property <bool> file-menu-visible: false;
     in-out property <int> file-menu-action: 0;
     in-out property <bool> file-selected-is-folder: false;
@@ -148,6 +202,10 @@ export component Baseline inherits Window {
     callback drag-window();
     callback translate();
     callback open-manager();
+    callback prewarm-hover-changed(bool);
+    callback prewarm-now();
+    callback row-hovered(int, bool);
+    callback row-pressed(int);
     callback close-result();
     callback copy-result();
     callback refresh-shortcuts();
@@ -156,16 +214,33 @@ export component Baseline inherits Window {
     callback file-category-chosen(int);
     callback file-context-requested(int);
     callback file-operation-chosen(int);
+    callback web-engine-chosen(string);
+    callback retry-file-search();
+    callback open-file-settings();
+    callback paste-clipboard();
+    callback clear-clipboard-capsule();
+    callback edit-clipboard-capsule();
     public function focus-input() { input.focus(); }
     public function focus-input-at-end(byte-offset: int) { input.focus(); input.set-selection-offsets(byte-offset, byte-offset); }
+
+    private property <bool> has-text: root.query != "" || root.has-clipboard-capsule || input.preedit-text != "" || root.plugin-loading || root.status-is-error;
+    private property <string> active-mode-label: root.file-search-mode ? "file: 文件索引" :
+        (root.search-mode == "web" ? "? 网页搜索 · " + root.active-engine-name : (root.search-mode == "websites" ? "/ 仅搜收藏网址" : ""));
+    private property <string> active-inline-status: root.plugin-loading ? "正在打开窗口…" :
+        (root.status-is-error && !root.file-search-mode && root.status != "" ? "⚠ " + root.status :
+        (root.connection-status != "" ? root.connection-status :
+        (!root.file-search-mode && root.status != "" ? root.status : "")));
+
     Timer {
         interval: 80ms;
         running: root.plugin-loading;
         triggered => { root.plugin-loading-frame = root.plugin-loading-frame == 11 ? 0 : root.plugin-loading-frame + 1; }
     }
+
     forward-focus: keys;
     keys := FocusScope {
-        width: 100%; height: 100%;
+        width: 100%;
+        height: 100%;
         forward-focus: input;
         key-pressed(event) => {
             if event.text == Key.Escape {
@@ -177,132 +252,548 @@ export component Baseline inherits Window {
             if event.modifiers.control && event.text == Key.Return { root.translate(); return accept; }
             return reject;
         }
+
+        // Main card shell
         Rectangle {
-            x: 10px; y: 12px; width: 830px; height: root.height - 50px;
-            border-radius: 11px;
-            border-width: 1px; border-color: HostTheme.line;
-            background: root.acrylic ? (HostTheme.light ? #ffffffe6 : #18191be6) : HostTheme.surface;
-            drop-shadow-color: #00000035;
-            drop-shadow-blur: 8px; drop-shadow-offset-y: 2px;
+            x: 10px;
+            y: 10px;
+            width: 830px;
+            height: root.height - 20px;
+            border-radius: HostTheme.r-win;
+            border-width: 1px;
+            border-color: HostTheme.line;
+            background: root.acrylic ? (HostTheme.light ? #ffffffe6 : (HostTheme.fluenzy ? #18181be6 : #171717e6)) : HostTheme.surface;
+            drop-shadow-color: #00000050;
+            drop-shadow-blur: 14px;
+            drop-shadow-offset-y: 4px;
+            clip: true;
         }
-        // The background is draggable; interactive controls above it keep their input.
+
+        // Draggable background; interactive controls above keep pointer priority.
         TouchArea {
-            x: 10px; y: 0px; width: 830px; height: root.height;
+            x: 10px;
+            y: 10px;
+            width: 830px;
+            height: 68px;
             mouse-cursor: move;
             pointer-event(event) => {
                 if event.kind == PointerEventKind.down && event.button == PointerEventButton.left { root.drag-window(); }
             }
         }
-        Text {
-            x: 36px; y: 13px; width: 25px; height: 76px;
-            text: "⌕"; font-size: 25px; font-family: "Segoe UI Symbol";
-            color: HostTheme.muted; vertical-alignment: center;
-        }
-        input := TextInput {
-            x: 70px; y: 13px; width: 696px; height: 76px;
-            font-size: 19px; color: HostTheme.text; font-family: "Microsoft YaHei UI";
-            single-line: true; vertical-alignment: center;
-            selection-background-color: HostTheme.accent-soft; selection-foreground-color: HostTheme.text;
-            text <=> root.query;
-            key-pressed(event) => {
-                if root.file-search-mode && root.file-menu-visible {
-                    if event.text == Key.Escape { root.file-menu-visible = false; return accept; }
-                    if event.text == Key.UpArrow {
-                        root.file-menu-action = max(0, root.file-menu-action - 1);
-                        return accept;
-                    }
-                    if event.text == Key.DownArrow {
-                        root.file-menu-action = min(4, root.file-menu-action + 1);
-                        return accept;
-                    }
-                    if event.text == Key.Return {
-                        root.file-menu-visible = false;
-                        root.file-operation-chosen(root.file-menu-action);
-                        return accept;
-                    }
-                }
-                if root.file-search-mode && root.file-category-focused {
-                    if event.text == Key.DownArrow && root.file-categories.length > 0 {
-                        root.file-category-selected = root.file-category-selected + 1 < root.file-categories.length ? root.file-category-selected + 1 : 0;
-                        root.file-category-chosen(root.file-category-selected);
-                        return accept;
-                    }
-                    if event.text == Key.UpArrow && root.file-categories.length > 0 {
-                        root.file-category-selected = root.file-category-selected > 0 ? root.file-category-selected - 1 : root.file-categories.length - 1;
-                        root.file-category-chosen(root.file-category-selected);
-                        return accept;
-                    }
-                    if event.text == Key.Return {
-                        root.file-category-focused = false;
-                        return accept;
-                    }
-                }
-                if root.file-search-mode && root.rows.length > 0
-                    && event.modifiers.shift && event.text == Key.F10 {
-                    root.file-context-requested(root.selected);
-                    return accept;
-                }
-                if event.text == Key.Escape { root.dismiss(); return accept; }
-                if event.text == Key.DownArrow { root.move-selection(1); return accept; }
-                if event.text == Key.UpArrow { root.move-selection(-1); return accept; }
-                return reject;
-            }
-            edited => { root.query-edited(self.text); }
-            accepted => { root.submit(); }
-        }
-        // `query` contains committed text only. While an IME is composing,
-        // the pre-edit text is separate and the placeholder must stay hidden.
-        if root.query == "" && input.preedit-text == "": Text {
-            x: 70px; y: 13px; width: 696px; height: 76px;
-            text: "搜索应用，输入 ? 搜索网页";
-            font-size: 19px; color: HostTheme.light ? HostTheme.muted : #7C7C84; font-family: "Microsoft YaHei UI"; vertical-alignment: center;
-        }
-        // Clicking an empty search field focuses it; dragging it moves the window.
-        if root.query == "" && input.preedit-text == "": TouchArea {
-            x: 70px; y: 13px; width: 696px; height: 76px;
-            mouse-cursor: text;
-            pointer-event(event) => {
-                if event.kind == PointerEventKind.down && event.button == PointerEventButton.left {
-                    input.focus();
-                    root.drag-window();
-                }
-            }
-        }
+
+        // Left 42x40 search/expand trigger with bottom-right micro caret
         Rectangle {
-            x: 786px; y: 31px; width: 40px; height: 40px;
-            border-radius: 11px; background: #000000;
-            Image { x: 5px; y: 5px; width: 30px; height: 30px;
-                source: @image-url("assets/logo-mark.svg"); image-fit: contain; }
-            TouchArea {
-                width: 100%; height: 100%; mouse-cursor: pointer;
-                clicked => { root.open-manager(); }
+            x: 22px;
+            y: 24px;
+            width: 42px;
+            height: 40px;
+            border-radius: HostTheme.r-ctrl;
+            background: (!root.has-text && root.expanded)
+                ? HostTheme.accent-soft
+                : (trig-hit.has-hover ? HostTheme.hover : transparent);
+
+            Image {
+                x: 9px;
+                y: 10px;
+                width: 20px;
+                height: 20px;
+                source: @image-url("assets/search-outline.svg");
+                colorize: (!root.has-text && root.expanded)
+                    ? HostTheme.accent-text
+                    : (trig-hit.has-hover ? HostTheme.text : HostTheme.quiet);
+                image-fit: contain;
+            }
+
+            Image {
+                x: 29px;
+                y: 26px;
+                width: 7px;
+                height: 7px;
+                source: @image-url("assets/trig-caret.svg");
+                colorize: (!root.has-text && root.expanded) ? HostTheme.accent-text : HostTheme.quiet;
+                opacity: root.has-text ? 0 : (root.expanded ? 1 : 0.78);
+                transform-rotation: root.expanded ? 180deg : 0deg;
+                image-fit: contain;
+            }
+
+            trig-hit := TouchArea {
+                width: 100%;
+                height: 100%;
+                enabled: !root.plugin-loading;
+                mouse-cursor: pointer;
+                clicked => {
+                    if root.query != "" || root.status-is-error {
+                        root.query = "";
+                        root.query-edited("");
+                        root.expanded = true;
+                        root.refresh-shortcuts();
+                    } else {
+                        root.expanded = !root.expanded;
+                        root.websites-expanded = false;
+                        if root.expanded { root.refresh-shortcuts(); }
+                    }
+                    input.focus();
+                }
             }
         }
-        if root.plugin-loading: Image {
-            x: 781px; y: 26px; width: 50px; height: 50px;
-            source: @image-url("assets/loading-ring-frames.png");
-            image-fit: contain;
-            source-clip-x: root.plugin-loading-frame * 100;
-            source-clip-width: 100;
-            source-clip-height: 100;
-        }
-        if !root.plugin-loading && root.query != "" && root.file-search-mode: Rectangle {
-            x: 13px; y: 91px; width: 819px; height: root.height - 129px;
-            background: transparent;
+
+        // Input row body: prefix pill + TextInput + inline status pill + clear button
+        HorizontalLayout {
+            x: 72px;
+            y: 22px;
+            width: 704px;
+            height: 44px;
+            spacing: 8px;
+            alignment: stretch;
+
+            if root.has-clipboard-capsule: Rectangle {
+                width: min(244px, clip-lbl.preferred-width + (root.clipboard-capsule-kind == "text" ? 74px : 52px));
+                height: 30px;
+                y: 7px;
+                border-radius: 8px;
+                border-width: 1px;
+                border-color: HostTheme.line;
+                background: HostTheme.raised;
+
+                Image {
+                    x: 8px;
+                    y: 8px;
+                    width: 14px;
+                    height: 14px;
+                    source: root.clipboard-capsule-kind == "files"
+                        ? @image-url("assets/file-outline.svg")
+                        : (root.clipboard-capsule-kind == "image"
+                            ? @image-url("assets/image-outline.svg")
+                            : @image-url("assets/search-outline.svg"));
+                    colorize: HostTheme.accent-text;
+                    image-fit: contain;
+                }
+
+                clip-lbl := Text {
+                    x: 26px;
+                    width: parent.width - (root.clipboard-capsule-kind == "text" ? 68px : 46px);
+                    height: 100%;
+                    text: root.clipboard-capsule-label;
+                    font-size: 12.5px;
+                    font-weight: 500;
+                    color: HostTheme.text;
+                    vertical-alignment: center;
+                    overflow: elide;
+                }
+
+                if root.clipboard-capsule-kind == "text": Rectangle {
+                    x: parent.width - 40px;
+                    y: 6px;
+                    width: 18px;
+                    height: 18px;
+                    border-radius: 4px;
+                    background: clip-edit-hit.has-hover ? HostTheme.hover : transparent;
+                    Text {
+                        width: 100%;
+                        height: 100%;
+                        text: "✎";
+                        font-size: 11px;
+                        color: HostTheme.muted;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                    }
+                    clip-edit-hit := TouchArea {
+                        width: 100%;
+                        height: 100%;
+                        mouse-cursor: pointer;
+                        clicked => { root.edit-clipboard-capsule(); }
+                    }
+                }
+
+                Rectangle {
+                    x: parent.width - 21px;
+                    y: 6px;
+                    width: 18px;
+                    height: 18px;
+                    border-radius: 4px;
+                    background: clip-x-hit.has-hover ? HostTheme.hover : transparent;
+                    Image {
+                        x: 4px;
+                        y: 4px;
+                        width: 10px;
+                        height: 10px;
+                        source: @image-url("assets/close-outline.svg");
+                        colorize: HostTheme.muted;
+                        image-fit: contain;
+                    }
+                    clip-x-hit := TouchArea {
+                        width: 100%;
+                        height: 100%;
+                        mouse-cursor: pointer;
+                        clicked => { root.clear-clipboard-capsule(); }
+                    }
+                }
+            }
+
+            if !root.has-clipboard-capsule && root.active-mode-label != "": Rectangle {
+                width: mode-lbl.preferred-width + 32px;
+                height: 28px;
+                y: 8px;
+                border-radius: 7px;
+                background: HostTheme.accent-soft;
+
+                mode-lbl := Text {
+                    x: 9px;
+                    height: 100%;
+                    text: root.active-mode-label;
+                    font-size: 12px;
+                    font-weight: 600;
+                    color: HostTheme.accent-text;
+                    vertical-alignment: center;
+                }
+
+                Rectangle {
+                    x: parent.width - 21px;
+                    y: 6px;
+                    width: 16px;
+                    height: 16px;
+                    border-radius: 4px;
+                    background: mode-x-hit.has-hover ? HostTheme.hover : transparent;
+                    Image {
+                        x: 3px;
+                        y: 3px;
+                        width: 10px;
+                        height: 10px;
+                        source: @image-url("assets/close-outline.svg");
+                        colorize: HostTheme.accent-text;
+                        image-fit: contain;
+                    }
+                    mode-x-hit := TouchArea {
+                        width: 100%;
+                        height: 100%;
+                        mouse-cursor: pointer;
+                        clicked => {
+                            root.query = "";
+                            root.query-edited("");
+                            input.focus();
+                        }
+                    }
+                }
+            }
+
             Rectangle {
-                x: 0px; y: 0px; width: 154px; height: parent.height;
-                Text { x: 14px; y: 10px; width: 125px; height: 17px;
-                    text: "文件类型"; color: HostTheme.muted; font-size: 10px; font-weight: 600; }
+                horizontal-stretch: 1;
+                height: 44px;
+                background: transparent;
+
+                input := TextInput {
+                    x: 0px;
+                    y: 0px;
+                    width: parent.width;
+                    height: 44px;
+                    font-size: 18px;
+                    color: HostTheme.text;
+                    font-family: "Microsoft YaHei UI";
+                    single-line: true;
+                    vertical-alignment: center;
+                    selection-background-color: HostTheme.accent-soft;
+                    selection-foreground-color: HostTheme.text;
+                    text <=> root.query;
+                    key-pressed(event) => {
+                        if !root.file-search-mode && root.query == "" && event.modifiers.control
+                            && (event.text == "v" || event.text == "V") {
+                            root.paste-clipboard();
+                            return accept;
+                        }
+                        if root.has-clipboard-capsule && root.query == "" && event.text == Key.Backspace {
+                            root.clear-clipboard-capsule();
+                            return accept;
+                        }
+                        if root.file-search-mode && root.file-menu-visible {
+                            if event.text == Key.Escape { root.file-menu-visible = false; return accept; }
+                            if event.text == Key.UpArrow {
+                                root.file-menu-action = max(0, root.file-menu-action - 1);
+                                return accept;
+                            }
+                            if event.text == Key.DownArrow {
+                                root.file-menu-action = min(4, root.file-menu-action + 1);
+                                return accept;
+                            }
+                            if event.text == Key.Return {
+                                root.file-menu-visible = false;
+                                root.file-operation-chosen(root.file-menu-action);
+                                return accept;
+                            }
+                        }
+                        if root.file-search-mode && root.file-category-focused {
+                            if event.text == Key.DownArrow && root.file-categories.length > 0 {
+                                root.file-category-selected = root.file-category-selected + 1 < root.file-categories.length ? root.file-category-selected + 1 : 0;
+                                root.file-category-chosen(root.file-category-selected);
+                                return accept;
+                            }
+                            if event.text == Key.UpArrow && root.file-categories.length > 0 {
+                                root.file-category-selected = root.file-category-selected > 0 ? root.file-category-selected - 1 : root.file-categories.length - 1;
+                                root.file-category-chosen(root.file-category-selected);
+                                return accept;
+                            }
+                            if event.text == Key.Return {
+                                root.file-category-focused = false;
+                                return accept;
+                            }
+                        }
+                        if root.file-search-mode && root.rows.length > 0
+                            && event.modifiers.shift && event.text == Key.F10 {
+                            root.file-context-requested(root.selected);
+                            return accept;
+                        }
+                        if event.text == Key.Escape {
+                            if root.has-clipboard-capsule {
+                                root.clear-clipboard-capsule();
+                            } else {
+                                root.dismiss();
+                            }
+                            return accept;
+                        }
+                        if event.text == Key.DownArrow { root.move-selection(1); return accept; }
+                        if event.text == Key.UpArrow { root.move-selection(-1); return accept; }
+                        return reject;
+                    }
+                    edited => { root.query-edited(self.text); }
+                    accepted => { root.submit(); }
+                }
+
+                if root.query == "" && input.preedit-text == "": Text {
+                    x: 0px;
+                    y: 0px;
+                    width: parent.width;
+                    height: 44px;
+                    text: root.has-clipboard-capsule ? "搜索处理功能…" : "搜索应用、网址、插件，或输入 ? / file: 进入专项模式";
+                    font-size: 16.5px;
+                    color: HostTheme.quiet;
+                    font-family: "Microsoft YaHei UI";
+                    vertical-alignment: center;
+                    overflow: elide;
+                }
+
+                if root.query == "" && input.preedit-text == "": TouchArea {
+                    x: 0px;
+                    y: 0px;
+                    width: parent.width;
+                    height: 44px;
+                    mouse-cursor: text;
+                    pointer-event(event) => {
+                        if event.kind == PointerEventKind.down && event.button == PointerEventButton.left {
+                            input.focus();
+                            root.drag-window();
+                        }
+                    }
+                }
+            }
+
+            if root.active-inline-status != "": Rectangle {
+                width: min(260px, status-lbl.preferred-width + (root.plugin-loading ? 32px : 20px));
+                height: 26px;
+                y: 9px;
+                border-radius: 13px;
+                border-width: root.status-is-error ? 1px : 0px;
+                border-color: HostTheme.err;
+                background: root.status-is-error ? HostTheme.err-bg : HostTheme.accent-soft;
+
+                if root.plugin-loading: Rectangle {
+                    x: 10px;
+                    y: 10px;
+                    width: 6px;
+                    height: 6px;
+                    border-radius: 3px;
+                    background: HostTheme.link;
+                }
+
+                status-lbl := Text {
+                    x: root.plugin-loading ? 21px : 10px;
+                    width: parent.width - (root.plugin-loading ? 30px : 20px);
+                    height: 100%;
+                    text: root.active-inline-status;
+                    font-size: 12px;
+                    font-weight: 500;
+                    color: root.status-is-error ? HostTheme.err : HostTheme.accent-text;
+                    vertical-alignment: center;
+                    overflow: elide;
+                }
+            }
+
+            if root.query != "" || root.plugin-loading || root.status-is-error: Rectangle {
+                width: 28px;
+                height: 28px;
+                y: 8px;
+                border-radius: 7px;
+                background: clear-hit.has-hover ? HostTheme.hover : transparent;
+                Image {
+                    x: 7px;
+                    y: 7px;
+                    width: 14px;
+                    height: 14px;
+                    source: @image-url("assets/close-outline.svg");
+                    colorize: clear-hit.has-hover ? HostTheme.text : HostTheme.quiet;
+                    image-fit: contain;
+                }
+                clear-hit := TouchArea {
+                    width: 100%;
+                    height: 100%;
+                    mouse-cursor: pointer;
+                    clicked => {
+                        root.status-is-error = false;
+                        root.query = "";
+                        root.query-edited("");
+                        input.focus();
+                    }
+                }
+            }
+        }
+
+        // Right circular W brand button + spinning loading ring
+        Rectangle {
+            x: 784px;
+            y: 21px;
+            width: 46px;
+            height: 46px;
+            background: transparent;
+
+            Rectangle {
+                x: 6px;
+                y: 6px;
+                width: 34px;
+                height: 34px;
+                border-radius: 17px;
+                background: #000000;
+                border-width: 1px;
+                border-color: #ffffff29;
+                opacity: brand-hit.has-hover ? 0.88 : 1;
+
+                Image {
+                    x: 0px;
+                    y: 0px;
+                    width: 34px;
+                    height: 34px;
+                    source: @image-url("assets/logo-mark.svg");
+                    image-fit: contain;
+                }
+
+                brand-hit := TouchArea {
+                    width: 100%;
+                    height: 100%;
+                    mouse-cursor: pointer;
+                    pointer-event(event) => {
+                        if event.kind == PointerEventKind.down && event.button == PointerEventButton.left {
+                            root.prewarm-now();
+                        }
+                    }
+                    changed has-hover => { root.prewarm-hover-changed(self.has-hover); }
+                    clicked => { root.open-manager(); }
+                }
+            }
+
+            if root.plugin-loading: Image {
+                x: -2px;
+                y: -2px;
+                width: 50px;
+                height: 50px;
+                source: @image-url("assets/loading-ring-frames.png");
+                image-fit: contain;
+                source-clip-x: root.plugin-loading-frame * 100;
+                source-clip-width: 100;
+                source-clip-height: 100;
+            }
+        }
+
+        // Hairline separator when body is expanded
+        if !root.plugin-loading && (root.query != "" || root.has-clipboard-capsule || root.expanded): Rectangle {
+            x: 10px;
+            y: 78px;
+            width: 830px;
+            height: 1px;
+            background: HostTheme.divider;
+        }
+
+        // L6: file: two-column split view
+        if !root.plugin-loading && root.query != "" && root.file-search-mode: Rectangle {
+            x: 10px;
+            y: 79px;
+            width: 830px;
+            height: root.height - 89px;
+            background: transparent;
+            clip: true;
+
+            Rectangle {
+                x: 0px;
+                y: 0px;
+                width: 174px;
+                height: parent.height;
+                background: HostTheme.sidebar;
+
+                Text {
+                    x: 16px;
+                    y: 12px;
+                    width: 142px;
+                    height: 18px;
+                    text: "文件类型";
+                    color: HostTheme.quiet;
+                    font-size: 12px;
+                    font-weight: 600;
+                    vertical-alignment: center;
+                }
+
                 for category[index] in root.file-categories: Rectangle {
-                    x: 10px; y: 34px + index * 35px; width: 128px; height: 32px;
-                    border-radius: 6px;
+                    x: 8px;
+                    y: 36px + index * 36px;
+                    width: 158px;
+                    height: 33px;
+                    border-radius: 7px;
                     border-width: root.file-category-focused && root.file-category-selected == index ? 1px : 0px;
                     border-color: HostTheme.accent;
-                    background: root.file-category-selected == index ? HostTheme.selected : (category-hit.has-hover ? HostTheme.hover : transparent);
-                    Text { x: 8px; width: parent.width - 16px; height: 100%; text: category;
-                        color: HostTheme.text; font-size: 11px; vertical-alignment: center; }
+                    background: root.file-category-selected == index
+                        ? HostTheme.selected
+                        : (category-hit.has-hover ? HostTheme.hover : transparent);
+
+                    Image {
+                        x: 9px;
+                        y: 9px;
+                        width: 15px;
+                        height: 15px;
+                        source: index == 1
+                            ? @image-url("assets/folder-outline.svg")
+                            : (index == 2
+                                ? @image-url("assets/terminal-outline.svg")
+                                : (index == 4
+                                    ? @image-url("assets/image-outline.svg")
+                                    : (index == 7
+                                        ? @image-url("assets/archive-outline.svg")
+                                        : @image-url("assets/file-outline.svg"))));
+                        colorize: root.file-category-selected == index ? HostTheme.text : HostTheme.muted;
+                        image-fit: contain;
+                    }
+
+                    Text {
+                        x: 31px;
+                        width: parent.width - 62px;
+                        height: 100%;
+                        text: category;
+                        color: root.file-category-selected == index ? HostTheme.text : HostTheme.muted;
+                        font-size: 12.5px;
+                        font-weight: root.file-category-selected == index ? 600 : 400;
+                        vertical-alignment: center;
+                        overflow: elide;
+                    }
+
+                    if index < root.file-category-counts.length: Text {
+                        x: parent.width - 34px;
+                        width: 26px;
+                        height: 100%;
+                        text: root.file-category-counts[index];
+                        color: HostTheme.quiet;
+                        font-size: 11.5px;
+                        horizontal-alignment: right;
+                        vertical-alignment: center;
+                    }
+
                     category-hit := TouchArea {
-                        width: 100%; height: 100%; mouse-cursor: pointer;
+                        width: 100%;
+                        height: 100%;
+                        mouse-cursor: pointer;
                         clicked => {
                             input.focus();
                             root.file-category-focused = true;
@@ -313,48 +804,183 @@ export component Baseline inherits Window {
                     }
                 }
             }
-            Rectangle { x: 154px; width: 1px; height: parent.height; background: HostTheme.line; }
+
             Rectangle {
-                x: 155px; width: parent.width - 155px; height: parent.height;
-                Text { x: 14px; y: 5px; width: 240px; height: 18px;
-                    text: "文件搜索结果"; color: HostTheme.text; font-size: 11px; font-weight: 600; }
-                Text { x: 250px; y: 5px; width: parent.width - 265px; height: 18px;
-                    text: root.file-engine-source != "" ? root.file-engine-source : root.status;
-                    color: HostTheme.muted; font-size: 10px; horizontal-alignment: right; overflow: elide; }
+                x: 174px;
+                y: 0px;
+                width: 1px;
+                height: parent.height;
+                background: HostTheme.divider;
+            }
+
+            Rectangle {
+                x: 175px;
+                y: 0px;
+                width: parent.width - 175px;
+                height: parent.height;
+                background: transparent;
+
+                Text {
+                    x: 16px;
+                    y: 12px;
+                    width: 220px;
+                    height: 18px;
+                    text: "文件搜索结果";
+                    color: HostTheme.text;
+                    font-size: 12.5px;
+                    font-weight: 600;
+                    vertical-alignment: center;
+                }
+
+                Text {
+                    x: 220px;
+                    y: 12px;
+                    width: parent.width - 236px;
+                    height: 18px;
+                    text: root.file-engine-source != ""
+                        ? root.file-engine-source
+                        : (root.status-is-error
+                            ? "Everything · 启动失败"
+                            : (root.file-settings-visible
+                                ? "Everything 未启用"
+                                : (root.status != "" ? root.status : "Everything · 已就绪")));
+                    color: root.status-is-error ? HostTheme.err : HostTheme.quiet;
+                    font-size: 12px;
+                    font-weight: root.status-is-error ? 600 : 400;
+                    horizontal-alignment: right;
+                    vertical-alignment: center;
+                    overflow: elide;
+                }
+
                 if root.rows.length > 0: file-results := Flickable {
-                    x: 14px; y: 26px; width: parent.width - 24px; height: parent.height - 28px;
-                    content-width: self.width; content-height: root.rows.length * 44px;
+                    x: 12px;
+                    y: 36px;
+                    width: parent.width - 24px;
+                    height: parent.height - 44px;
+                    content-width: self.width;
+                    content-height: root.rows.length * 48px;
+                    mouse-drag-pan-enabled: false;
+
                     for row[index] in root.rows: Rectangle {
-                        x: 0px; y: index * 44px; width: parent.width; height: 42px;
-                        border-radius: 7px;
-                        background: root.selected == index ? HostTheme.selected : (file-row.has-hover ? HostTheme.hover : transparent);
+                        x: 0px;
+                        y: index * 48px;
+                        width: parent.width;
+                        height: 46px;
+                        border-radius: 8px;
+                        background: root.selected == index
+                            ? HostTheme.selected
+                            : (file-row.has-hover ? HostTheme.hover : transparent);
+
                         Rectangle {
-                            x: 5px; y: 4px; width: 34px; height: 34px; border-radius: 9px;
+                            x: 8px;
+                            y: 8px;
+                            width: 30px;
+                            height: 30px;
+                            border-radius: 8px;
                             background: HostTheme.accent-soft;
-                            if row.has-icon: Image { x: 3px; y: 3px; width: 28px; height: 28px; source: row.icon; image-fit: contain; }
-                            if !row.has-icon: Text {
-                                width: 100%; height: 100%;
-                                text: row.icon-index == 1 ? "📁" : (row.icon-index == 2 ? "▣" : (row.icon-index == 3 ? "▤" : (row.icon-index == 4 ? "▧" : (row.icon-index == 5 ? "▷" : (row.icon-index == 6 ? "♪" : (row.icon-index == 7 ? "▦" : "◇"))))));
-                                color: HostTheme.accent; font-family: "Segoe UI Symbol"; font-size: 16px;
-                                horizontal-alignment: center; vertical-alignment: center;
+
+                            if row.has-icon: Image {
+                                x: 4px;
+                                y: 4px;
+                                width: 22px;
+                                height: 22px;
+                                source: row.icon;
+                                image-fit: contain;
+                            }
+                            if !row.has-icon: Image {
+                                x: 7px;
+                                y: 7px;
+                                width: 16px;
+                                height: 16px;
+                                source: row.icon-index == 1
+                                    ? @image-url("assets/folder-outline.svg")
+                                    : (row.icon-index == 2
+                                        ? @image-url("assets/terminal-outline.svg")
+                                        : (row.icon-index == 4
+                                            ? @image-url("assets/image-outline.svg")
+                                            : (row.icon-index == 7
+                                                ? @image-url("assets/archive-outline.svg")
+                                                : @image-url("assets/file-outline.svg"))));
+                                colorize: HostTheme.accent-text;
+                                image-fit: contain;
                             }
                         }
-                        HighlightedTitle { x: 48px; y: 3px; width: parent.width - 72px; height: 18px;
-                            title: row.title; parts: row.title-parts; text-size: 12px; text-weight: 400;
-                            row-background: root.selected == index ? HostTheme.selected : (file-row.has-hover ? HostTheme.hover : HostTheme.surface); }
-                        Text { x: 48px; y: 21px; width: parent.width - 72px; height: 16px;
-                            text: row.subtitle; color: HostTheme.muted; font-size: 10px; overflow: elide; }
-                        if index == root.selected: Text { x: parent.width - 24px; width: 18px; height: parent.height;
-                            text: "↵"; color: HostTheme.muted; font-size: 15px; horizontal-alignment: center; vertical-alignment: center; }
+
+                        HighlightedTitle {
+                            x: 48px;
+                            y: 5px;
+                            width: parent.width - 88px;
+                            height: 19px;
+                            title: row.title;
+                            parts: row.title-parts;
+                            text-size: 13.5px;
+                            text-weight: 500;
+                            row-background: root.selected == index
+                                ? HostTheme.selected
+                                : (file-row.has-hover ? HostTheme.hover : HostTheme.surface);
+                        }
+
+                        Text {
+                            x: 48px;
+                            y: 24px;
+                            width: parent.width - 88px;
+                            height: 16px;
+                            text: row.subtitle;
+                            color: HostTheme.muted;
+                            font-size: 11.5px;
+                            overflow: elide;
+                        }
+
                         file-row := TouchArea {
-                            width: 100%; height: 100%; mouse-cursor: pointer;
-                            clicked => { root.file-category-focused = false; root.selected = index; root.file-menu-visible = false; root.submit(); }
+                            width: parent.width - 36px;
+                            height: 100%;
+                            mouse-cursor: pointer;
+                            clicked => {
+                                root.file-category-focused = false;
+                                root.selected = index;
+                                root.file-menu-visible = false;
+                                root.submit();
+                            }
                             pointer-event(event) => {
                                 if event.kind == PointerEventKind.down && event.button == PointerEventButton.right {
                                     root.selected = index;
                                     root.file-menu-action = 0;
-                                    root.file-menu-x = clamp(155px + 14px + self.mouse-x, 0px, root.width - 205px);
-                                    root.file-menu-y = clamp(26px + index * 44px - file-results.content-y + self.mouse-y, 0px, root.height - 319px);
+                                    root.file-menu-x = clamp(175px + 12px + self.mouse-x, 12px, parent.width - 216px);
+                                    root.file-menu-y = clamp(36px + index * 48px - file-results.content-y + self.mouse-y, 36px, parent.height - 196px);
+                                    root.file-menu-visible = true;
+                                    root.file-context-requested(index);
+                                }
+                            }
+                        }
+
+                        Rectangle {
+                            x: parent.width - 34px;
+                            y: 10px;
+                            width: 26px;
+                            height: 26px;
+                            border-radius: 6px;
+                            opacity: root.selected == index || file-row.has-hover || file-more-hit.has-hover ? 1 : 0;
+                            background: file-more-hit.has-hover ? HostTheme.pill : transparent;
+
+                            Image {
+                                x: 6px;
+                                y: 6px;
+                                width: 14px;
+                                height: 14px;
+                                source: @image-url("assets/more-dots.svg");
+                                colorize: file-more-hit.has-hover ? HostTheme.text : HostTheme.muted;
+                                image-fit: contain;
+                            }
+
+                            file-more-hit := TouchArea {
+                                width: 100%;
+                                height: 100%;
+                                mouse-cursor: pointer;
+                                clicked => {
+                                    root.selected = index;
+                                    root.file-menu-action = 0;
+                                    root.file-menu-x = parent.x + 175px - 172px;
+                                    root.file-menu-y = clamp(36px + index * 48px - file-results.content-y + 34px, 36px, parent.height - 196px);
                                     root.file-menu-visible = true;
                                     root.file-context-requested(index);
                                 }
@@ -362,137 +988,453 @@ export component Baseline inherits Window {
                         }
                     }
                 }
-                if root.rows.length == 0: Text {
-                    x: 14px; y: 58px; width: parent.width - 28px; height: 28px;
-                    text: root.status != "" ? root.status : "没有找到匹配的文件或文件夹。";
-                    color: HostTheme.muted; font-size: 12px; vertical-alignment: center;
+
+                if root.rows.length == 0: Rectangle {
+                    x: 16px;
+                    y: 44px;
+                    width: parent.width - 32px;
+                    height: root.file-retry-visible || root.file-settings-visible ? 116px : 64px;
+                    border-radius: 10px;
+                    border-width: root.status-is-error ? 1px : 0px;
+                    border-color: HostTheme.err;
+                    background: root.status-is-error ? HostTheme.err-bg : transparent;
+
+                    if root.status-is-error: Text {
+                        x: 16px;
+                        y: 14px;
+                        width: parent.width - 32px;
+                        height: 20px;
+                        text: "Everything 已启用，但未能启动文件索引引擎";
+                        color: HostTheme.err;
+                        font-size: 13px;
+                        font-weight: 600;
+                        vertical-alignment: center;
+                    }
+
+                    Text {
+                        x: 16px;
+                        y: root.status-is-error ? 36px : 10px;
+                        width: parent.width - 32px;
+                        height: 36px;
+                        text: root.status != "" ? root.status : "没有找到匹配的文件或文件夹。";
+                        color: root.status-is-error ? HostTheme.text : HostTheme.muted;
+                        font-size: 12.5px;
+                        vertical-alignment: top;
+                        wrap: word-wrap;
+                    }
+
+                    if root.file-retry-visible || root.file-settings-visible: HorizontalLayout {
+                        x: 16px;
+                        y: 76px;
+                        width: self.preferred-width;
+                        height: 28px;
+                        spacing: 8px;
+                        alignment: start;
+
+                        if root.file-retry-visible: Rectangle {
+                            width: retry-lbl.preferred-width + 24px;
+                            height: 28px;
+                            border-radius: 7px;
+                            background: retry-hit.has-hover ? HostTheme.accent-hover : HostTheme.accent;
+                            retry-lbl := Text {
+                                width: 100%;
+                                height: 100%;
+                                text: "重试启动";
+                                color: HostTheme.accent-ink;
+                                font-size: 12px;
+                                font-weight: 600;
+                                horizontal-alignment: center;
+                                vertical-alignment: center;
+                            }
+                            retry-hit := TouchArea {
+                                width: 100%;
+                                height: 100%;
+                                mouse-cursor: pointer;
+                                clicked => { root.retry-file-search(); }
+                            }
+                        }
+
+                        if root.file-settings-visible: Rectangle {
+                            width: settings-lbl.preferred-width + 24px;
+                            height: 28px;
+                            border-radius: 7px;
+                            border-width: 1px;
+                            border-color: HostTheme.line;
+                            background: settings-hit.has-hover
+                                ? HostTheme.hover
+                                : (root.file-retry-visible ? HostTheme.pill : HostTheme.accent);
+                            settings-lbl := Text {
+                                width: 100%;
+                                height: 100%;
+                                text: "前往 Launcher 设置";
+                                color: root.file-retry-visible ? HostTheme.text : HostTheme.accent-ink;
+                                font-size: 12px;
+                                font-weight: 600;
+                                horizontal-alignment: center;
+                                vertical-alignment: center;
+                            }
+                            settings-hit := TouchArea {
+                                width: 100%;
+                                height: 100%;
+                                mouse-cursor: pointer;
+                                clicked => { root.open-file-settings(); }
+                            }
+                        }
+                    }
                 }
             }
+
             if root.file-menu-visible: TouchArea {
-                width: parent.width; height: parent.height;
+                width: parent.width;
+                height: parent.height;
                 clicked => { root.file-menu-visible = false; }
             }
+
             if root.file-menu-visible: Rectangle {
-                x: clamp(root.file-menu-x, 0px, parent.width - 205px);
-                y: clamp(root.file-menu-y, 0px, parent.height - 190px);
-                width: 198px; height: 184px; border-radius: 8px;
-                border-width: 1px; border-color: HostTheme.line; background: HostTheme.raised;
+                x: clamp(root.file-menu-x, 180px, parent.width - 214px);
+                y: clamp(root.file-menu-y, 32px, parent.height - 194px);
+                width: 204px;
+                height: 186px;
+                border-radius: 10px;
+                border-width: 1px;
+                border-color: HostTheme.line;
+                background: HostTheme.sidebar;
+                drop-shadow-color: #00000070;
+                drop-shadow-blur: 18px;
+                drop-shadow-offset-y: 6px;
+
                 for label[index] in ["打开", "在文件夹中显示", "复制文件或文件夹", "复制文件路径", "复制上级文件夹路径"]: Rectangle {
-                    x: 5px; y: 5px + index * 34px; width: parent.width - 10px; height: 32px;
-                    border-radius: 6px;
-                    background: root.file-menu-action == index ? HostTheme.selected : (menu-hit.has-hover ? HostTheme.hover : transparent);
-                    Text { x: 9px; width: parent.width - 18px; height: 100%;
+                    x: 5px;
+                    y: 5px + index * 34px + (index >= 2 ? 7px : 0px);
+                    width: parent.width - 10px;
+                    height: 32px;
+                    border-radius: 7px;
+                    background: root.file-menu-action == index
+                        ? HostTheme.selected
+                        : (menu-hit.has-hover ? HostTheme.hover : transparent);
+
+                    Text {
+                        x: 10px;
+                        width: parent.width - 20px;
+                        height: 100%;
                         text: index == 2 ? (root.file-selected-is-folder ? "复制文件夹" : "复制文件") : label;
-                        color: HostTheme.text; font-size: 11px; vertical-alignment: center; }
+                        color: HostTheme.text;
+                        font-size: 12.5px;
+                        vertical-alignment: center;
+                    }
+
                     menu-hit := TouchArea {
-                        width: 100%; height: 100%; mouse-cursor: pointer;
+                        width: 100%;
+                        height: 100%;
+                        mouse-cursor: pointer;
                         clicked => {
                             root.file-menu-visible = false;
-                        root.file-category-focused = false;
+                            root.file-category-focused = false;
                             root.file-operation-chosen(index);
+                        }
+                    }
+                }
+
+                Rectangle {
+                    x: 11px;
+                    y: 76px;
+                    width: parent.width - 22px;
+                    height: 1px;
+                    background: HostTheme.divider;
+                }
+            }
+        }
+
+        // L3/L4/L5: Flat search results (no group headers)
+        if !root.plugin-loading && (root.query != "" || root.has-clipboard-capsule) && !root.file-search-mode: Rectangle {
+            x: 10px;
+            y: 79px;
+            width: 830px;
+            height: root.height - 89px;
+            background: transparent;
+            clip: true;
+
+            if root.rows.length > 0: Rectangle {
+                x: 0px;
+                y: 0px;
+                width: parent.width;
+                height: root.search-mode == "web" ? parent.height - 46px : parent.height;
+                background: transparent;
+
+                results := Flickable {
+                    x: 10px;
+                    y: 8px;
+                    width: 800px;
+                    height: parent.height - 16px;
+                    mouse-drag-pan-enabled: false;
+                    content-width: 800px;
+                    content-height: root.rows.length * 52px;
+                    content-y: root.selected < 0
+                        ? 0px
+                        : -max(0px, min(root.selected * 52px - (self.height - 52px), self.content-height - self.height));
+
+                    for row[index] in root.rows: Rectangle {
+                        x: 0px;
+                        y: index * 52px;
+                        width: 800px;
+                        height: 50px;
+                        border-radius: 10px;
+                        background: root.selected == index
+                            ? HostTheme.selected
+                            : (hit.has-hover ? HostTheme.hover : transparent);
+
+                        Rectangle {
+                            x: 12px;
+                            y: 8px;
+                            width: 34px;
+                            height: 34px;
+                            border-radius: 9px;
+                            background: HostTheme.accent-soft;
+
+                            if row.has-icon: Image {
+                                x: 5px;
+                                y: 5px;
+                                width: 24px;
+                                height: 24px;
+                                source: row.icon;
+                                image-fit: contain;
+                            }
+                            if !row.has-icon && root.fixture-icons && row.icon-index >= 0: Image {
+                                x: 5px;
+                                y: 5px;
+                                width: 24px;
+                                height: 24px;
+                                source: FixtureIcons.images[row.icon-index];
+                                image-fit: contain;
+                            }
+                            if !row.has-icon && row.icon-token != "": Image {
+                                x: 8px;
+                                y: 8px;
+                                width: 18px;
+                                height: 18px;
+                                source: row.icon-token == "translate"
+                                    ? @image-url("assets/translate-outline.svg")
+                                    : (row.icon-token == "folder"
+                                        ? @image-url("assets/folder-outline.svg")
+                                        : (row.icon-token == "search"
+                                            ? @image-url("assets/search-outline.svg")
+                                            : (row.icon-token == "link"
+                                                ? @image-url("assets/link-outline.svg")
+                                                : @image-url("assets/plugin-outline.svg"))));
+                                colorize: HostTheme.accent-text;
+                                image-fit: contain;
+                            }
+                            if !row.has-icon && row.icon-token == "" && (!root.fixture-icons || row.icon-index < 0): Text {
+                                width: 100%;
+                                height: 100%;
+                                text: row.glyph != "" ? row.glyph : "⌘";
+                                color: HostTheme.accent-text;
+                                font-size: 13px;
+                                font-weight: 700;
+                                horizontal-alignment: center;
+                                vertical-alignment: center;
+                            }
+                        }
+
+                        HighlightedTitle {
+                            x: 58px;
+                            y: 7px;
+                            height: 20px;
+                            width: 600px;
+                            title: row.title;
+                            parts: row.title-parts;
+                            text-size: 14px;
+                            text-weight: 500;
+                            row-background: root.selected == index
+                                ? HostTheme.selected
+                                : (hit.has-hover ? HostTheme.hover : HostTheme.surface);
+                        }
+
+                        Text {
+                            x: 58px;
+                            y: 27px;
+                            height: 16px;
+                            width: 600px;
+                            text: row.subtitle;
+                            color: HostTheme.muted;
+                            font-size: 12px;
+                            overflow: elide;
+                        }
+
+                        if row.badge != "": Rectangle {
+                            x: parent.width - self.width - (index == root.selected || hit.has-hover ? 38px : 12px);
+                            y: 14px;
+                            width: badge-txt.preferred-width + 14px;
+                            height: 22px;
+                            border-radius: 6px;
+                            background: HostTheme.pill;
+                            badge-txt := Text {
+                                width: 100%;
+                                height: 100%;
+                                text: row.badge;
+                                color: HostTheme.muted;
+                                font-size: 11.5px;
+                                horizontal-alignment: center;
+                                vertical-alignment: center;
+                            }
+                        }
+
+                        if index == root.selected || hit.has-hover: Rectangle {
+                            x: parent.width - 32px;
+                            y: 14px;
+                            width: 22px;
+                            height: 22px;
+                            border-radius: 5px;
+                            border-width: 1px;
+                            border-color: HostTheme.line;
+                            background: HostTheme.pill;
+                            Text {
+                                width: 100%;
+                                height: 100%;
+                                text: "↵";
+                                color: HostTheme.muted;
+                                font-size: 12px;
+                                horizontal-alignment: center;
+                                vertical-alignment: center;
+                            }
+                        }
+
+                        hit := TouchArea {
+                            width: 100%;
+                            height: 100%;
+                            mouse-cursor: pointer;
+                            pointer-event(event) => {
+                                if event.kind == PointerEventKind.down && event.button == PointerEventButton.left {
+                                    root.row-pressed(index);
+                                }
+                            }
+                            changed has-hover => { root.row-hovered(index, self.has-hover); }
+                            clicked => {
+                                root.selected = index;
+                                root.submit();
+                            }
+                        }
+                    }
+                }
+
+                if results.content-height > results.height: Rectangle {
+                    x: 814px;
+                    y: 8px - results.content-y / max(1px, results.content-height) * results.height;
+                    width: 12px;
+                    height: max(24px, results.height * (results.height / max(1px, results.content-height)));
+                    background: transparent;
+                    in-out property <length> drag-origin;
+                    Rectangle {
+                        x: 4px;
+                        y: 0px;
+                        width: 4px;
+                        height: parent.height;
+                        border-radius: 3px;
+                        background: HostTheme.input-border;
+                    }
+                    thumb := TouchArea {
+                        width: 100%;
+                        height: 100%;
+                        mouse-cursor: pointer;
+                        pointer-event(event) => {
+                            if event.kind == PointerEventKind.down { parent.drag-origin = results.content-y; }
+                        }
+                        moved => {
+                            if self.pressed {
+                                results.content-y = clamp(
+                                    parent.drag-origin - (self.mouse-y - self.pressed-y) * (results.content-height / max(1px, results.height)),
+                                    results.height - results.content-height,
+                                    0px
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+
+            if root.rows.length == 0: Text {
+                x: 24px;
+                y: 20px;
+                width: parent.width - 48px;
+                height: 36px;
+                text: root.search-mode == "web"
+                    ? "输入要搜索的关键词，按 Enter 直达网页搜索；也可以先点选切换搜索引擎："
+                    : (root.search-mode == "websites"
+                        ? "未在已收藏网址中找到匹配项，按 Esc 或清除 / 前缀搜索全库应用"
+                        : "未找到匹配条目");
+                color: HostTheme.muted;
+                font-size: 13px;
+                vertical-alignment: center;
+            }
+
+            if root.search-mode == "web" && root.web-engines.length > 0: HorizontalLayout {
+                x: 58px;
+                y: root.rows.length > 0 ? 68px : 60px;
+                width: self.preferred-width;
+                height: 28px;
+                spacing: 6px;
+                alignment: start;
+
+                for engine in root.web-engines: Rectangle {
+                    width: eng-lbl.preferred-width + 20px;
+                    height: 26px;
+                    border-radius: 13px;
+                    border-width: engine.active ? 0px : 1px;
+                    border-color: HostTheme.line;
+                    background: engine.active
+                        ? HostTheme.accent
+                        : (eng-hit.has-hover ? HostTheme.hover : HostTheme.raised);
+
+                    eng-lbl := Text {
+                        width: 100%;
+                        height: 100%;
+                        text: engine.name;
+                        color: engine.active
+                            ? HostTheme.accent-ink
+                            : (eng-hit.has-hover ? HostTheme.text : HostTheme.muted);
+                        font-size: 12px;
+                        font-weight: engine.active ? 600 : 400;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                    }
+
+                    eng-hit := TouchArea {
+                        width: 100%;
+                        height: 100%;
+                        mouse-cursor: pointer;
+                        clicked => {
+                            root.web-engine-chosen(engine.id);
+                            input.focus();
                         }
                     }
                 }
             }
         }
-        if !root.plugin-loading && root.query != "" && !root.file-search-mode: Rectangle {
-            x: 13px; y: 91px; width: 819px; height: root.height - 129px;
+
+        // L2: Expanded blank shortcuts grid
+        if !root.plugin-loading && root.query == "" && !root.has-clipboard-capsule && root.expanded: Rectangle {
+            x: 10px;
+            y: 79px;
+            width: 830px;
+            height: root.height - 89px;
             background: transparent;
-            results := Flickable {
-            x: 0px; y: 0px;
-            width: 803px; height: parent.height;
-            mouse-drag-pan-enabled: false;
-            content-width: 803px; content-height: root.rows.length * 52px;
-            content-y: root.selected < 0 ? 0px : -max(0px, min(root.selected * 52px - (self.height - 52px), self.content-height - self.height));
-            for row[index] in root.rows: Rectangle {
-                x: 0px; y: index * 52px; width: 803px; height: 50px;
-                border-radius: 8px;
-                background: root.selected == index ? HostTheme.selected : (hit.has-hover ? HostTheme.hover : transparent);
-                Rectangle {
-                    x: 14px; y: 8px; width: 34px; height: 34px;
-                    border-radius: 9px; background: HostTheme.accent-soft;
-                    if row.has-icon: Image {
-                        x: 5px; y: 5px; width: 24px; height: 24px;
-                        source: row.icon; image-fit: contain;
-                    }
-                    if !row.has-icon && root.fixture-icons && row.icon-index >= 0: Image {
-                        x: 5px; y: 5px; width: 24px; height: 24px;
-                        source: FixtureIcons.images[row.icon-index]; image-fit: contain;
-                    }
-                    if !row.has-icon && row.icon-token != "": Image {
-                        x: 7px; y: 7px; width: 20px; height: 20px;
-                        source: row.icon-token == "translate" ? @image-url("assets/translate-outline.svg") : @image-url("assets/plugin-outline.svg");
-                        colorize: HostTheme.accent; image-fit: contain;
-                    }
-                    if !row.has-icon && row.icon-token == "" && (!root.fixture-icons || row.icon-index < 0): Text {
-                        width: 100%; height: 100%; text: row.glyph != "" ? row.glyph : "⌘";
-                        color: HostTheme.accent; font-family: "Segoe UI Symbol"; font-size: 16px;
-                        horizontal-alignment: center; vertical-alignment: center;
-                    }
-                }
-                HighlightedTitle { x: 60px; y: 10px; height: 21px; width: 700px;
-                    title: row.title; parts: row.title-parts;
-                    row-background: root.selected == index ? HostTheme.selected : (hit.has-hover ? HostTheme.hover : HostTheme.surface); }
-                Text { x: 60px; y: 27px; height: 17px; width: 700px;
-                    text: row.subtitle; color: HostTheme.muted; font-size: 11px; overflow: elide; }
-                if index == root.selected: Text { x: 774px; width: 18px; height: 52px; text: "↵";
-                    color: HostTheme.muted; font-size: 15px; vertical-alignment: center; }
-                hit := TouchArea { width: 100%; height: 100%; clicked => { root.selected = index; root.submit(); } }
-            }
-            }
-            if results.content-height > results.height: Rectangle {
-                x: 806px; width: 13px;
-                height: max(24px, results.height * results.height / results.content-height);
-                y: -results.content-y / results.content-height * results.height;
-                background: transparent;
-                in-out property <length> drag-origin;
-                Rectangle {
-                    x: 4px; y: 0px; width: 5px; height: 100%;
-                    border-radius: 3px; background: HostTheme.quiet;
-                }
-                thumb := TouchArea {
-                    width: 100%; height: 100%; mouse-cursor: pointer;
-                    pointer-event(event) => {
-                        if event.kind == PointerEventKind.down { parent.drag-origin = results.content-y; }
-                    }
-                    moved => {
-                        if self.pressed { results.content-y = clamp(parent.drag-origin - (self.mouse-y - self.pressed-y) * results.content-height / results.height, results.height - results.content-height, 0px); }
-                    }
-                }
-            }
-        }
-        if !root.plugin-loading && root.query == "" && root.expanded: Rectangle {
-            x: 11px; y: 88px; width: 828px; height: root.height - 139px;
-            background: transparent;
-            Rectangle { x: 0px; y: 0px; width: 100%; height: 1px; background: HostTheme.line; }
+            clip: true;
+
             ShortcutSections {
-                x: 13px; y: 10px; width: 800px; height: parent.height - 10px;
-                websites: root.website-shortcuts; plugins: root.plugin-shortcuts;
+                x: 16px;
+                y: 14px;
+                width: 798px;
+                height: parent.height - 28px;
+                websites: root.website-shortcuts;
+                plugins: root.plugin-shortcuts;
                 websites-expanded <=> root.websites-expanded;
                 website-chosen(index) => { root.website-shortcut-chosen(index); }
                 plugin-chosen(index) => { root.plugin-shortcut-chosen(index); }
+                plugin-hovered(active) => { root.prewarm-hover-changed(active); }
+                plugin-pressed => { root.prewarm-now(); }
             }
-        }
-        if ((root.query != "" && root.status != "") || root.connection-status != "") && !root.file-search-mode: Text {
-            x: 10px; y: root.height - 33px; height: 26px;
-            text: root.connection-status != "" ? root.connection-status : root.status;
-            color: HostTheme.muted; font-size: 10px; vertical-alignment: center;
-        }
-        Text { x: 726px; y: root.height - 36px; width: 62px; height: 26px;
-            text: "↗ WebTools"; font-size: 10px; color: HostTheme.muted; vertical-alignment: center; }
-        Rectangle {
-            x: 788px; y: root.height - 36px; width: 52px; height: 26px;
-            border-radius: 7px; border-width: 1px; border-color: HostTheme.line;
-            background: toggle.has-hover ? HostTheme.hover : HostTheme.raised;
-            Text { width: 100%; height: 100%; text: root.expanded && !root.plugin-loading ? "收起 ↑" : "展开 ↓";
-                font-size: 11px; font-weight: 600; color: HostTheme.accent;
-                horizontal-alignment: center; vertical-alignment: center; }
-            toggle := TouchArea { width: 100%; height: 100%; enabled: !root.plugin-loading; mouse-cursor: pointer; clicked => {
-                root.expanded = !root.expanded; root.websites-expanded = false;
-                if root.expanded { root.refresh-shortcuts(); }
-                input.focus();
-            } }
         }
     }
 }
+
 export { SuperPanel, PanelAction } from "panel.slint";

@@ -9,7 +9,7 @@ import { PluginStore } from './plugin-store.ts'
 import { validateIncomingPackage, validatePackage, validatePackageV3ForRuntime, type ValidatedPackage, type ValidatedRuntimePackageV3 } from './package-validator.ts'
 import type { ValidatedPluginPackageSnapshotV3 } from './validated-plugin-package-snapshot.ts'
 import { materializeRuntimePackage } from './plugin-package-installer.ts'
-import { LIMITS_V3 } from '../../plugin-sdk/runtime-v3/manifest-v3.mjs'
+import { LIMITS_V3 } from 'webtools-plugin-sdk/internal/runtime-v3/manifest-v3.mjs'
 import { createWebFeatureAuthority, isWebFeatureAuthority, type WebFeatureAuthority } from './web-feature-authority.ts'
 import { isValidatedPluginPackageSnapshotV3 } from './validated-plugin-package-snapshot.ts'
 import { DeclarativeRuntime } from './declarative-runtime.ts'
@@ -37,11 +37,13 @@ export class PluginManager {
   private data: RegistryData = { registryVersion: 1, plugins: [] }
   private readonly runtimes = new Map<string, DeclarativeRuntime>()
   private readonly webAuthorities = new Map<string, Set<WebFeatureAuthority>>()
-  private readonly webFeatureMetadata = new Map<string, readonly import('../../plugin-sdk/runtime-v3/manifest-v3.mjs').PluginFeatureV3[]>()
+  private readonly webFeatureMetadata = new Map<string, readonly import('webtools-plugin-sdk/internal/runtime-v3/manifest-v3.mjs').PluginFeatureV3[]>()
   private readonly configuredWebPackages = new Set<string>()
   private readonly intents = new Map<string, { generation: number; blocked: boolean }>()
   private readonly pendingAIReviews = new Map<string, PendingAIReview>()
   private readonly featureAuthorityListeners = new Set<(pluginId?: string) => void>()
+  /** 缓存当前进程已通过整包校验的 v3 运行时快照与 Node preload 哈希，安装/停用/卸载/关闭时立即失效。 */
+  private readonly validatedRuntimeCache = new Map<string, { key: string; pkg: ValidatedRuntimePackageV3; preloadHashes: Map<string, string> }>()
   private readonly reviewGenerations = new Map<string, number>()
   private readonly preparingAIReviews = new Map<string, number>()
   private reviewExpiryTimer: ReturnType<typeof setTimeout> | undefined
@@ -71,6 +73,9 @@ export class PluginManager {
     if (p.manifestVersion !== 3) fail('INCOMPATIBLE_PLUGIN')
     return (await this.loadRuntimeV3(p)).snapshot
   }
+  private cacheValidatedRuntimeV3(id: string, identity: InstalledVersion, pkg: ValidatedRuntimePackageV3): void {
+    this.validatedRuntimeCache.set(id, { key: `${identity.version}\0${identity.hash}`, pkg, preloadHashes: new Map() })
+  }
   async resolveNodeRuntimePaths(authority: WebFeatureAuthority, command = false): Promise<{ pluginId: string; packageHash: string; preloadPath: string; preloadHash: string; localDataPath: string }> {
     if (!isWebFeatureAuthority(authority) || !authority.isCurrent() || !isValidatedPluginPackageSnapshotV3(authority.snapshot)) fail('UNAUTHORIZED')
     const manifest = authority.snapshot.manifest
@@ -96,18 +101,41 @@ export class PluginManager {
     const localDataLogical = this.localDataLogical(plugin.id)
     await this.fs.mkdir(localDataLogical)
     const localDataPath = await this.fs.path(localDataLogical)
+    const cacheKey = `${identity.version}\0${identity.hash}`
+    const cached = this.validatedRuntimeCache.get(plugin.id)
+    let preloadHash = cached && cached.key === cacheKey ? cached.preloadHashes.get(entryPath) : undefined
+    if (!preloadHash) {
+      preloadHash = createHash('sha256').update(preloadResource.bytes).digest('hex')
+      if (cached && cached.key === cacheKey) cached.preloadHashes.set(entryPath, preloadHash)
+    }
     return { pluginId: plugin.id, packageHash: identity.hash, preloadPath: canonicalPreload,
-      preloadHash: createHash('sha256').update(preloadResource.bytes).digest('hex'), localDataPath }
+      preloadHash, localDataPath }
   }
   private async loadRuntimeV3(p: PluginRecord): Promise<ValidatedRuntimePackageV3> {
     if (p.manifestVersion !== 3) fail('INCOMPATIBLE_PLUGIN')
+    // 严守防篡改红线：每次打开必须实时读取磁盘 .wtplugin 并比对整包 SHA-256。
     const bytes = await this.fs.read(this.packageLogical(p.id, p.current), LIMITS_V3.archive)
     if (createHash('sha256').update(bytes).digest('hex') !== p.current.hash) fail('INTEGRITY_FAILED')
-    const validated = await validatePackageV3ForRuntime(bytes, this.deps.hostVersion)
-    if (validated.hash !== p.current.hash || validated.manifest.id !== p.id || validated.manifest.version !== p.current.version
-      || JSON.stringify(validated.manifest.requestedCapabilities) !== JSON.stringify(p.requested)
-      || validated.manifest.runtime.kind !== p.runtimeKind) fail('INTEGRITY_FAILED')
-    await materializeRuntimePackage(this.fs, this.runtimePackageLogical(p.id, p.current), validated.manifest.runtimeFiles, validated.resources, () => true)
+    const cacheKey = `${p.current.version}\0${p.current.hash}`
+    const cached = this.validatedRuntimeCache.get(p.id)
+    const assertMetadataMatches = (candidate: ValidatedRuntimePackageV3): void => {
+      if (candidate.hash !== p.current.hash || candidate.manifest.id !== p.id || candidate.manifest.version !== p.current.version
+        || JSON.stringify(candidate.manifest.requestedCapabilities) !== JSON.stringify(p.requested)
+        || candidate.manifest.runtime.kind !== p.runtimeKind) fail('INTEGRITY_FAILED')
+    }
+    let validated: ValidatedRuntimePackageV3
+    if (cached && cached.key === cacheKey) {
+      validated = cached.pkg
+      assertMetadataMatches(validated)
+    } else {
+      validated = await validatePackageV3ForRuntime(bytes, this.deps.hostVersion)
+      assertMetadataMatches(validated)
+      this.cacheValidatedRuntimeV3(p.id, p.current, validated)
+    }
+    // 纯 Web 插件全部资源经内存 snapshot 与自定义协议提供，仅 Node 插件需要校验落盘文件。
+    if (validated.manifest.runtime.kind === 'node') {
+      await materializeRuntimePackage(this.fs, this.runtimePackageLogical(p.id, p.current), validated.manifest.runtimeFiles, validated.resources, () => true)
+    }
     return validated
   }
   private loadInstalled(p: PluginRecord): Promise<ValidatedPackage | ValidatedRuntimePackageV3> {
@@ -124,7 +152,10 @@ export class PluginManager {
     }
   }
   private stop(id: string, includeWeb = true): void {
-    if (includeWeb) this.deps.clearTemporaryWindowTarget?.(id)
+    if (includeWeb) {
+      this.validatedRuntimeCache.delete(id)
+      this.deps.clearTemporaryWindowTarget?.(id)
+    }
     this.invalidateAIReview(id); this.runtimes.get(id)?.stop(); this.runtimes.delete(id)
     if (includeWeb) for (const authority of [...(this.webAuthorities.get(id) ?? [])]) authority.revoke()
   }
@@ -204,13 +235,23 @@ export class PluginManager {
     this.stop(p.id)
     if (this.intents.get(p.id)?.blocked) { p.status = 'stopping'; return }
     if (p.manifestVersion !== 3 || p.runtimeKind !== pkg.manifest.runtime.kind) { p.enabled = false; p.status = 'incompatible'; return }
+    this.cacheValidatedRuntimeV3(p.id, p.current, pkg)
     p.status = !p.enabled ? 'installed-disabled' : p.requested.some(cap => !p.granted.includes(cap)) ? 'needs-permission' : 'active'
   }
   async initialize(): Promise<void> {
+    this.validatedRuntimeCache.clear()
     await this.fs.initialize()
     // Staging is exclusively host-owned; unsafe entries abort initialization, never follow links.
     for (const name of await readdir(await this.fs.path('staging'))) await this.fs.remove(await this.fs.path('staging', name))
-    const saved = await this.registry.load(); const recovered = await this.recover()
+    const saved = await this.registry.load()
+    const known = saved
+      ? new Set(saved.plugins.flatMap(p => [
+        `${p.id}\0${p.current.version}\0${p.current.hash}`,
+        ...p.versions.map(v => `${p.id}\0${v.version}\0${v.hash}`),
+      ]))
+      : undefined
+    // 已有 registry.json 时仅扫描未登记的孤儿包，避免每次冷启动对已安装插件重复 SHA-256 与 ZIP 解压。
+    const recovered = await this.recover(known)
     this.data = saved ?? recovered
     if (saved) {
       for (const orphan of recovered.plugins) {
@@ -221,14 +262,18 @@ export class PluginManager {
         }
       }
     }
-    for (const p of this.data.plugins) {
-      try { const pkg = await this.loadInstalled(p); if (!('snapshot' in pkg)) await this.store.readConfig(pkg.manifest); p.name = pkg.manifest.name; p.description = pkg.manifest.description; p.author = structuredClone(pkg.manifest.author); p.api = structuredClone(pkg.manifest.api); p.source = 'local-unsigned'; p.manifestVersion = pkg.manifest.manifestVersion; p.runtimeKind = pkg.manifest.manifestVersion === 3 ? pkg.manifest.runtime.kind : undefined; p.requested = [...pkg.manifest.requestedCapabilities] as InstalledPluginCapability[]; p.granted = p.granted.filter(cap => p.requested.includes(cap)); if (p.errorCode !== 'REGISTRY_RECOVERED') delete p.errorCode; this.activateInstalled(p, pkg) }
+    await Promise.all(this.data.plugins.map(async p => {
+      try {
+        const pkg = await this.loadInstalled(p)
+        if (!('snapshot' in pkg)) await this.store.readConfig(pkg.manifest)
+        p.name = pkg.manifest.name; p.description = pkg.manifest.description; p.author = structuredClone(pkg.manifest.author); p.api = structuredClone(pkg.manifest.api); p.source = 'local-unsigned'; p.manifestVersion = pkg.manifest.manifestVersion; p.runtimeKind = pkg.manifest.manifestVersion === 3 ? pkg.manifest.runtime.kind : undefined; p.requested = [...pkg.manifest.requestedCapabilities] as InstalledPluginCapability[]; p.granted = p.granted.filter(cap => p.requested.includes(cap)); if (p.errorCode !== 'REGISTRY_RECOVERED') delete p.errorCode; this.activateInstalled(p, pkg)
+      }
       catch (error) { p.enabled = false; p.granted = []; p.status = safePluginError(error).code === 'INCOMPATIBLE_PLUGIN' ? 'incompatible' : 'invalid'; p.errorCode = safePluginError(error).code; this.stop(p.id) }
-    }
+    }))
     await this.registry.save(this.data)
     this.notifyFeatureAuthorityChanged()
   }
-  private async recover(): Promise<RegistryData> {
+  private async recover(known?: ReadonlySet<string>): Promise<RegistryData> {
     const groups = new Map<string, Array<{ name: string; description: string; author: { name: string; url?: string }; api: { apiMajor: 1; minHostVersion: string }; requested: InstalledPluginCapability[]; identity: InstalledVersion; manifestVersion: 1 | 2 | 3; runtimeKind?: 'web' | 'node' }>>()
     for (const id of await readdir(await this.fs.path('packages'))) {
       if (!validPluginId(id)) continue
@@ -239,6 +284,7 @@ export class PluginManager {
           if (!/^[a-f0-9]{64}\.wtplugin$/.test(file)) continue
           try {
             const hash = file.slice(0, 64); const identity = { version, hash }
+            if (known?.has(`${id}\0${version}\0${hash}`)) continue
             const bytes = await this.fs.read(this.packageLogical(id, identity), LIMITS_V3.archive)
             if (createHash('sha256').update(bytes).digest('hex') !== hash) fail('INTEGRITY_FAILED')
             const { package: pkg } = await validateIncomingPackage(bytes, this.deps.hostVersion, this.deps.pngDecoder)
@@ -271,32 +317,44 @@ export class PluginManager {
   }
   /** Discovery is derived from installed, validated packages; no Development Session is projected. */
   async listRuntimeFeatureCandidates(): Promise<ResolvedFeatureCandidate[]> {
-    return this.queue.run(async () => {
+    if (this.closed) return []
+    const candidates: ResolvedFeatureCandidate[] = []
+    for (const plugin of [...this.data.plugins]) {
       if (this.closed) return []
-      const candidates: ResolvedFeatureCandidate[] = []
-      for (const plugin of this.data.plugins) {
-        if (plugin.manifestVersion !== 3 || !plugin.enabled || this.intents.get(plugin.id)?.blocked
-          || ['invalid', 'incompatible', 'faulted', 'stopping'].includes(plugin.status)) continue
-        let pkg: ValidatedRuntimePackageV3
-        try { pkg = await this.loadRuntimeV3(plugin) } catch { continue }
-        if (this.closed || !plugin.enabled || this.intents.get(plugin.id)?.blocked) continue
-        for (const feature of pkg.manifest.features) {
-          if (feature.mcpTool || !supportsFeaturePresentation(pkg.manifest, feature) || !feature.requiredCapabilities.every(cap =>
-            isWebCapabilityImplemented(cap as never, pkg.manifest) && plugin.requested.includes(cap as InstalledPluginCapability)
-              && plugin.granted.includes(cap as InstalledPluginCapability))) continue
-          let iconDataUrl: string | undefined
-          try { iconDataUrl = this.deps.projectFeatureIcon?.(pkg.snapshot, feature.id) } catch { /* Icons cannot make a Feature unavailable. */ }
-          candidates.push({ pluginName: pkg.manifest.name, feature: {
-            ref: { pluginId: plugin.id, featureId: feature.id }, sourceKind: 'runtime-v3', title: feature.title,
-            ...(feature.description ? { description: feature.description } : {}), commands: feature.commands,
-            acceptedContexts: structuredClone(feature.acceptedContexts),
-            presentation: feature.presentation?.type ?? 'window', iconToken: feature.icon?.kind === 'host' ? feature.icon.key : 'plugin',
-            ...(iconDataUrl ? { iconDataUrl } : {}),
-          } })
-        }
+      if (plugin.manifestVersion !== 3 || !plugin.enabled || this.intents.get(plugin.id)?.blocked
+        || ['invalid', 'incompatible', 'faulted', 'stopping'].includes(plugin.status)) continue
+      const cacheKey = `${plugin.current.version}\0${plugin.current.hash}`
+      const cached = this.validatedRuntimeCache.get(plugin.id)
+      let pkg: ValidatedRuntimePackageV3 | undefined = cached && cached.key === cacheKey ? cached.pkg : undefined
+      if (!pkg) {
+        // 仅未命中热快照时按单插件粒度入队读取磁盘，避免长时占锁阻塞前台打开。
+        pkg = await this.queue.run(async () => {
+          if (this.closed || !this.data.plugins.includes(plugin) || plugin.manifestVersion !== 3 || !plugin.enabled
+            || this.intents.get(plugin.id)?.blocked || ['invalid', 'incompatible', 'faulted', 'stopping'].includes(plugin.status)) return undefined
+          const currentKey = `${plugin.current.version}\0${plugin.current.hash}`
+          const currentCached = this.validatedRuntimeCache.get(plugin.id)
+          if (currentCached && currentCached.key === currentKey) return currentCached.pkg
+          try { return await this.loadRuntimeV3(plugin) } catch { return undefined }
+        })
       }
-      return candidates
-    })
+      if (!pkg || this.closed || !this.data.plugins.includes(plugin) || !plugin.enabled || this.intents.get(plugin.id)?.blocked
+        || ['invalid', 'incompatible', 'faulted', 'stopping'].includes(plugin.status)) continue
+      for (const feature of pkg.manifest.features) {
+        if (feature.mcpTool || !supportsFeaturePresentation(pkg.manifest, feature) || !feature.requiredCapabilities.every(cap =>
+          isWebCapabilityImplemented(cap as never, pkg.manifest) && plugin.requested.includes(cap as InstalledPluginCapability)
+            && plugin.granted.includes(cap as InstalledPluginCapability))) continue
+        let iconDataUrl: string | undefined
+        try { iconDataUrl = this.deps.projectFeatureIcon?.(pkg.snapshot, feature.id) } catch { /* Icons cannot make a Feature unavailable. */ }
+        candidates.push({ pluginName: pkg.manifest.name, feature: {
+          ref: { pluginId: plugin.id, featureId: feature.id }, sourceKind: 'runtime-v3', title: feature.title,
+          ...(feature.description ? { description: feature.description } : {}), commands: feature.commands,
+          acceptedContexts: structuredClone(feature.acceptedContexts),
+          presentation: feature.presentation?.type ?? 'window', iconToken: feature.icon?.kind === 'host' ? feature.icon.key : 'plugin',
+          ...(iconDataUrl ? { iconDataUrl } : {}),
+        } })
+      }
+    }
+    return candidates
   }
   listMcpTools() {
     return this.data.plugins.flatMap(plugin => {
@@ -401,7 +459,7 @@ export class PluginManager {
         return !this.closed && row === p && row.manifestVersion === 3 && row.enabled
           && !this.intents.get(row.id)?.blocked && !['invalid', 'incompatible', 'faulted'].includes(row.status)
           && row.current.hash === snapshot.packageHash && row.current.version === snapshot.manifest.version
-          && feature.requiredCapabilities.every(cap => isWebCapabilityImplemented(cap as import('../../plugin-sdk/declarative-v1/runtime/manifest-v2.mjs').CapabilityV2, snapshot.manifest) && row.requested.includes(cap as InstalledPluginCapability) && row.granted.includes(cap as InstalledPluginCapability))
+          && feature.requiredCapabilities.every(cap => isWebCapabilityImplemented(cap as import('webtools-plugin-sdk/internal/runtime/manifest-v2.mjs').CapabilityV2, snapshot.manifest) && row.requested.includes(cap as InstalledPluginCapability) && row.granted.includes(cap as InstalledPluginCapability))
           && (!capability || isWebCapabilityImplemented(capability, snapshot.manifest) && (feature.requiredCapabilities as readonly string[]).includes(capability)
             && row.requested.includes(capability) && row.granted.includes(capability))
       }
@@ -722,7 +780,7 @@ export class PluginManager {
          await this.fs.remove(await this.fs.path(this.localDataLogical(id)))
        }
       const next = { registryVersion: 1 as const, plugins: this.data.plugins.filter(item => item.id !== id) }
-      await this.registry.save(next, () => this.isSession(session)); this.data = next; this.webFeatureMetadata.delete(id); this.configuredWebPackages.delete(id); this.broker.forget(id); this.intents.delete(id); this.notifyFeatureAuthorityChanged(id); return { removed: true }
+      await this.registry.save(next, () => this.isSession(session)); this.data = next; this.validatedRuntimeCache.delete(id); this.webFeatureMetadata.delete(id); this.configuredWebPackages.delete(id); this.broker.forget(id); this.intents.delete(id); this.notifyFeatureAuthorityChanged(id); return { removed: true }
     })
   }
   beginSession(): void { if (this.closed) return; this.clearAIReviews(); for (const p of this.data.plugins) this.stop(p.id, false); this.currentSession = randomUUID(); this.runtimes.clear() }
@@ -731,5 +789,5 @@ export class PluginManager {
     await this.queue.run(async () => { for (const p of this.data.plugins) { if (!this.isSession(session)) return; if (p.enabled && p.manifestVersion !== 3) { try { const pkg = await this.loadInstalled(p); if (this.isSession(session)) this.activateInstalled(p, pkg) } catch { p.enabled = false; p.status = 'invalid' } } } })
     if (this.isSession(session)) this.notifyFeatureAuthorityChanged()
   }
-  close(): void { this.closed = true; this.clearAIReviews(); this.currentSession = randomUUID(); for (const p of this.data.plugins) this.stop(p.id); this.runtimes.clear(); this.configuredWebPackages.clear(); this.broker.clear(); this.featureAuthorityListeners.clear() }
+  close(): void { this.closed = true; this.clearAIReviews(); this.currentSession = randomUUID(); for (const p of this.data.plugins) this.stop(p.id); this.validatedRuntimeCache.clear(); this.runtimes.clear(); this.configuredWebPackages.clear(); this.broker.clear(); this.featureAuthorityListeners.clear() }
 }

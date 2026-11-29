@@ -9,7 +9,7 @@
 
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::sync::{
-    atomic::{AtomicBool, AtomicU64, Ordering},
+    atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
     mpsc::{self, Receiver, RecvTimeoutError, Sender},
     Arc, Mutex,
 };
@@ -170,6 +170,22 @@ impl HostCommand {
             feature,
             selection: None,
             launcher_text: text,
+            quick_result: false,
+            end_session_after: None,
+        }
+    }
+    pub fn invoke_launcher_with_selection(
+        plugin: String,
+        feature: String,
+        selection: webtools_ipc::projection::Selection,
+    ) -> Self {
+        Self::Invoke {
+            request_id: String::new(),
+            source: "launcher",
+            plugin,
+            feature,
+            selection: Some(selection),
+            launcher_text: None,
             quick_result: false,
             end_session_after: None,
         }
@@ -613,6 +629,7 @@ pub struct HostRuntime {
     connected: Arc<AtomicBool>,
     connection_generation: Arc<AtomicU64>,
     process: Arc<Mutex<Option<OwnedHandle>>>,
+    electron_pid: Arc<AtomicU32>,
 }
 
 impl HostRuntime {
@@ -626,11 +643,35 @@ impl HostRuntime {
         launcher_state: Arc<Mutex<webtools_ipc::state::LauncherStateStore>>,
         projection_cache: webtools_ipc::projection_cache::ProjectionCache,
     ) -> Self {
+        Self::start_with_grace(
+            exe,
+            args,
+            idle_trim,
+            Duration::ZERO,
+            events,
+            ownership,
+            launcher_state,
+            projection_cache,
+        )
+    }
+
+    /// 启动 Manager 监管线程，并透传 Electron 空闲宽限期。
+    pub fn start_with_grace(
+        exe: String,
+        args: Vec<String>,
+        idle_trim: Duration,
+        idle_grace: Duration,
+        events: Sender<HostEvent>,
+        ownership: webtools_ipc::HostOwnership,
+        launcher_state: Arc<Mutex<webtools_ipc::state::LauncherStateStore>>,
+        projection_cache: webtools_ipc::projection_cache::ProjectionCache,
+    ) -> Self {
         let (tx, rx) = mpsc::channel();
         let cancelled = Arc::new(AtomicBool::new(false));
         let connected = Arc::new(AtomicBool::new(false));
         let connection_generation = Arc::new(AtomicU64::new(0));
         let process = Arc::new(Mutex::new(None));
+        let electron_pid = Arc::new(AtomicU32::new(0));
         let test_cooldown=std::env::var("WT_MCP_ACCEPTANCE_COOLDOWN_MS").ok();
         let cooldown=crate::mcp_dispatch::acceptance_cooldown(std::env::var_os("WT_PROFILE_ROOT").is_some(),std::env::var("WT_MCP_GATEWAY_ACCEPTANCE").as_deref()==Ok("1"),test_cooldown.as_deref());
         let mcp_dispatch=Arc::new(Mutex::new(McpDispatch::new(ownership.clone(),cooldown)));
@@ -640,6 +681,7 @@ impl HostRuntime {
         let connected_thread = connected.clone();
         let connection_generation_thread = connection_generation.clone();
         let process_thread = process.clone();
+        let electron_pid_thread = electron_pid.clone();
         let schedule_path = crate::config::profile_root().join("plugin-scheduled-tasks.json");
         let schedules = match webtools_ipc::scheduled_tasks::ScheduledTasks::load(&schedule_path, webtools_ipc::scheduled_tasks::now_ms()) {
             Ok(store) => Some(Arc::new(Mutex::new(store))),
@@ -669,12 +711,14 @@ impl HostRuntime {
                 exe,
                 args,
                 idle_trim,
+                idle_grace,
                 rx,
                 events,
                 stop,
                 connected_thread.clone(),
                 connection_generation_thread,
                 process_thread,
+                electron_pid_thread.clone(),
                 ownership,
                 launcher_state,
                 projection_cache,
@@ -682,6 +726,7 @@ impl HostRuntime {
                 dispatch_thread,
                 handler_thread,
             );
+            electron_pid_thread.store(0, Ordering::SeqCst);
             connected_thread.store(false, Ordering::SeqCst);
         });
         Self {
@@ -693,11 +738,16 @@ impl HostRuntime {
             connected,
             connection_generation,
             process,
+            electron_pid,
         }
     }
 
     pub fn handle(&self) -> Sender<HostCommand> {
         self.tx.clone()
+    }
+    pub fn electron_pid(&self) -> Option<u32> {
+        let pid = self.electron_pid.load(Ordering::SeqCst);
+        (pid != 0).then_some(pid)
     }
     pub fn mcp_dispatch(&self)->Arc<Mutex<McpDispatch>> { self.mcp_dispatch.clone() }
     pub fn set_mcp_handler(&self,handler:webtools_ipc::session::McpHandler) { *self.mcp_handler.lock().unwrap()=Some(handler); }
@@ -772,12 +822,14 @@ fn supervise(
     exe: String,
     args: Vec<String>,
     idle_trim: Duration,
+    idle_grace: Duration,
     rx: Receiver<HostCommand>,
     events: Sender<HostEvent>,
     cancelled: Arc<AtomicBool>,
     connected: Arc<AtomicBool>,
     connection_generation: Arc<AtomicU64>,
     process: Arc<Mutex<Option<OwnedHandle>>>,
+    electron_pid: Arc<AtomicU32>,
     ownership: webtools_ipc::HostOwnership,
     launcher_state: Arc<Mutex<webtools_ipc::state::LauncherStateStore>>,
     projection_cache: webtools_ipc::projection_cache::ProjectionCache,
@@ -828,6 +880,7 @@ fn supervise(
         let Some(mut link) = open_link(
             &exe,
             &args,
+            idle_grace,
             attempt,
             &cancelled,
             &process,
@@ -867,6 +920,7 @@ fn supervise(
         let link_generation = connection_generation
             .fetch_add(1, Ordering::SeqCst)
             .wrapping_add(1);
+        electron_pid.store(link.host.pid(), Ordering::SeqCst);
         connected.store(true, Ordering::SeqCst);
         let _ = events.send(HostEvent::Connected);
         attempt = 1;
@@ -899,6 +953,7 @@ fn supervise(
             }
         }
         if !lost.is_empty() {
+            electron_pid.store(0, Ordering::SeqCst);
             connected.store(false, Ordering::SeqCst);
             link.host.kill();
             process.lock().unwrap().take();
@@ -1069,6 +1124,7 @@ fn wait_for_command(
 fn open_link(
     exe: &str,
     args: &[String],
+    idle_grace: Duration,
     attempt: u32,
     cancelled: &Arc<AtomicBool>,
     process: &Mutex<Option<OwnedHandle>>,
@@ -1104,6 +1160,7 @@ fn open_link(
         profile,
         trace_dir: None,
         temp_dir: Some(temp_root),
+        idle_grace_ms: Some(idle_grace.as_millis() as u64),
     };
     let mut host = webtools_ipc::HostProcess::launch(&options).ok()?;
     let handle = unsafe {
@@ -1402,13 +1459,14 @@ fn run(
                 Some(selection)
                     if selection.kind == webtools_ipc::projection::ContextKind::Text =>
                 {
-                    session.feature_invoke_with_context(
+                    session.feature_invoke_with_text_context(
                         &request_id,
                         &plugin,
                         &feature,
                         selection.text.as_deref().unwrap_or(""),
                         quick_result,
                         source,
+                        &selection.source,
                     )
                 }
                 Some(selection) => {

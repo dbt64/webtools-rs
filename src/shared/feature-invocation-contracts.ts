@@ -1,5 +1,5 @@
 import { isFeatureRef, type FeatureRef } from './feature-contracts.ts'
-import { validateInvocationContext, type InvocationContext } from '../../plugin-sdk/declarative-v1/web/invocation-context.mjs'
+import { validateInvocationContext, type InvocationContext } from 'webtools-plugin-sdk/internal/web/invocation-context.mjs'
 
 export const FEATURE_INVOCATION_MAX_BYTES = 16 * 1024
 export const FEATURE_INVOCATION_RESULT_MAX_BYTES = 256
@@ -96,7 +96,11 @@ export function parseFeatureInvocationRequest(value: unknown): FeatureInvocation
     try {
       const { capturedAtUnixMs, ...payload } = context
       const parsed = validateInvocationContext(payload)
-      if (!parsed || request.source === 'launcher' && (parsed.type !== 'text' || parsed.source !== 'launcher-input')
+      if (!parsed
+        || request.source === 'launcher' && (
+          parsed.type === 'text' && !['launcher-input', 'clipboard', 'selected-text'].includes(parsed.source)
+          || (parsed.type === 'files' || parsed.type === 'directories') && parsed.source !== 'explorer-selection'
+        )
         || (request.source === 'super-panel' || request.source === 'hotkey') && parsed.source !== 'selected-text' && parsed.source !== 'explorer-selection') return null
       const normalized = { ...parsed, capturedAtUnixMs: capturedAtUnixMs as number }
       return withinJsonByteLimit({ ...request, context: normalized }, FEATURE_INVOCATION_MAX_BYTES) ? { ...request, context: normalized } : null

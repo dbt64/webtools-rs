@@ -27,11 +27,12 @@ function mount(t) {
     installFromUserDialog: async () => { calls.push('replace'); return { ok: true, data: { outcome: 'cancelled' } } },
     uninstall: async () => { calls.push('uninstall'); return { ok: true, data: { removed: false } } },
     stopRuntime: async () => { calls.push('stop'); return { ok: true, data: { stopped: true } } },
+    setGrants: async () => ({ ok: true, data: entry.package }),
   } } }
   const entry = { kind: 'web', id: 'org.example.menu', source: 'local-unsigned', icon: { kind: 'fallback' }, entry: { kind: 'web-features' },
     management: { canToggle: true, canManageGrants: true, canUninstall: true, canReplacePackage: true },
     package: { id: 'org.example.menu', manifestVersion: 3, name: 'Menu', version: '1.0.0', hash: 'a'.repeat(64), enabled: true,
-      status: 'enabled', requested: [], granted: [], installedVersions: ['1.0.0'], source: 'local-unsigned',
+      status: 'enabled', requested: ['plugin.storage.read'], granted: [], installedVersions: ['1.0.0'], source: 'local-unsigned',
       webFeatures: [{ id: 'home', title: 'Home', available: true }] } }
   const app = renderer.createApp(View, { entries: [entry], selection: { kind: 'web', id: entry.id }, loading: false })
   app.provide(Symbol.for('v-scx'), { modules: new Set() })
@@ -41,7 +42,7 @@ function mount(t) {
     app.unmount()
     for (const [key, value] of Object.entries(previous)) { if (value === undefined) delete globalThis[key]; else globalThis[key] = value }
   })
-  return { state, body, trigger, replace, uninstall, calls }
+  return { state, body, trigger, replace, uninstall, calls, refreshCatalog: () => { vm.$.props.entries = [structuredClone(entry)] } }
 }
 
 for (const action of ['replace', 'uninstall']) {
@@ -89,4 +90,15 @@ test('Manager exposes a stop-running action that ends background work without to
   assert.deepEqual(env.calls, ['stop'])
   assert.match(env.state.feedback.text, /保持启用/)
   assert.equal(env.state.managementMenuOpen, false)
+})
+
+test('cancelling host authorization preserves the editable permission draft through catalog refresh', async t => {
+  const env = mount(t)
+  env.state.toggleDraft('plugin.storage.read', true)
+  await env.state.savePermissions()
+  env.refreshCatalog()
+  await nextTick()
+  assert.deepEqual(env.state.grantedDraft, ['plugin.storage.read'])
+  assert.equal(env.state.permissionsChanged, true)
+  assert.match(env.state.feedback.text, /授权已取消/)
 })

@@ -1,4 +1,4 @@
-import { BRIDGE_MAJOR, encodeMessage, parseMessage, type BridgeErrorCode, type JsonValue } from '../../plugin-sdk/declarative-v1/web/protocol.mjs'
+import { BRIDGE_MAJOR, encodeMessage, parseMessage, type BridgeErrorCode, type JsonValue } from 'webtools-plugin-sdk/internal/web/protocol.mjs'
 
 type Outcome = { ok: true; result: JsonValue } | { ok: false; error: { code: BridgeErrorCode; retryable: false } }
 type ReadyOutcome = { accepted: true } | { accepted: false; error: { code: BridgeErrorCode; retryable: false } }

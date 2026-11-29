@@ -4,7 +4,7 @@ import { mkdtemp, writeFile, readFile, readdir, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { transcodeMedia } from './media-transcode.ts'
-import { validateCapabilityRequest } from '../../plugin-sdk/declarative-v1/web/capability-methods.mjs'
+import { validateCapabilityRequest } from 'webtools-plugin-sdk/internal/web/capability-methods.mjs'
 
 test('real FFmpeg converts WAV to MP3 and back; failed and cancelled jobs preserve destination', async t => {
   const root = await mkdtemp(join(tmpdir(), 'webtools-media-')); t.after(() => rm(root, { recursive: true, force: true }))

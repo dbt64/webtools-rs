@@ -1,7 +1,7 @@
 import { BrowserWindow, nativeImage, session } from 'electron'
 import { createHash, randomUUID } from 'node:crypto'
-import { BridgeWireError } from '../../plugin-sdk/declarative-v1/web/protocol.mjs'
-import type { BrowserStep, ImageTransform } from '../../plugin-sdk/declarative-v1/web/capability-methods.mjs'
+import { BridgeWireError } from 'webtools-plugin-sdk/internal/web/protocol.mjs'
+import type { BrowserStep, ImageTransform } from 'webtools-plugin-sdk/internal/web/capability-methods.mjs'
 
 const fail = (code: 'INVALID_REQUEST' | 'RUNTIME_CLOSED' | 'LIMIT_EXCEEDED' | 'TIMEOUT') => { throw new BridgeWireError(code) }
 export function workflowUrl(value: string): string {

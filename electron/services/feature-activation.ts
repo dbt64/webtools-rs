@@ -5,8 +5,8 @@ import { isWebFeatureAuthority, type WebFeatureAuthority } from '../plugins/web-
 import type { PluginWindowManager } from '../plugins/plugin-window-manager.ts'
 import type { NodeCommandExecutionAdapter, NodeCommandOptions } from '../plugins/node-command-execution.ts'
 import type { FeatureTextResult } from '../../src/shared/feature-quick-result-contracts.ts'
-import { acceptsInvocationContext, validateInvocationContext } from '../../plugin-sdk/declarative-v1/web/invocation-context.mjs'
-import type { PluginFeatureV3 } from '../../plugin-sdk/declarative-v1/runtime-v3/manifest-v3.mjs'
+import { acceptsInvocationContext, validateInvocationContext } from 'webtools-plugin-sdk/internal/web/invocation-context.mjs'
+import type { PluginFeatureV3 } from 'webtools-plugin-sdk/internal/runtime-v3/manifest-v3.mjs'
 
 export interface FeatureActivationRequest { ref: FeatureRef; surface: FeatureInvocationSurface; context?: InvocationTextContext; quickResult?: NodeCommandOptions }
 export interface FeatureActivationOutcome { readonly status: 'opened' | 'completed' | 'cancelled'; readonly result?: FeatureTextResult; readonly externalOpened?: true; readonly isSourceCurrent?: () => boolean }

@@ -127,3 +127,28 @@ test('runtime verification rejects a junction that redirects a package directory
 
   await assert.rejects(() => verifyMaterializedRuntimePackage(fs, target, inventory, resources), error => error.code === 'UNSAFE_PATH')
 })
+
+test('concurrent runtime verification validates multi-file packages and detects single-byte tampering', async t => {
+  const root = await mkdtemp(join(tmpdir(), 'webtools-v3-concurrent-verify-'))
+  t.after(() => rm(root, { recursive: true, force: true }))
+  const fs = new ManagedFs(join(root, 'plugins'))
+  await fs.initialize()
+  const inventory = Array.from({ length: 16 }, (_, index) => ({
+    path: `web/assets/chunk-${index}.js`,
+    role: 'web',
+    mediaType: 'text/javascript',
+  }))
+  const resources = inventory.map((item, index) => {
+    const bytes = Buffer.from(`export const value = ${index};`)
+    return { canonicalPath: item.path, mimeType: item.mediaType, size: bytes.length, bytes }
+  })
+  const target = 'runtime/org.example.concurrent/1.0.0/abcdef'
+  await materializeRuntimePackage(fs, target, inventory, resources, () => true)
+  await verifyMaterializedRuntimePackage(fs, target, inventory, resources)
+
+  const tamperedPath = join(root, 'plugins', target, 'web', 'assets', 'chunk-9.js')
+  const tamperedBytes = Buffer.from(resources[9].bytes)
+  tamperedBytes[0] = tamperedBytes[0] === 0x65 ? 0x66 : 0x65
+  await writeFile(tamperedPath, tamperedBytes)
+  await assert.rejects(() => verifyMaterializedRuntimePackage(fs, target, inventory, resources), error => error.code === 'INTEGRITY_FAILED')
+})

@@ -1,12 +1,12 @@
-import { BridgeWireError, measureUtf8, type JsonValue } from '../../plugin-sdk/declarative-v1/web/protocol.mjs'
-import { validateCapabilityRequest, validateCapabilityResult, type CapabilityRequest } from '../../plugin-sdk/declarative-v1/web/capability-methods.mjs'
-import type { CapabilityV2 } from '../../plugin-sdk/declarative-v1/runtime/manifest-v2.mjs'
+import { BridgeWireError, measureUtf8, type JsonValue } from 'webtools-plugin-sdk/internal/web/protocol.mjs'
+import { validateCapabilityRequest, validateCapabilityResult, type CapabilityRequest } from 'webtools-plugin-sdk/internal/web/capability-methods.mjs'
+import type { CapabilityV2 } from 'webtools-plugin-sdk/internal/runtime/manifest-v2.mjs'
 import type { PluginConsent } from './permission-broker.ts'
 import type { PluginStore } from './plugin-store.ts'
 import { isWebFeatureAuthority, type WebFeatureAuthority, type WebCapability } from './web-feature-authority.ts'
 import { isValidatedPluginPackageSnapshotV3 } from './validated-plugin-package-snapshot.ts'
 import type { SharedAIService } from '../services/shared-ai-service.ts'
-import { validateInvocationContext, acceptsInvocationContext, type InvocationContext } from '../../plugin-sdk/declarative-v1/web/invocation-context.mjs'
+import { validateInvocationContext, acceptsInvocationContext, type InvocationContext } from 'webtools-plugin-sdk/internal/web/invocation-context.mjs'
 
 export type InvocationTextContext = InvocationContext & { readonly ageMs: number }
 export interface ScreenDisplayInfo {
@@ -19,11 +19,11 @@ export interface ScreenDisplayInfo {
   primary: boolean
 }
 export interface WebCapabilityEffects {
-  mediaTranscode?(input: import('../../plugin-sdk/declarative-v1/web/capability-methods.mjs').MediaTranscode, signal: AbortSignal): Promise<{ path: string } | null>
+  mediaTranscode?(input: import('webtools-plugin-sdk/internal/web/capability-methods.mjs').MediaTranscode, signal: AbortSignal): Promise<{ path: string } | null>
   browserOpen?(pluginId: string, url: string, lifetime: AbortSignal): Promise<{ id: string }>
-  browserStep?(input: import('../../plugin-sdk/declarative-v1/web/capability-methods.mjs').BrowserStep, lifetime: AbortSignal, signal: AbortSignal): Promise<string | null>
+  browserStep?(input: import('webtools-plugin-sdk/internal/web/capability-methods.mjs').BrowserStep, lifetime: AbortSignal, signal: AbortSignal): Promise<string | null>
   browserClose?(id: string, lifetime: AbortSignal): Promise<void>
-  imageTransform?(input: import('../../plugin-sdk/declarative-v1/web/capability-methods.mjs').ImageTransform): Promise<{ dataUrl: string; width: number; height: number; bytes: number }>
+  imageTransform?(input: import('webtools-plugin-sdk/internal/web/capability-methods.mjs').ImageTransform): Promise<{ dataUrl: string; width: number; height: number; bytes: number }>
   scheduledTasks?(method: 'request' | 'list' | 'remove', pluginId: string, featureId: string, payload: JsonValue): Promise<JsonValue>
   confirm(request: PluginConsent, signal?: AbortSignal): Promise<boolean>
   hasForegroundGesture(): boolean
@@ -40,6 +40,7 @@ export interface WebCapabilityEffects {
   openPath?(path: string): Promise<string>
   notify?(title: string, body: string): Promise<void>
   pasteText?(text: string): Promise<void>
+  pasteClipboard?(): Promise<void>
   getDisplays?(): Promise<ScreenDisplayInfo[]>
   captureScreen?(displayId?: string): Promise<string>
   getFeatureShortcut?(pluginId: string, featureId: string): string | null
@@ -94,7 +95,7 @@ export class WebHostCapabilities {
       const { ageMs, ...payload } = input
       const context = validateInvocationContext(payload)
       if (!context || !acceptsInvocationContext(feature.acceptedContexts, context)) return
-      if (input.source === 'clipboard' && !this.deps.authority.isCurrent('clipboard.read')) fail('PERMISSION_DENIED')
+      if (input.source === 'clipboard' && !this.deps.authority.isCurrent('clipboard.read') && !this.deps.authority.isCurrent('clipboard.current.read')) fail('PERMISSION_DENIED')
       if (!Number.isFinite(ageMs) || ageMs < -16 || ageMs >= 30000) fail('CONTEXT_EXPIRED')
       this.context = context
       this.contextCreatedAt = this.now() - Math.max(0, ageMs); this.armContextExpiry(30000)
@@ -192,6 +193,29 @@ export class WebHostCapabilities {
           if (!this.deps.effects.hasForegroundGesture()) return fail('USER_CANCELLED')
           if (!this.deps.effects.pasteText) return fail('NOT_AVAILABLE')
           await abortable(this.deps.effects.pasteText(request.payload.text), signal)
+          this.check(signal, 'system.input.paste'); return null
+        }
+        case 'system.pasteImage': {
+          this.check(signal, 'system.input.paste')
+          if (!this.deps.effects.hasForegroundGesture()) return fail('USER_CANCELLED')
+          if (!this.deps.effects.clipboardWriteImage || !this.deps.effects.pasteClipboard) return fail('NOT_AVAILABLE')
+          await abortable(this.deps.effects.clipboardWriteImage(request.payload.dataUrl), signal)
+          await abortable(this.deps.effects.pasteClipboard(), signal)
+          this.check(signal, 'system.input.paste'); return null
+        }
+        case 'system.pasteFiles': {
+          this.check(signal, 'system.input.paste')
+          if (!this.deps.effects.hasForegroundGesture()) return fail('USER_CANCELLED')
+          if (!this.deps.effects.clipboardWriteFiles || !this.deps.effects.pasteClipboard) return fail('NOT_AVAILABLE')
+          await abortable(this.deps.effects.clipboardWriteFiles(request.payload.paths), signal)
+          await abortable(this.deps.effects.pasteClipboard(), signal)
+          this.check(signal, 'system.input.paste'); return null
+        }
+        case 'system.pasteClipboard': {
+          this.check(signal, 'system.input.paste')
+          if (!this.deps.effects.hasForegroundGesture()) return fail('USER_CANCELLED')
+          if (!this.deps.effects.pasteClipboard) return fail('NOT_AVAILABLE')
+          await abortable(this.deps.effects.pasteClipboard(), signal)
           this.check(signal, 'system.input.paste'); return null
         }
         case 'system.notify': {

@@ -6,7 +6,7 @@ export interface FeatureRef {
 
 /** Invocation identifies the caller; presentation identifies the execution surface. */
 export type FeatureInvocationSurface = 'manager' | 'launcher' | 'super-panel' | 'hotkey'
-export type FeaturePresentation = import('../../plugin-sdk/runtime-v3/manifest-v3.mjs').FeaturePresentationV3
+export type FeaturePresentation = import('webtools-plugin-sdk/internal/runtime-v3/manifest-v3.mjs').FeaturePresentationV3
 
 export const FEATURE_ID_MAX_SCALARS = 64
 export const FEATURE_TITLE_MAX_SCALARS = 80

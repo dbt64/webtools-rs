@@ -1,5 +1,5 @@
 import type { PluginApi, PluginConfigurationDTO, PluginConfigurationIdentity, PluginSettingValue } from '../../shared/plugin-contracts.ts'
-import { validateSettingValue } from '../../../plugin-sdk/declarative-v1/runtime/manifest-v1.mjs'
+import { validateSettingValue } from 'webtools-plugin-sdk/internal/runtime/manifest-v1.mjs'
 
 type ConfigurationApi = Pick<PluginApi, 'getConfiguration' | 'updateConfiguration' | 'resetConfiguration'>
 function message(code: string): string {

@@ -63,7 +63,13 @@ export async function presentWindow(window: BrowserWindow,
   // Electron's cached opacity in sync with that acknowledgement.
   window.setOpacity(1)
   traceWindowStartup('target-window-presented')
-  window.show(); window.focus()
+  const unfocusable = typeof (window as { isFocusable?: () => boolean }).isFocusable === 'function'
+    && !(window as { isFocusable(): boolean }).isFocusable()
+  if (unfocusable) {
+    window.showInactive()
+  } else {
+    window.show(); window.focus()
+  }
   if (context) context.presented = window
   traceWindowStartup('target-window-focused')
 }

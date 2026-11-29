@@ -1,6 +1,6 @@
 import type { InstalledPluginCapability, PluginStatus } from '../../src/shared/plugin-contracts.ts'
 import { PLUGIN_CAPABILITIES } from '../../src/shared/plugin-contracts.ts'
-import type { CapabilityV2 } from '../../plugin-sdk/declarative-v1/runtime/manifest-v2.mjs'
+import type { CapabilityV2 } from 'webtools-plugin-sdk/internal/runtime/manifest-v2.mjs'
 import { boundedString, httpsLiteral, parseStrictJson, record, validPluginId, versionParts } from './manifest.ts'
 import { ManagedFs, isMissing } from './managed-fs.ts'
 import { fail } from './errors.ts'

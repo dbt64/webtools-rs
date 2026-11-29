@@ -1,12 +1,13 @@
-import { createHash, randomUUID } from 'node:crypto'
+import { randomUUID } from 'node:crypto'
 import { lstat, open, readdir, realpath, rename } from 'node:fs/promises'
 import { isAbsolute, join, relative, sep } from 'node:path'
-import type { RuntimeFileV3 } from '../../plugin-sdk/runtime-v3/manifest-v3.mjs'
-import type { ValidatedRuntimeResourceV3 } from '../../plugin-sdk/runtime-v3/package-v3.mjs'
+import type { RuntimeFileV3 } from 'webtools-plugin-sdk/internal/runtime-v3/manifest-v3.mjs'
+import type { ValidatedRuntimeResourceV3 } from 'webtools-plugin-sdk/internal/runtime-v3/package-v3.mjs'
 import { ManagedFs } from './managed-fs.ts'
 import { fail } from './errors.ts'
 
-function sha256(bytes: Uint8Array): string { return createHash('sha256').update(bytes).digest('hex') }
+const VERIFY_CONCURRENCY = 8
+
 function notFound(error: unknown): boolean { return Boolean(error && typeof error === 'object' && 'code' in error && error.code === 'ENOENT') }
 function contained(root: string, target: string): boolean {
   const path = relative(root, target)
@@ -27,6 +28,7 @@ export async function verifyMaterializedRuntimePackage(fs: ManagedFs, logicalRoo
   }
   const seenFiles = new Set<string>()
   const seenDirectories = new Set<string>()
+  const fileTasks: Array<{ logical: string; absolute: string; canonical: string; expectedBytes: Buffer }> = []
   const root = await fs.path(logicalRoot)
   const canonicalRoot = await realpath(root)
   const inspect = async (absolute: string): Promise<{ stat: Awaited<ReturnType<typeof lstat>>; canonical: string }> => {
@@ -68,15 +70,24 @@ export async function verifyMaterializedRuntimePackage(fs: ManagedFs, logicalRoo
         const item = expected.get(childLogical)
         const expectedBytes = bytesByPath.get(childLogical)
         if (!item || !expectedBytes || child.stat.size !== expectedBytes.length) fail('INTEGRITY_FAILED')
-        const actual = await readVerifiedFile(childAbsolute, expectedBytes)
-        const afterRead = await inspect(childAbsolute)
-        if (!afterRead.stat.isFile() || !samePath(child.canonical, afterRead.canonical)
-          || sha256(actual) !== sha256(expectedBytes)) fail('INTEGRITY_FAILED')
-        seenFiles.add(childLogical)
+        fileTasks.push({ logical: childLogical, absolute: childAbsolute, canonical: child.canonical, expectedBytes })
       }
     }
   }
   await walk(root, '', await inspect(root))
+  // 有限并发读取并逐字节校验落盘文件，保留完整的 lstat/realpath 防替换检查
+  const workerCount = Math.min(VERIFY_CONCURRENCY, fileTasks.length)
+  let nextIndex = 0
+  await Promise.all(Array.from({ length: workerCount }, async () => {
+    while (nextIndex < fileTasks.length) {
+      const task = fileTasks[nextIndex++]!
+      const actual = await readVerifiedFile(task.absolute, task.expectedBytes)
+      const afterRead = await inspect(task.absolute)
+      if (!afterRead.stat.isFile() || !samePath(task.canonical, afterRead.canonical)
+        || !actual.equals(task.expectedBytes)) fail('INTEGRITY_FAILED')
+      seenFiles.add(task.logical)
+    }
+  }))
   if (seenFiles.size !== expected.size || [...expected.keys()].some(path => !seenFiles.has(path))
     || seenDirectories.size !== expectedDirectories.size || [...expectedDirectories].some(path => !seenDirectories.has(path))) fail('INTEGRITY_FAILED')
 }

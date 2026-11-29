@@ -29,22 +29,25 @@ function focusHarness({ deferRuntimeOpen = false, shellSetsOpacity = false } = {
   const runtimeBounds = []
   const runtimeVisibility = []
   class Window extends EventEmitter {
-    constructor(options) { super(); this.options = options; this.visible = false; this.focused = false; this.minimized = false; this.destroyed = false; this.opacity = 1;
+    constructor(options) { super(); this.options = options; this.visible = false; this.focused = false; this.minimized = false; this.destroyed = false; this.opacity = 1; this.showInactiveCalls = 0; this.showCalls = 0; this.focusCalls = 0;
       this.webContents = Object.assign(new EventEmitter(), { setWindowOpenHandler() {}, isDestroyed() { return false }, send() {} }); windows.push(this) }
     isDestroyed() { return this.destroyed }
     isMinimized() { return this.minimized }
     isMaximized() { return false }
     isFocused() { return this.focused }
+    isVisible() { return this.visible }
+    isFocusable() { return this.options.focusable !== false }
     isEnabled() { return this.enabled !== false }
     restore() { this.minimized = false }
     moveTop() {}
-    show() { const changed = !this.visible; this.visible = true; if (changed) this.emit('show') }
+    show() { this.showCalls++; const changed = !this.visible; this.visible = true; if (changed) this.emit('show') }
+    showInactive() { this.showInactiveCalls++; const changed = !this.visible; this.visible = true; if (changed) this.emit('show') }
     hide() { const changed = this.visible; this.visible = false; this.focused = false; if (changed) this.emit('hide') }
-    focus() { if (this.refuseFocus) return; for (const w of windows) if (w !== this && w.focused) w.blur(); this.focused = true; this.emit('focus') }
+    focus() { this.focusCalls++; if (this.refuseFocus) return; for (const w of windows) if (w !== this && w.focused) w.blur(); this.focused = true; this.emit('focus') }
     blur() { this.focused = false; this.emit('blur') }
     minimize() { this.blur(); this.minimized = true; this.emit('minimize') }
     setTitle(value) { this.title = value } setIcon() {} setBackgroundColor() {} setMenu() {}
-    setSkipTaskbar(value) { this.skipTaskbar = value } setAlwaysOnTop(value) { this.alwaysOnTop = value }
+    setSkipTaskbar(value) { this.skipTaskbar = value } setAlwaysOnTop(value, level) { this.alwaysOnTop = value; this.alwaysOnTopLevel = level }
     setOpacity(value) { this.opacity = value }
     getBounds() { return this.bounds ?? { x: 20, y: 20, width: this.options.width ?? 960, height: this.options.height ?? 680 } }
     setBounds(value) { this.bounds = value }
@@ -56,7 +59,7 @@ function focusHarness({ deferRuntimeOpen = false, shellSetsOpacity = false } = {
     nativeImage: { createFromPath: () => ({ isEmpty: () => true }), createFromBuffer: () => ({ isEmpty: () => true }) },
     PLUGIN_WINDOW_CHROME_CHANNELS: { state: 'state' },
     isWebFeatureAuthority: () => true,
-    screen: { getCursorScreenPoint: () => ({}), getDisplayNearestPoint: () => ({ workArea: { x: 0, y: 0, width: 1440, height: 900 } }) }, Date, console, setImmediate })
+    screen: { getCursorScreenPoint: () => ({}), getDisplayNearestPoint: () => ({ workArea: { x: 0, y: 0, width: 1440, height: 900 } }) }, Date, console, process, setImmediate })
   const owner = new Windows({ theme: { current: { backgroundColor: '#fff' }, subscribe: () => () => {} }, defaultIcon: 'app.ico', onSurfacesChanged() {},
     loadChrome: async window => { if (shellSetsOpacity) window.setOpacity(0) },
     hasPendingHostDialogs: () => pendingDialogs, returnToLauncher: () => { returned++; handoffOrder.push('launcher-shown'); return returnApproval },
@@ -129,6 +132,46 @@ test('plugin business windows share the feature runtime, can be managed, and clo
   assert.equal(h.owner.hasSurfaces, false)
 })
 
+test('detached unfocusable floating windows use showInactive, pop-up-menu top level, and right-dock geometry', async () => {
+  const h = focusHarness()
+  await h.open()
+  const parent = h.windows[0]
+  const created = await h.owner.dispatchPluginWindow(parent, 'main', {
+    method: 'window.create',
+    payload: {
+      chrome: 'frameless',
+      width: 360,
+      minWidth: 320,
+      maxWidth: 600,
+      focusable: false,
+      alwaysOnTop: true,
+      detached: true,
+      dock: 'right',
+    },
+  })
+  const floating = h.windows[1]
+  assert.equal(floating.options.parent, undefined)
+  assert.equal(floating.options.focusable, false)
+  assert.equal(floating.options.minWidth, 320)
+  assert.equal(floating.options.maxWidth, 600)
+  assert.equal(floating.options.width, 360)
+  assert.equal(floating.options.height, 585)
+  assert.equal(floating.options.x, 1060)
+  assert.equal(floating.options.y, 295)
+  assert.equal(floating.alwaysOnTop, true)
+  assert.equal(floating.alwaysOnTopLevel, 'pop-up-menu')
+  assert.equal(floating.showInactiveCalls, 1)
+  assert.equal(floating.showCalls, 0)
+
+  await h.owner.dispatchPluginWindow(parent, 'main', { method: 'window.hide', payload: { id: created.id } })
+  assert.equal(floating.visible, false)
+  await h.owner.dispatchPluginWindow(parent, 'main', { method: 'window.show', payload: { id: created.id } })
+  assert.equal(floating.visible, true)
+  assert.equal(floating.showInactiveCalls, 2)
+  assert.equal(floating.focusCalls, 0)
+  await h.owner.closeAll()
+})
+
 test('business windows can load a packaged child page and select frameless or native chrome', async () => {
   for (const [chrome, expectedFrame] of [['frameless', false], ['native', true]]) {
     const h = focusHarness()
@@ -171,15 +214,16 @@ test('business window becomes visible after shell loading sets opacity to zero',
   await h.owner.closeAll()
 })
 
-test('plugin activation starts immediately but the window stays hidden until its runtime is ready', async () => {
+test('plugin activation presents the loading shell as soon as chrome is ready and reveals content once runtime is ready', async () => {
   const h = focusHarness({ deferRuntimeOpen: true })
   const opening = h.open()
   await settleBlur()
   const window = h.windows[0]
   assert.equal(h.runtimeOpenStarted, true)
-  assert.equal(window.visible, false, 'WPF owns the only loading surface')
+  assert.equal(window.visible, true, 'chrome shell should present while runtime is still loading')
   assert.equal(h.owner.getChromeState(window).loading, true)
-  assert.equal(h.owner.focusCurrentTemporaryWindow(), false, 'summon must not reveal an incomplete target')
+  assert.equal(h.runtimeVisibility.at(-1), false)
+  assert.equal(h.owner.focusCurrentTemporaryWindow(), true)
   h.finishRuntimeOpen()
   await opening
   assert.equal(h.owner.getChromeState(window).loading, false)
@@ -351,6 +395,9 @@ test('Manager shares the temporary target, modal blur, summon, and acknowledged 
   h.setDialogs(true); manager.blur(); await settleBlur()
   assert.equal(manager.visible, true)
   h.setDialogs(false); manager.focus()
+  let hostIntercepted = false
+  manager.webContents.emit('before-input-event', { preventDefault() { hostIntercepted = true } }, { type: 'keyDown', key: 'Escape' })
+  assert.equal(hostIntercepted, false, 'Manager menus and dialogs get the Escape key before host teardown')
   h.owner.handleEscape(manager); await settleBlur()
   assert.equal(manager.destroyed, true)
   assert.equal(h.owner.hasSurfaces, false)
@@ -449,19 +496,19 @@ test('Plugin Window follows theme without replacing the window, altering geometr
   } })
   const open = async () => { const dispatch = await manager.authorizeWebFeature({ pluginId: runtimeV3Manifest().id, featureId: 'hello' }, manager.session, authority => owner.open(authority)); await dispatch.completion }
   await open()
-  assert.equal(windows[0].options.backgroundColor, '#f3f5f8')
+  assert.equal(windows[0].options.backgroundColor, '#ffffff')
   assert.equal(windows[0].options.width, DEFAULT_HOST_WIDTH)
   assert.equal(windows[0].options.height, DEFAULT_HOST_HEIGHT)
   assert.equal(windows[0].visible, true)
   preference = 'dark'; theme.refresh()
-  assert.equal(windows[0].background, '#0b0c0e')
+  assert.equal(windows[0].background, '#171717')
   await open()
   assert.equal(windows.length, 1)
   assert.equal(owner.hasSurfaces, true)
   await owner.closeAll()
   assert.equal(owner.hasSurfaces, false)
   preference = 'light'; theme.refresh()
-  assert.equal(windows[0].background, '#0b0c0e')
+  assert.equal(windows[0].background, '#171717')
 })
 
 

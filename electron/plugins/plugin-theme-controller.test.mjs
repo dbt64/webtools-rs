@@ -55,3 +55,15 @@ test('an OS event cannot publish a transient native mirror while a settings tran
   assert.equal(controller.current.scheme, 'dark')
   controller.dispose()
 })
+
+test('switching palette within the same scheme notifies subscribers', () => {
+  let palette = 'minimal'
+  const nativeTheme = Object.assign(new EventEmitter(), { shouldUseDarkColors: true })
+  const controller = new PluginThemeController(() => 'dark', nativeTheme, () => palette)
+  const changes = []
+  controller.subscribe(theme => changes.push(`${theme.palette}:${theme.scheme}`))
+  palette = 'fluenzy'; controller.refresh()
+  palette = 'minimal'; controller.refresh()
+  assert.deepEqual(changes, ['fluenzy:dark', 'minimal:dark'])
+  controller.dispose()
+})

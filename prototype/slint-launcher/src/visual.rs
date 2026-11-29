@@ -11,10 +11,16 @@ pub(crate) enum Target {
         feature: String,
         launcher_text: Option<String>,
     },
+    FeatureWithSelection {
+        plugin: String,
+        feature: String,
+        selection: webtools_ipc::projection::Selection,
+    },
     Translation(String),
     WebSearch(String),
     SearchFiles(String),
     FilePath(String),
+    RevealFile(String),
 }
 
 // Strong application matches should compete with direct website-name matches in
@@ -74,6 +80,58 @@ std::thread_local! {
         const { std::cell::Cell::new(std::ptr::null_mut()) };
 }
 
+pub(crate) fn resolve_web_engine(
+    settings: &Value,
+    override_id: Option<&str>,
+) -> (String, String, String, Vec<crate::WebEngineOption>) {
+    let preferred = override_id
+        .filter(|id| !id.is_empty())
+        .or_else(|| settings["defaultSearchEngineId"].as_str())
+        .unwrap_or("google");
+    let enabled: Vec<(String, String, String)> = settings["searchEngines"]
+        .as_array()
+        .map(|rows| {
+            rows.iter()
+                .filter(|row| row["enabled"] == true)
+                .filter_map(|row| {
+                    let id = row["id"].as_str()?.trim();
+                    let name = row["name"].as_str()?.trim();
+                    let template = row["template"].as_str()?.trim();
+                    if id.is_empty() || name.is_empty() || template.is_empty() {
+                        None
+                    } else {
+                        Some((id.to_string(), name.to_string(), template.to_string()))
+                    }
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let active = enabled
+        .iter()
+        .find(|(id, _, _)| id == preferred)
+        .or_else(|| enabled.first())
+        .cloned()
+        .unwrap_or_else(|| {
+            (
+                "google".to_string(),
+                "Google".to_string(),
+                "https://www.google.com/search?q=%s".to_string(),
+            )
+        });
+
+    let options = enabled
+        .into_iter()
+        .map(|(id, name, _)| crate::WebEngineOption {
+            active: id == active.0,
+            id: id.into(),
+            name: name.into(),
+        })
+        .collect();
+
+    (active.0, active.1, active.2, options)
+}
+
 pub(crate) fn build(
     raw_query: &str,
     websites: &Value,
@@ -81,6 +139,18 @@ pub(crate) fn build(
     settings: &Value,
     saved_icons: &std::collections::HashMap<String, slint::Image>,
     remembered_app_id: Option<&str>,
+) -> (Vec<VisualRow>, Vec<Target>) {
+    build_with_engine(raw_query, websites, features, settings, saved_icons, remembered_app_id, None)
+}
+
+pub(crate) fn build_with_engine(
+    raw_query: &str,
+    websites: &Value,
+    features: &[FeatureRow],
+    settings: &Value,
+    saved_icons: &std::collections::HashMap<String, slint::Image>,
+    remembered_app_id: Option<&str>,
+    engine_override: Option<&str>,
 ) -> (Vec<VisualRow>, Vec<Target>) {
     let raw_query = raw_query.trim();
     if raw_query.is_empty() {
@@ -97,34 +167,16 @@ pub(crate) fn build(
         if query.is_empty() {
             return (Vec::new(), Vec::new());
         }
-        let engine_id = settings["defaultSearchEngineId"]
-            .as_str()
-            .unwrap_or("google");
-        let engine = settings["searchEngines"]
-            .as_array()
-            .and_then(|rows| {
-                rows.iter()
-                    .find(|row| row["id"] == engine_id && row["enabled"] == true)
-            })
-            .or_else(|| {
-                settings["searchEngines"]
-                    .as_array()
-                    .and_then(|rows| rows.iter().find(|row| row["enabled"] == true))
-            });
-        let template = engine
-            .and_then(|row| row["template"].as_str())
-            .unwrap_or("https://www.google.com/search?q=%s");
-        let engine_name = engine
-            .and_then(|row| row["name"].as_str())
-            .unwrap_or("Google");
+        let (_, engine_name, template, _) = resolve_web_engine(settings, engine_override);
         let title = format!("搜索网页：{query}");
         return (
             vec![VisualRow {
                 title: title.as_str().into(),
                 title_parts: highlight_parts(&title, query),
-                subtitle: format!("使用 {engine_name} 搜索").into(),
+                subtitle: format!("使用 {engine_name} 在默认浏览器中搜索").into(),
+                badge: engine_name.into(),
                 icon_index: -1,
-                glyph: "⌕".into(),
+                icon_token: "search".into(),
                 ..Default::default()
             }],
             vec![Target::WebSearch(
@@ -192,18 +244,22 @@ pub(crate) fn build(
     let mut rows = Vec::new();
     let mut targets = Vec::new();
     for (_, name, target, icon_key) in local {
-        let (subtitle, glyph, icon) = match &target {
+        let (subtitle, badge, glyph, icon_token, icon) = match &target {
             Target::Application(index, position) => {
                 let app = &index.apps[*position];
                 (
                     "本地应用".to_string(),
+                    "应用".to_string(),
                     "⌘".to_string(),
+                    String::new(),
                     icons::for_entry(&app.launch),
                 )
             }
             Target::Website(url) => (
                 url.clone(),
+                "网址".to_string(),
                 crate::launcher_shortcuts::website_initial(url),
+                "link".to_string(),
                 saved_icons.get(&icon_key).cloned(),
             ),
             _ => unreachable!(),
@@ -211,7 +267,9 @@ pub(crate) fn build(
         rows.push(VisualRow {
             title: name.into(),
             subtitle: subtitle.into(),
+            badge: badge.into(),
             glyph: glyph.into(),
+            icon_token: icon_token.into(),
             icon_index: -1,
             has_icon: icon.is_some(),
             icon: icon.unwrap_or_default(),
@@ -271,6 +329,7 @@ pub(crate) fn build(
             rows.push(VisualRow {
                 title: feature.title.as_str().into(),
                 subtitle: feature.plugin_name.as_str().into(),
+                badge: "插件".into(),
                 icon_index: -1,
                 has_icon: icon.is_some(),
                 icon: icon.unwrap_or_default(),
@@ -286,7 +345,8 @@ pub(crate) fn build(
         if !translation_feature_visible && query.chars().count() <= 20_000 {
             rows.push(VisualRow {
                 title: "翻译".into(),
-                subtitle: format!("翻译“{query}”").into(),
+                subtitle: format!("使用 Translation 2.0 翻译“{query}”").into(),
+                badge: "Ctrl+↵".into(),
                 icon_index: -1,
                 icon_token: "translate".into(),
                 ..Default::default()
@@ -295,15 +355,451 @@ pub(crate) fn build(
         }
         rows.push(VisualRow {
             title: "搜索文件".into(),
-            subtitle: format!("搜索文件“{query}”").into(),
+            subtitle: format!("使用 Everything 搜索“{query}”").into(),
+            badge: "file:".into(),
             icon_index: -1,
-            glyph: "⌕".into(),
+            icon_token: "folder".into(),
             ..Default::default()
         });
         targets.push(Target::SearchFiles(query.to_string()));
     }
     for row in &mut rows {
         row.title_parts = highlight_parts(row.title.as_str(), query);
+    }
+    (rows, targets)
+}
+
+fn is_http_url_candidate(text: &str) -> bool {
+    let trimmed = text.trim();
+    if trimmed.is_empty() || trimmed.len() > 4096 || trimmed.chars().any(char::is_whitespace) {
+        return false;
+    }
+    trimmed
+        .get(..7)
+        .is_some_and(|p| p.eq_ignore_ascii_case("http://"))
+        || trimmed
+            .get(..8)
+            .is_some_and(|p| p.eq_ignore_ascii_case("https://"))
+}
+
+fn default_search_engine(settings: &Value) -> (&str, &str) {
+    let engine_id = settings["defaultSearchEngineId"]
+        .as_str()
+        .unwrap_or("google");
+    let engine = settings["searchEngines"]
+        .as_array()
+        .and_then(|rows| {
+            rows.iter()
+                .find(|row| row["id"] == engine_id && row["enabled"] == true)
+        })
+        .or_else(|| {
+            settings["searchEngines"]
+                .as_array()
+                .and_then(|rows| rows.iter().find(|row| row["enabled"] == true))
+        });
+    let template = engine
+        .and_then(|row| row["template"].as_str())
+        .unwrap_or("https://www.google.com/search?q=%s");
+    let name = engine
+        .and_then(|row| row["name"].as_str())
+        .unwrap_or("网页搜索");
+    (template, name)
+}
+
+/// 为剪贴板胶囊载荷（文本/网址/文件/图像）构建“处理功能”候选列表，并支持二级关键词过滤
+pub(crate) fn build_for_clipboard(
+    payload: &crate::clipboard::ClipboardPayload,
+    filter_query: &str,
+    features: &[FeatureRow],
+    settings: &Value,
+    saved_icons: &std::collections::HashMap<String, slint::Image>,
+) -> (Vec<VisualRow>, Vec<Target>) {
+    let filter = filter_query.trim();
+    let mut candidates: Vec<(i32, VisualRow, Target)> = Vec::new();
+
+    let push_candidate = |list: &mut Vec<(i32, VisualRow, Target)>,
+                          base_priority: i32,
+                          aliases: &[String],
+                          row: VisualRow,
+                          target: Target| {
+        if filter.is_empty() {
+            list.push((base_priority, row, target));
+        } else if let Some(score) =
+            index::score_entry(row.title.as_str(), aliases, row.subtitle.as_str(), filter)
+        {
+            list.push((score + base_priority / 10, row, target));
+        }
+    };
+
+    let feature_icon = |feature: &FeatureRow| -> Option<slint::Image> {
+        saved_icons
+            .get(&format!("{}/{}", feature.plugin_id, feature.feature_id))
+            .cloned()
+            .or_else(|| {
+                feature
+                    .icon_data_url
+                    .as_deref()
+                    .and_then(icons::from_data_url)
+            })
+    };
+
+    match payload {
+        crate::clipboard::ClipboardPayload::Text(text) => {
+            let trimmed = text.trim();
+            let preview = payload.capsule_label();
+            let is_url = is_http_url_candidate(trimmed);
+            if is_url {
+                push_candidate(
+                    &mut candidates,
+                    1200,
+                    &["url".into(), "open".into(), "打开网址".into(), "网页".into()],
+                    VisualRow {
+                        title: "打开网址".into(),
+                        subtitle: trimmed.into(),
+                        badge: "网址".into(),
+                        icon_token: "link".into(),
+                        icon_index: -1,
+                        ..Default::default()
+                    },
+                    Target::Website(trimmed.to_owned()),
+                );
+            }
+            if trimmed.chars().count() <= 20_000 {
+                push_candidate(
+                    &mut candidates,
+                    1100,
+                    &["translate".into(), "fanyi".into(), "翻译".into()],
+                    VisualRow {
+                        title: "翻译".into(),
+                        subtitle: format!("使用 Translation 2.0 翻译“{preview}”").into(),
+                        badge: "Ctrl+↵".into(),
+                        icon_index: -1,
+                        icon_token: "translate".into(),
+                        ..Default::default()
+                    },
+                    Target::Translation(text.clone()),
+                );
+            }
+            if !text.contains('\n') && trimmed.chars().count() <= 120 {
+                push_candidate(
+                    &mut candidates,
+                    1000,
+                    &["file".into(), "search".into(), "文件搜索".into()],
+                    VisualRow {
+                        title: "搜索文件".into(),
+                        subtitle: format!("使用 Everything 搜索“{preview}”").into(),
+                        badge: "file:".into(),
+                        icon_token: "folder".into(),
+                        icon_index: -1,
+                        ..Default::default()
+                    },
+                    Target::SearchFiles(trimmed.to_owned()),
+                );
+            }
+            let (template, engine_name) = default_search_engine(settings);
+            let encoded = percent_encode(trimmed);
+            let search_url = if template.contains("%s") {
+                template.replace("%s", &encoded)
+            } else {
+                format!("{template}{encoded}")
+            };
+            push_candidate(
+                &mut candidates,
+                900,
+                &["web".into(), "search".into(), "网页搜索".into(), engine_name.to_owned()],
+                VisualRow {
+                    title: format!("使用 {engine_name} 搜索").into(),
+                    subtitle: format!("搜索“{preview}”").into(),
+                    badge: "网页".into(),
+                    icon_token: "search".into(),
+                    icon_index: -1,
+                    ..Default::default()
+                },
+                Target::WebSearch(search_url),
+            );
+
+            for feature in features {
+                if feature.feature_kind == "declarative-compatibility"
+                    || (feature.plugin_id == "webtools.translation"
+                        && feature.feature_id == "translate-text")
+                {
+                    continue;
+                }
+                let matched_source = ["clipboard", "launcher-input"]
+                    .into_iter()
+                    .find(|candidate_source| {
+                        let within_limit = if *candidate_source == "launcher-input" {
+                            text.len() <= webtools_ipc::contract::MAX_TEXT_LAUNCHER
+                        } else {
+                            text.len() <= webtools_ipc::contract::MAX_TEXT_SUPER_PANEL
+                        };
+                        within_limit
+                            && feature.accepted_contexts.iter().any(|rule| {
+                                rule.kind == webtools_ipc::projection::ContextKind::Text
+                                    && rule.sources.iter().any(|s| s == candidate_source)
+                                    && match rule.text_match.as_deref() {
+                                        None => true,
+                                        Some("http-url") => is_url,
+                                        Some(_) => false,
+                                    }
+                            })
+                    });
+                let Some(matched_source) = matched_source else {
+                    continue;
+                };
+                let icon = feature_icon(feature);
+                let mut aliases = vec![feature.plugin_name.clone()];
+                aliases.extend(feature.commands.iter().cloned());
+                let target = if matched_source == "launcher-input" {
+                    Target::Feature {
+                        plugin: feature.plugin_id.clone(),
+                        feature: feature.feature_id.clone(),
+                        launcher_text: Some(text.clone()),
+                    }
+                } else {
+                    Target::FeatureWithSelection {
+                        plugin: feature.plugin_id.clone(),
+                        feature: feature.feature_id.clone(),
+                        selection: webtools_ipc::projection::Selection {
+                            kind: webtools_ipc::projection::ContextKind::Text,
+                            source: matched_source.into(),
+                            text: Some(text.clone()),
+                            items: Vec::new(),
+                        },
+                    }
+                };
+                push_candidate(
+                    &mut candidates,
+                    950,
+                    &aliases,
+                    VisualRow {
+                        title: feature.title.as_str().into(),
+                        subtitle: feature.plugin_name.as_str().into(),
+                        badge: "插件".into(),
+                        icon_index: -1,
+                        has_icon: icon.is_some(),
+                        icon: icon.unwrap_or_default(),
+                        icon_token: feature.icon_token.as_str().into(),
+                        ..Default::default()
+                    },
+                    target,
+                );
+            }
+        }
+        crate::clipboard::ClipboardPayload::Files(paths) => {
+            let selection_items: Vec<(webtools_ipc::projection::ContextKind, String)> = paths
+                .iter()
+                .map(|p| {
+                    let kind = if std::path::Path::new(p).is_dir() {
+                        webtools_ipc::projection::ContextKind::Directories
+                    } else {
+                        webtools_ipc::projection::ContextKind::Files
+                    };
+                    (kind, p.clone())
+                })
+                .collect();
+            let first_kind = selection_items
+                .first()
+                .map(|(k, _)| *k)
+                .unwrap_or(webtools_ipc::projection::ContextKind::Files);
+            let selection = webtools_ipc::projection::Selection {
+                kind: first_kind,
+                source: "explorer-selection".into(),
+                text: None,
+                items: selection_items,
+            };
+
+            if let Some(first) = paths.first() {
+                push_candidate(
+                    &mut candidates,
+                    1150,
+                    &["open".into(), "打开".into()],
+                    VisualRow {
+                        title: if paths.len() == 1 {
+                            "打开文件或文件夹".into()
+                        } else {
+                            format!("打开首个项目（共 {} 项）", paths.len()).into()
+                        },
+                        subtitle: first.as_str().into(),
+                        badge: "文件".into(),
+                        icon_token: "folder".into(),
+                        icon_index: -1,
+                        ..Default::default()
+                    },
+                    Target::FilePath(first.clone()),
+                );
+                push_candidate(
+                    &mut candidates,
+                    1050,
+                    &["reveal".into(), "explorer".into(), "所在文件夹".into()],
+                    VisualRow {
+                        title: "在文件夹中显示".into(),
+                        subtitle: first.as_str().into(),
+                        badge: "资源管理器".into(),
+                        icon_token: "folder".into(),
+                        icon_index: -1,
+                        ..Default::default()
+                    },
+                    Target::RevealFile(first.clone()),
+                );
+            }
+
+            for feature in features {
+                if feature.feature_kind == "declarative-compatibility" {
+                    continue;
+                }
+                if !webtools_ipc::projection::matches_selection(feature, &selection) {
+                    continue;
+                }
+                let icon = feature_icon(feature);
+                let mut aliases = vec![feature.plugin_name.clone()];
+                aliases.extend(feature.commands.iter().cloned());
+                push_candidate(
+                    &mut candidates,
+                    1100,
+                    &aliases,
+                    VisualRow {
+                        title: feature.title.as_str().into(),
+                        subtitle: feature.plugin_name.as_str().into(),
+                        badge: "插件".into(),
+                        icon_index: -1,
+                        has_icon: icon.is_some(),
+                        icon: icon.unwrap_or_default(),
+                        icon_token: feature.icon_token.as_str().into(),
+                        ..Default::default()
+                    },
+                    Target::FeatureWithSelection {
+                        plugin: feature.plugin_id.clone(),
+                        feature: feature.feature_id.clone(),
+                        selection: selection.clone(),
+                    },
+                );
+            }
+        }
+        crate::clipboard::ClipboardPayload::Image {
+            width,
+            height,
+            png_path,
+        } => {
+            let mut matched_features = std::collections::HashSet::<(String, String)>::new();
+            if let Some(path) = png_path.as_deref().filter(|p| !p.trim().is_empty()) {
+                let selection = webtools_ipc::projection::Selection::items(vec![(
+                    webtools_ipc::projection::ContextKind::Files,
+                    path.to_owned(),
+                )]);
+                for feature in features {
+                    if feature.feature_kind == "declarative-compatibility"
+                        || !webtools_ipc::projection::matches_selection(feature, &selection)
+                    {
+                        continue;
+                    }
+                    matched_features.insert((feature.plugin_id.clone(), feature.feature_id.clone()));
+                    let icon = feature_icon(feature);
+                    let mut aliases = vec![feature.plugin_name.clone()];
+                    aliases.extend(feature.commands.iter().cloned());
+                    push_candidate(
+                        &mut candidates,
+                        1200,
+                        &aliases,
+                        VisualRow {
+                            title: feature.title.as_str().into(),
+                            subtitle: format!("{} · 图像 {}×{}", feature.plugin_name, width, height)
+                                .into(),
+                            badge: "插件".into(),
+                            icon_index: -1,
+                            has_icon: icon.is_some(),
+                            icon: icon.unwrap_or_default(),
+                            icon_token: feature.icon_token.as_str().into(),
+                            ..Default::default()
+                        },
+                        Target::FeatureWithSelection {
+                            plugin: feature.plugin_id.clone(),
+                            feature: feature.feature_id.clone(),
+                            selection: selection.clone(),
+                        },
+                    );
+                }
+                push_candidate(
+                    &mut candidates,
+                    900,
+                    &["open".into(), "view".into(), "打开".into(), "查看原图".into()],
+                    VisualRow {
+                        title: "查看原图".into(),
+                        subtitle: format!("图像 {width}×{height} · PNG").into(),
+                        badge: "图像".into(),
+                        icon_token: "image".into(),
+                        icon_index: -1,
+                        ..Default::default()
+                    },
+                    Target::FilePath(path.to_owned()),
+                );
+                push_candidate(
+                    &mut candidates,
+                    800,
+                    &["reveal".into(), "folder".into(), "在文件夹中显示".into()],
+                    VisualRow {
+                        title: "在文件夹中显示".into(),
+                        subtitle: path.into(),
+                        badge: "资源管理器".into(),
+                        icon_token: "folder".into(),
+                        icon_index: -1,
+                        ..Default::default()
+                    },
+                    Target::RevealFile(path.to_owned()),
+                );
+            }
+            for feature in features {
+                if feature.feature_kind == "declarative-compatibility"
+                    || matched_features
+                        .contains(&(feature.plugin_id.clone(), feature.feature_id.clone()))
+                {
+                    continue;
+                }
+                let is_clipboard_or_image = feature.plugin_id.contains("clipboard")
+                    || feature
+                        .commands
+                        .iter()
+                        .any(|c| c.contains("剪贴板") || c.contains("图"));
+                if !is_clipboard_or_image {
+                    continue;
+                }
+                let icon = feature_icon(feature);
+                let mut aliases = vec![feature.plugin_name.clone()];
+                aliases.extend(feature.commands.iter().cloned());
+                push_candidate(
+                    &mut candidates,
+                    1000,
+                    &aliases,
+                    VisualRow {
+                        title: feature.title.as_str().into(),
+                        subtitle: format!("{} · 图像 {}×{}", feature.plugin_name, width, height)
+                            .into(),
+                        badge: "插件".into(),
+                        icon_index: -1,
+                        has_icon: icon.is_some(),
+                        icon: icon.unwrap_or_default(),
+                        icon_token: feature.icon_token.as_str().into(),
+                        ..Default::default()
+                    },
+                    Target::Feature {
+                        plugin: feature.plugin_id.clone(),
+                        feature: feature.feature_id.clone(),
+                        launcher_text: None,
+                    },
+                );
+            }
+        }
+    }
+
+    candidates.sort_by(|a, b| b.0.cmp(&a.0));
+    let mut rows = Vec::with_capacity(candidates.len());
+    let mut targets = Vec::with_capacity(candidates.len());
+    for (_, mut row, target) in candidates {
+        if !filter.is_empty() {
+            row.title_parts = highlight_parts(row.title.as_str(), filter);
+        }
+        rows.push(row);
+        targets.push(target);
     }
     (rows, targets)
 }
@@ -380,6 +876,46 @@ mod highlight_visual_tests {
             rows[0].title_parts.row_data(1).unwrap().text.as_str(),
             "example"
         );
+    }
+
+    #[test]
+    fn web_engine_override_and_result_badges_follow_redesign() {
+        let settings = serde_json::json!({
+            "defaultSearchEngineId": "google",
+            "searchEngines": [
+                { "id": "google", "name": "Google", "template": "https://www.google.com/search?q=%s", "enabled": true },
+                { "id": "bing", "name": "Bing", "template": "https://www.bing.com/search?q=%s", "enabled": true },
+                { "id": "disabled", "name": "Disabled", "template": "https://example.test/?q=%s", "enabled": false }
+            ]
+        });
+        let (id, name, _, options) = super::resolve_web_engine(&settings, Some("bing"));
+        assert_eq!(id, "bing");
+        assert_eq!(name, "Bing");
+        assert_eq!(options.len(), 2);
+        assert!(options.iter().any(|o| o.id.as_str() == "bing" && o.active));
+        assert!(options.iter().any(|o| o.id.as_str() == "google" && !o.active));
+
+        let (rows, targets) = super::build_with_engine(
+            "?rust async",
+            &serde_json::json!([]),
+            &[],
+            &settings,
+            &std::collections::HashMap::new(),
+            None,
+            Some("bing"),
+        );
+        assert_eq!(rows[0].badge.as_str(), "Bing");
+        assert_eq!(rows[0].icon_token.as_str(), "search");
+        assert!(matches!(&targets[0], super::Target::WebSearch(url) if url.starts_with("https://www.bing.com/search?q=")));
+
+        let websites = serde_json::json!([{"id":"gh","name":"GitHub","url":"https://github.com/"}]);
+        let (rows, _) = super::build("github", &websites, &[], &settings, &std::collections::HashMap::new(), None);
+        assert_eq!(rows[0].badge.as_str(), "网址");
+        assert_eq!(rows[0].icon_token.as_str(), "link");
+        assert_eq!(rows[1].badge.as_str(), "Ctrl+↵");
+        assert_eq!(rows[1].icon_token.as_str(), "translate");
+        assert_eq!(rows[2].badge.as_str(), "file:");
+        assert_eq!(rows[2].icon_token.as_str(), "folder");
     }
 
     #[test]
@@ -496,6 +1032,17 @@ pub fn place_launcher_now() {
     place_launcher();
 }
 
+/// 触发整窗 Win32 WM_PAINT 失效，避免 Slint software 渲染器在窗口高度变化后出现局部脏区透明缺口
+pub fn invalidate_launcher_window() {
+    unsafe {
+        use windows_sys::Win32::Graphics::Gdi::InvalidateRect;
+        let hwnd = window_by_title("WebTools Launcher Replica");
+        if hwnd != 0 {
+            InvalidateRect(hwnd as _, std::ptr::null(), 0);
+        }
+    }
+}
+
 /// Disable per-window DWM transitions so showing and hiding the launcher surfaces is immediate.
 pub fn disable_window_transitions(hwnd: isize) -> bool {
     if hwnd == 0 {
@@ -523,10 +1070,11 @@ pub fn show_target_and_hide_surface(target: u64, expected_process_id: u32, sourc
     }
     unsafe {
         use windows_sys::Win32::UI::WindowsAndMessaging::{
-            BeginDeferWindowPos, DeferWindowPos, EndDeferWindowPos, GetWindowThreadProcessId,
-            IsIconic, IsWindow, SetForegroundWindow, SetLayeredWindowAttributes, ShowWindow,
-            LWA_ALPHA, SWP_HIDEWINDOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE,
-            SWP_NOZORDER, SWP_SHOWWINDOW, SW_SHOWNOACTIVATE,
+            BeginDeferWindowPos, DeferWindowPos, EndDeferWindowPos, GetWindowLongPtrW,
+            GetWindowThreadProcessId, IsIconic, IsWindow, SetForegroundWindow,
+            SetLayeredWindowAttributes, ShowWindow, GWL_EXSTYLE, LWA_ALPHA, SWP_HIDEWINDOW,
+            SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER,
+            SWP_SHOWWINDOW, SW_SHOWNOACTIVATE,
         };
 
         let target = target as usize as windows_sys::Win32::Foundation::HWND;
@@ -538,7 +1086,13 @@ pub fn show_target_and_hide_surface(target: u64, expected_process_id: u32, sourc
         if process_id != expected_process_id {
             return false;
         }
-        if SetLayeredWindowAttributes(target, 0, u8::MAX, LWA_ALPHA) == 0 {
+        const WS_EX_LAYERED_STYLE: isize = 0x0008_0000;
+        const WS_EX_NOACTIVATE_STYLE: isize = 0x0800_0000;
+        let ex_style = GetWindowLongPtrW(target, GWL_EXSTYLE);
+        // 非 layered 窗口（如无壳直开悬浮窗）本身即为不透明，调用 SetLayeredWindowAttributes 会返回 0 导致交接误判失败。
+        if (ex_style & WS_EX_LAYERED_STYLE) != 0
+            && SetLayeredWindowAttributes(target, 0, u8::MAX, LWA_ALPHA) == 0
+        {
             return false;
         }
         let _ = disable_window_transitions(target as isize);
@@ -590,7 +1144,9 @@ pub fn show_target_and_hide_surface(target: u64, expected_process_id: u32, sourc
         // target after the source surface is hidden. This mirrors WPF's
         // NativeWindowHandoff.Focus(target) and avoids leaving Electron only
         // reachable from its taskbar button.
-        SetForegroundWindow(target);
+        if (ex_style & WS_EX_NOACTIVATE_STYLE) == 0 {
+            SetForegroundWindow(target);
+        }
         true
     }
 }
@@ -891,72 +1447,248 @@ fn place_launcher() {
 // clipboard, emulate Ctrl+C, read the new text, then put the clipboard back.
 // This is the least invasive way to read a selection from a foreign process.
 // ---------------------------------------------------------------------------
-fn read_clipboard_text() -> Option<String> {
-    const CF_UNICODETEXT: u32 = 13;
+/// 通用第三方窗口结构化描述（对照 uTools nativeWorkWindowInfo）
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorkWindowInfo {
+    pub hwnd: isize,
+    pub pid: u32,
+    pub class_name: String,
+    pub title: String,
+    pub process_name: String,
+    pub rect: (i32, i32, i32, i32),
+}
+
+/// 模拟 Ctrl+C 捕获到的多态选区内容（文本 / 图像 / 文件列表）
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CapturedSelection {
+    Text(String),
+    Image(crate::clipboard::CapturedImage),
+    Files(Vec<String>),
+}
+
+/// 判断类名是否属于 Windows 桌面或桌面图标视图
+pub fn is_desktop_window_class(class_name: &str) -> bool {
+    matches!(
+        class_name,
+        "Progman" | "WorkerW" | "SHELLDLL_DefView" | "SysListView32"
+    )
+}
+
+/// 判断光标命中的窗口是否适合作为捕获目标（排除自身及系统任务栏托盘）
+pub fn is_capturable_point_window(info: &WorkWindowInfo) -> bool {
+    info.hwnd != 0
+        && info.pid != std::process::id()
+        && !matches!(
+            info.class_name.as_str(),
+            "Shell_TrayWnd"
+                | "Shell_SecondaryTrayWnd"
+                | "NotifyIconOverflowWindow"
+                | "TopLevelWindowForOverflowXamlIsland"
+                | "TaskListThumbnailWnd"
+        )
+}
+
+/// 采集指定 HWND 的窗口类名、标题、矩形与所属进程名
+pub fn window_info(hwnd: isize) -> Option<WorkWindowInfo> {
+    if hwnd == 0 {
+        return None;
+    }
     unsafe {
-        use windows_sys::Win32::System::DataExchange::{
-            CloseClipboard, GetClipboardData, OpenClipboard,
+        use windows_sys::Win32::Foundation::{CloseHandle, RECT};
+        use windows_sys::Win32::System::Threading::{
+            OpenProcess, QueryFullProcessImageNameW, PROCESS_QUERY_LIMITED_INFORMATION,
         };
-        use windows_sys::Win32::System::Memory::{GlobalLock, GlobalUnlock};
-        if OpenClipboard(std::ptr::null_mut()) == 0 {
-            return None;
-        }
-        let handle = GetClipboardData(CF_UNICODETEXT as u32);
-        let mut text = None;
-        if !handle.is_null() {
-            let ptr = GlobalLock(handle) as *const u16;
-            if !ptr.is_null() {
-                let mut len = 0usize;
-                while *ptr.add(len) != 0 {
-                    len += 1;
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            GetClassNameW, GetWindowRect, GetWindowTextW, GetWindowThreadProcessId,
+        };
+        let mut class_buf = [0u16; 256];
+        let class_len = GetClassNameW(hwnd as _, class_buf.as_mut_ptr(), class_buf.len() as i32);
+        let class_name = String::from_utf16_lossy(&class_buf[..class_len.max(0) as usize]);
+
+        let mut title_buf = [0u16; 512];
+        let title_len = GetWindowTextW(hwnd as _, title_buf.as_mut_ptr(), title_buf.len() as i32);
+        let title = String::from_utf16_lossy(&title_buf[..title_len.max(0) as usize]);
+
+        let mut rc: RECT = std::mem::zeroed();
+        let rect = if GetWindowRect(hwnd as _, &mut rc) != 0 {
+            (rc.left, rc.top, rc.right, rc.bottom)
+        } else {
+            (0, 0, 0, 0)
+        };
+
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(hwnd as _, &mut pid);
+        let mut process_name = String::new();
+        if pid != 0 {
+            let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+            if !handle.is_null() {
+                let mut exe_buf = [0u16; 512];
+                let mut exe_len = exe_buf.len() as u32;
+                if QueryFullProcessImageNameW(handle, 0, exe_buf.as_mut_ptr(), &mut exe_len) != 0 {
+                    let full = String::from_utf16_lossy(&exe_buf[..exe_len as usize]);
+                    let file = std::path::Path::new(&full)
+                        .file_stem()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or_default();
+                    process_name = file.to_owned();
                 }
-                text = Some(String::from_utf16_lossy(std::slice::from_raw_parts(
-                    ptr, len,
-                )));
-                GlobalUnlock(handle);
+                CloseHandle(handle);
             }
         }
-        CloseClipboard();
-        text
+
+        Some(WorkWindowInfo {
+            hwnd,
+            pid,
+            class_name,
+            title,
+            process_name,
+            rect,
+        })
     }
 }
 
-fn write_clipboard_text(text: &str) {
-    const CF_UNICODETEXT: u32 = 13;
+/// 探测鼠标指针当前所在顶层窗口信息（WindowFromPoint + GA_ROOT）
+pub fn work_window_at(point: Option<(i32, i32)>) -> Option<WorkWindowInfo> {
+    let (x, y) = point?;
     unsafe {
+        use windows_sys::Win32::Foundation::POINT;
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            GetAncestor, WindowFromPoint, GA_ROOT,
+        };
+        let hit = WindowFromPoint(POINT { x, y });
+        if hit.is_null() {
+            return None;
+        }
+        let root = GetAncestor(hit, GA_ROOT);
+        let target = if root.is_null() { hit } else { root };
+        window_info(target as isize)
+    }
+}
+
+/// 在模拟 Ctrl+C 前安全激活鼠标指针命中的目标窗口（例如置顶的 Snipaste 贴图窗）
+pub fn focus_window_for_capture(hwnd: isize) -> bool {
+    if hwnd == 0 {
+        return false;
+    }
+    if current_foreground() == hwnd {
+        return true;
+    }
+    unsafe {
+        use windows_sys::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            BringWindowToTop, GetWindowThreadProcessId, SetForegroundWindow,
+        };
+        let _ = SetForegroundWindow(hwnd as _);
+        if current_foreground() != hwnd {
+            let cur_tid = GetCurrentThreadId();
+            let fg_hwnd = current_foreground();
+            let fg_tid = if fg_hwnd != 0 {
+                GetWindowThreadProcessId(fg_hwnd as _, std::ptr::null_mut())
+            } else {
+                0
+            };
+            if fg_tid != 0 && fg_tid != cur_tid && AttachThreadInput(cur_tid, fg_tid, 1) != 0 {
+                let _ = BringWindowToTop(hwnd as _);
+                let _ = SetForegroundWindow(hwnd as _);
+                let _ = AttachThreadInput(cur_tid, fg_tid, 0);
+            }
+        }
+    }
+    for _ in 0..5 {
+        if current_foreground() == hwnd {
+            return true;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    current_foreground() == hwnd
+}
+
+/// 强制通知任意顶层 HWND 整窗重绘（用于软件渲染器高度变换后消除局部残缺）
+pub fn invalidate_window(hwnd: isize) {
+    if hwnd != 0 {
+        unsafe {
+            windows_sys::Win32::Graphics::Gdi::InvalidateRect(hwnd as _, std::ptr::null(), 0);
+        }
+    }
+}
+
+fn read_clipboard_text() -> Option<String> {
+    crate::clipboard::read_raw_text()
+}
+
+fn restore_clipboard_text_if_sequence_matches(text: &str, expected_sequence: u32) -> bool {
+    const CF_UNICODETEXT: u32 = 13;
+    let wide: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
+    unsafe {
+        use windows_sys::Win32::Foundation::GlobalFree;
         use windows_sys::Win32::System::DataExchange::{
-            CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData,
+            CloseClipboard, EmptyClipboard, GetClipboardSequenceNumber, OpenClipboard,
+            SetClipboardData,
         };
         use windows_sys::Win32::System::Memory::{
             GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE,
         };
-        if OpenClipboard(std::ptr::null_mut()) == 0 {
-            return;
-        }
-        EmptyClipboard();
-        let wide: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
         let handle = GlobalAlloc(GMEM_MOVEABLE, wide.len() * 2);
-        if !handle.is_null() {
-            let ptr = GlobalLock(handle) as *mut u16;
-            if !ptr.is_null() {
-                std::ptr::copy_nonoverlapping(wide.as_ptr(), ptr, wide.len());
-                GlobalUnlock(handle);
-                SetClipboardData(CF_UNICODETEXT as u32, handle);
-            }
+        if handle.is_null() {
+            return false;
+        }
+        let ptr = GlobalLock(handle) as *mut u16;
+        if ptr.is_null() {
+            let _ = GlobalFree(handle);
+            return false;
+        }
+        std::ptr::copy_nonoverlapping(wide.as_ptr(), ptr, wide.len());
+        GlobalUnlock(handle);
+
+        if OpenClipboard(std::ptr::null_mut()) == 0 {
+            let _ = GlobalFree(handle);
+            return false;
+        }
+        if GetClipboardSequenceNumber() != expected_sequence {
+            CloseClipboard();
+            let _ = GlobalFree(handle);
+            return false;
+        }
+        crate::clipboard::mute_self_write();
+        EmptyClipboard();
+        let restored = !SetClipboardData(CF_UNICODETEXT as u32, handle).is_null();
+        if !restored {
+            let _ = GlobalFree(handle);
         }
         CloseClipboard();
+        crate::clipboard::sync_after_self_write();
+        restored
     }
 }
 
 fn send_copy() {
     unsafe {
         use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-            keybd_event, KEYEVENTF_KEYUP, VK_CONTROL,
+            SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, VK_CONTROL,
         };
-        keybd_event(VK_CONTROL as u8, 0, 0, 0);
-        keybd_event(0x43, 0, 0, 0);
-        keybd_event(0x43, 0, KEYEVENTF_KEYUP, 0);
-        keybd_event(VK_CONTROL as u8, 0, KEYEVENTF_KEYUP, 0);
+        let key_event = |vk: u16, flags: u32| INPUT {
+            r#type: INPUT_KEYBOARD,
+            Anonymous: INPUT_0 {
+                ki: KEYBDINPUT {
+                    wVk: vk,
+                    wScan: 0,
+                    dwFlags: flags,
+                    time: 0,
+                    dwExtraInfo: 0,
+                },
+            },
+        };
+        let inputs = [
+            key_event(VK_CONTROL, 0),
+            key_event(0x43, 0),
+            key_event(0x43, KEYEVENTF_KEYUP),
+            key_event(VK_CONTROL, KEYEVENTF_KEYUP),
+        ];
+        SendInput(
+            inputs.len() as u32,
+            inputs.as_ptr(),
+            std::mem::size_of::<INPUT>() as i32,
+        );
     }
 }
 
@@ -964,8 +1696,17 @@ pub fn capture_selection() -> Option<String> {
     capture_selection_while(|| true)
 }
 
-/// Stop before injecting Copy if the originating surface or foreground changed.
+/// 兼容旧调用点：仅返回捕获到的文本内容
 pub fn capture_selection_while(allowed: impl Fn() -> bool) -> Option<String> {
+    match capture_selection_payload_while(allowed) {
+        Some(CapturedSelection::Text(text)) => Some(text),
+        _ => None,
+    }
+}
+
+/// 通过「等待修饰键释放 → 记录剪贴板序列号 → SendInput 发送 Ctrl+C → 轮询序列号变化」
+/// 通用于所有支持 Ctrl+C 的第三方窗口（如浏览器文本、Snipaste 贴图图像、复制文件等）。
+pub fn capture_selection_payload_while(allowed: impl Fn() -> bool) -> Option<CapturedSelection> {
     if !allowed() {
         return None;
     }
@@ -975,10 +1716,10 @@ pub fn capture_selection_while(allowed: impl Fn() -> bool) -> Option<String> {
         use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
             GetAsyncKeyState, VK_CONTROL, VK_LWIN, VK_MENU, VK_RWIN, VK_SHIFT,
         };
-        // The hotkey fires on key down; injecting Ctrl+C before the user lets go
-        // would turn it into Ctrl+Alt+Shift+C in the target app.
+        // 等待用户松开热键修饰符，防止 Ctrl+C 变成 Ctrl+Alt+Shift+C（按真实时间截止，避免 Windows 15.6ms 定时器粒度放大）
         let modifiers = [VK_CONTROL, VK_MENU, VK_SHIFT, VK_LWIN, VK_RWIN];
-        for _ in 0..80 {
+        let modifier_deadline = std::time::Instant::now() + std::time::Duration::from_millis(250);
+        while std::time::Instant::now() < modifier_deadline {
             if !allowed() {
                 return None;
             }
@@ -988,11 +1729,12 @@ pub fn capture_selection_while(allowed: impl Fn() -> bool) -> Option<String> {
             if !held {
                 break;
             }
-            std::thread::sleep(std::time::Duration::from_millis(10));
+            std::thread::sleep(std::time::Duration::from_millis(5));
         }
         if std::env::var_os("WT_PANEL_TIMING").is_some() {
             eprintln!("timing: modifier-wait={:?}", started.elapsed());
         }
+        let _clipboard_mute = crate::clipboard::begin_internal_capture();
         let backup = read_clipboard_text();
         if std::env::var_os("WT_PANEL_TIMING").is_some() {
             eprintln!("timing: backup-read={:?}", started.elapsed());
@@ -1002,19 +1744,55 @@ pub fn capture_selection_while(allowed: impl Fn() -> bool) -> Option<String> {
             return None;
         }
         send_copy();
-        let mut captured = None;
-        for _ in 0..50 {
+        let mut captured: Option<CapturedSelection> = None;
+        let mut observed_sequence: Option<u32> = None;
+        // 按真实时钟截止最多等待 160ms（避免固定次数 sleep 在 Windows 15.6ms tick 下膨胀到 ~400ms，同时兼容 Snipaste 大图写入）
+        let copy_deadline = std::time::Instant::now() + std::time::Duration::from_millis(160);
+        while std::time::Instant::now() < copy_deadline {
             if !allowed() {
                 break;
             }
-            std::thread::sleep(std::time::Duration::from_millis(20));
+            std::thread::sleep(std::time::Duration::from_millis(5));
             if GetClipboardSequenceNumber() != before {
-                captured = read_clipboard_text();
+                // Qt / Snipaste 可能先 EmptyClipboard 再延迟提交图像数据，短重试最多 4 次
+                for attempt in 0..4 {
+                    let seq_before_read = GetClipboardSequenceNumber();
+                    if let Some(paths) = crate::clipboard::read_files() {
+                        if !paths.is_empty() {
+                            if GetClipboardSequenceNumber() == seq_before_read {
+                                observed_sequence = Some(seq_before_read);
+                            }
+                            captured = Some(CapturedSelection::Files(paths));
+                            break;
+                        }
+                    }
+                    if let Some(img) = crate::clipboard::capture_clipboard_image_to_temp() {
+                        if GetClipboardSequenceNumber() == seq_before_read {
+                            observed_sequence = Some(seq_before_read);
+                        }
+                        captured = Some(CapturedSelection::Image(img));
+                        break;
+                    }
+                    if let Some(text) = read_clipboard_text() {
+                        if !text.trim().is_empty() {
+                            if GetClipboardSequenceNumber() == seq_before_read {
+                                observed_sequence = Some(seq_before_read);
+                            }
+                            captured = Some(CapturedSelection::Text(text));
+                            break;
+                        }
+                    }
+                    if attempt < 3 && allowed() {
+                        std::thread::sleep(std::time::Duration::from_millis(15));
+                    }
+                }
                 break;
             }
         }
-        if let Some(text) = &backup {
-            write_clipboard_text(text);
+        if captured.is_some() {
+            if let (Some(old_text), Some(expected_seq)) = (&backup, observed_sequence) {
+                restore_clipboard_text_if_sequence_matches(old_text, expected_seq);
+            }
         }
         if std::env::var_os("WT_PANEL_TIMING").is_some() {
             eprintln!(
@@ -1023,7 +1801,7 @@ pub fn capture_selection_while(allowed: impl Fn() -> bool) -> Option<String> {
                 captured.is_some()
             );
         }
-        captured.filter(|text| !text.trim().is_empty())
+        captured
     }
 }
 
@@ -1032,6 +1810,7 @@ mod capture_tests {
     #[test]
     fn cancelled_capture_returns_before_any_native_copy_work() {
         assert_eq!(super::capture_selection_while(|| false), None);
+        assert_eq!(super::capture_selection_payload_while(|| false), None);
     }
 }
 

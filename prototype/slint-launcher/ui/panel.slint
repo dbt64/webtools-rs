@@ -1,103 +1,159 @@
-// Geometry and colors follow SuperPanelWindow.xaml. All dimensions are DIPs.
+// uTools-inspired portrait Super Panel (316px board / 312px context, fixed preview height, vector SVG icons).
 export struct PanelAction { title: string, hint: string }
 
 import { HostTheme as PanelColors } from "theme.slint";
 
 component PanelText inherits Text {
-    font-family: "Segoe UI";
+    font-family: "Segoe UI Variable";
     font-size: 13px;
     color: PanelColors.text;
     overflow: elide;
     vertical-alignment: center;
 }
 
-component PanelGlyph inherits Text {
-    font-family: "Segoe Fluent Icons";
-    font-size: 16px;
-    color: PanelColors.text;
-    horizontal-alignment: center;
-    vertical-alignment: center;
-}
-
 component PanelButton inherits Rectangle {
     in property <string> text;
-    in property <bool> icon: false;
     in property <bool> enabled: true;
     in property <bool> focused: false;
+    in property <bool> primary: false;
     in property <bool> selected: false;
-    in property <length> pad-x: 8px;
-    in property <length> pad-y: 8px;
+    in property <length> pad-x: 10px;
+    in property <length> pad-y: 5px;
     in property <length> text-size: 12px;
     callback activated();
     width: label.preferred-width + 2 * root.pad-x + 2px;
     height: label.preferred-height + 2 * root.pad-y + 2px;
-    border-radius: 8px;
+    border-radius: 7px;
     border-width: 1px;
-    border-color: root.focused ? PanelColors.accent : transparent;
-    background: hit.pressed ? PanelColors.selected :
-        (hit.has-hover ? PanelColors.hover : (root.selected ? PanelColors.selected : transparent));
-    opacity: root.enabled ? 1 : 0.45;
+    border-color: root.focused ? PanelColors.accent : (root.primary ? transparent : PanelColors.line);
+    background: root.primary
+        ? (hit.pressed || hit.has-hover ? PanelColors.accent-hover : PanelColors.accent)
+        : (hit.pressed ? PanelColors.selected : (hit.has-hover ? PanelColors.hover : (root.selected ? PanelColors.selected : PanelColors.raised)));
+    opacity: root.enabled ? 1 : 0.42;
+
     label := PanelText {
-        x: root.pad-x + 1px; y: root.pad-y + 1px;
+        x: root.pad-x + 1px;
+        y: root.pad-y + 1px;
         width: parent.width - 2 * (root.pad-x + 1px);
         height: parent.height - 2 * (root.pad-y + 1px);
-        text: root.text; font-size: root.text-size;
-        font-family: root.icon ? "Segoe Fluent Icons" : "Segoe UI";
+        text: root.text;
+        font-size: root.text-size;
+        font-weight: root.primary ? 600 : 500;
+        color: root.primary ? PanelColors.accent-ink : PanelColors.text;
         horizontal-alignment: center;
     }
+
     hit := TouchArea {
-        width: 100%; height: 100%; enabled: root.enabled;
+        width: 100%;
+        height: 100%;
+        enabled: root.enabled;
         mouse-cursor: pointer;
         clicked => { root.activated(); }
     }
 }
 
 component PanelIcon inherits Rectangle {
-    in property <string> glyph: "\u{E8A5}";
+    in property <string> glyph: "";
+    in property <string> token: "";
     in property <image> image;
     in property <bool> has-image: false;
-    width: 26px; height: 26px;
-    border-radius: 8px; background: PanelColors.raised;
+    in property <length> box-size: 26px;
+    in property <length> box-radius: 7px;
+    in property <length> inner-size: 15px;
+    in property <brush> box-bg: PanelColors.raised;
+    in property <color> box-border: transparent;
+    width: root.box-size;
+    height: root.box-size;
+    border-radius: root.box-radius;
+    border-width: root.box-border == transparent ? 0px : 1px;
+    border-color: root.box-border;
+    background: root.box-bg;
+
     if root.has-image: Image {
-        x: 1px; y: 1px; width: 24px; height: 24px;
-        source: root.image; image-fit: contain;
+        x: (parent.width - root.inner-size - 4px) / 2;
+        y: (parent.height - root.inner-size - 4px) / 2;
+        width: root.inner-size + 4px;
+        height: root.inner-size + 4px;
+        source: root.image;
+        image-fit: contain;
     }
-    if !root.has-image: PanelGlyph {
-        width: 100%; height: 100%; text: root.glyph;
+    if !root.has-image && root.token != "": Image {
+        x: (parent.width - root.inner-size) / 2;
+        y: (parent.height - root.inner-size) / 2;
+        width: root.inner-size;
+        height: root.inner-size;
+        source: root.token == "translate"
+            ? @image-url("assets/translate-outline.svg")
+            : (root.token == "search"
+                ? @image-url("assets/search-outline.svg")
+                : (root.token == "link"
+                    ? @image-url("assets/link-outline.svg")
+                    : (root.token == "folder"
+                        ? @image-url("assets/folder-outline.svg")
+                        : (root.token == "file"
+                            ? @image-url("assets/file-outline.svg")
+                            : (root.token == "image"
+                                ? @image-url("assets/image-outline.svg")
+                                : (root.token == "archive"
+                                    ? @image-url("assets/archive-outline.svg")
+                                    : (root.token == "terminal"
+                                        ? @image-url("assets/terminal-outline.svg")
+                                        : @image-url("assets/plugin-outline.svg"))))))));
+        colorize: PanelColors.accent-text;
+        image-fit: contain;
+    }
+    if !root.has-image && root.token == "": Text {
+        width: 100%;
+        height: 100%;
+        text: root.glyph != "" ? root.glyph : "⌘";
+        font-size: root.inner-size - 2px;
+        font-weight: 700;
+        color: PanelColors.accent-text;
+        horizontal-alignment: center;
+        vertical-alignment: center;
     }
 }
 
-// Content is clipped to the viewport; the slim thumb is outside the scrolled tree.
 component PanelScroll inherits Rectangle {
     in property <length> body-height;
     in property <bool> reserve-scrollbar: false;
     in-out property <length> offset <=> scroll.content-y;
     scroll := Flickable {
-        x: 0px; y: 0px; width: parent.width - (root.reserve-scrollbar ? 8px : 0px); height: 100%;
+        x: 0px;
+        y: 0px;
+        width: parent.width - (root.reserve-scrollbar ? 8px : 0px);
+        height: 100%;
         content-width: self.width;
         content-height: max(self.height, root.body-height);
         mouse-drag-pan-enabled: false;
         @children
     }
     if root.body-height > root.height: Rectangle {
-        x: parent.width - 8px; width: 8px;
+        x: parent.width - 7px;
+        width: 7px;
         height: min(parent.height, max(18px, parent.height * parent.height / root.body-height));
         y: -root.offset / max(1px, root.body-height - root.height) * (root.height - self.height);
         in-out property <length> drag-start;
         Rectangle {
-            x: 3px; width: 3px; height: 100%; border-radius: 2px;
-            background: PanelColors.muted;
+            x: 2px;
+            width: 3px;
+            height: 100%;
+            border-radius: 2px;
+            background: PanelColors.input-border;
         }
         drag := TouchArea {
-            width: 100%; height: 100%;
+            width: 100%;
+            height: 100%;
             pointer-event(event) => {
                 if event.kind == PointerEventKind.down { parent.drag-start = root.offset; }
             }
             moved => {
                 if self.pressed {
-                    root.offset = clamp(parent.drag-start -
-                        (self.mouse-y - self.pressed-y) * root.body-height / max(1px, root.height),
-                        root.height - root.body-height, 0px);
+                    root.offset = clamp(
+                        parent.drag-start - (self.mouse-y - self.pressed-y) * root.body-height / max(1px, root.height),
+                        root.height - root.body-height,
+                        0px
+                    );
                 }
             }
         }
@@ -109,20 +165,25 @@ export component SuperPanel inherits Window {
     no-frame: true;
     always-on-top: true;
     background: transparent;
-    default-font-family: "Segoe UI";
+    default-font-family: "Segoe UI Variable";
     default-font-size: 13px;
-    width: min(root.is-board ? 254px : 290px, root.available-width);
-    height: clamp(root.desired-height, min(root.is-board ? 0px : 140px, root.available-height), root.available-height);
+    width: min(root.is-board || root.is-capturing ? 268px : 296px, root.available-width);
+    height: clamp(root.desired-height, min(root.is-board || root.is-capturing ? 0px : 120px, root.available-height), root.available-height);
 
-    // Existing Rust interface. Do not change these types or names.
+    // Existing Rust interface. Preserved 100% for backward compatibility.
     in-out property <string> mode: "context";
     in property <string> context-kind: "text";
     in property <string> context-title: "已选文本";
     in property <string> context-text;
+    in property <image> context-image;
+    in property <bool> context-has-image: false;
     in property <string> context-meta;
+    in property <string> context-kind-badge: "";
+    in property <bool> context-is-url: false;
     in property <string> context-name;
     in property <string> context-path;
     in property <[string]> context-items;
+    in property <[bool]> context-item-is-dir;
     in property <[PanelAction]> actions;
     in property <[PanelAction]> board;
     in property <string> page-label: "1 / 1";
@@ -130,34 +191,49 @@ export component SuperPanel inherits Window {
     in-out property <string> result-source;
     in-out property <string> result-body;
     in property <string> notice;
+    in property <bool> notice-is-error: false;
     callback action-chosen(int);
     callback board-chosen(int);
+    callback action-hovered(int, bool);
+    callback action-pressed(int);
+    callback board-hovered(int, bool);
+    callback toggle-explorer-board();
     callback board-page(int);
     callback board-add();
     callback board-context-action(int, int);
     callback board-reorder(int, int);
     callback open-search();
     callback close-result();
+    callback cancel-preview();
+    callback retry-preview();
 
-    // Optional presentation inputs; the host can supply work-area bounds and icons.
-    in property <length> available-width: 290px;
-    in property <length> available-height: 550px;
+    // Optional presentation inputs
+    in property <length> available-width: 316px;
+    in property <length> available-height: 560px;
     in property <string> panel-title: "WebTools";
     in property <string> context-overflow;
     in property <string> status-text;
+    in property <bool> status-is-error: false;
     in property <[string]> action-glyphs;
+    in property <[string]> action-tokens;
     in property <[image]> action-images;
     in property <[bool]> action-has-images;
     in property <[bool]> action-enabled;
     in property <[string]> board-glyphs;
+    in property <[string]> board-tokens;
     in property <[image]> board-images;
     in property <[bool]> board-has-images;
     in property <[bool]> board-enabled;
     in property <int> pages: 1;
     in property <bool> add-shortcut-visible: false;
+    in property <bool> explorer-toggle-visible: false;
+    in-out property <bool> explorer-expanded: false;
     in property <bool> previous-page-enabled: true;
     in property <bool> next-page-enabled: true;
-    in property <bool> result-cancel-visible: false;
+    in-out property <bool> result-cancel-visible: false;
+    in-out property <bool> result-cancelled: false;
+    in-out property <bool> result-error: false;
+    in-out property <bool> result-copied: false;
     in-out property <bool> consent-visible: false;
     in property <string> consent-source;
     in property <string> consent-preview;
@@ -166,8 +242,10 @@ export component SuperPanel inherits Window {
     callback consent-approved();
     callback consent-cancelled();
     callback chooser-chosen(int);
+    callback copy-result();
     in-out property <int> selected-action: -1;
     in-out property <int> selected-board: -1;
+
     private property <bool> board-menu-visible: false;
     private property <int> board-menu-index: -1;
     private property <length> board-menu-x: 0px;
@@ -175,395 +253,1571 @@ export component SuperPanel inherits Window {
     private property <int> drag-board-index: -1;
     private property <int> drag-board-target: -1;
     private property <bool> drag-board-active: false;
+    private property <bool> drag-board-delete-hover: false;
     private property <bool> board-click-suppressed: false;
-    private property <bool> is-board: root.mode == "board" || root.context-kind == "none" ||
-        root.context-kind == "" || root.context-kind == "board";
-    private property <length> inner-width: max(0px, root.width - 26px);
+    private property <bool> is-capturing: root.mode == "capturing";
+    private property <bool> is-board: !root.is-capturing && (root.mode == "board" || root.context-kind == "none" ||
+        root.context-kind == "" || root.context-kind == "board");
+    private property <bool> is-short: root.available-height <= 360px;
+    private property <length> pad-x: root.is-short || root.is-board ? 12px : 14px;
+    private property <length> pad-top: root.is-short || root.is-capturing ? 10px : (root.is-board ? 8px : 14px);
+    private property <length> pad-bot: root.is-short || root.is-capturing || root.is-board ? 10px : 12px;
+    private property <length> gap: root.is-short ? 6px : (root.is-board ? 8px : 10px);
+    private property <length> hdr-h: root.is-short || root.is-capturing ? 26px : (root.is-board ? 38px : 28px);
+    private property <length> inner-width: max(0px, root.width - 2 * root.pad-x);
     private property <int> shown-items: min(3, root.context-items.length);
     private property <string> overflow-label: root.context-overflow != "" ? root.context-overflow :
         (root.context-items.length > 3 ? "另有 \{root.context-items.length - 3} 项" : "");
-    private property <length> notice-height: root.notice == "" ? 0px : notice-label.preferred-height + 8px;
-    private property <length> status-height: root.status-text == "" ? 0px : status-label.preferred-height + 8px;
-    private property <length> folder-height: 21px + root.shown-items * 24px +
-        (root.overflow-label == "" ? 0px : 19px) + 19px;
-    private property <length> files-height: 42px + root.shown-items * 19px +
+    private property <string> display-hdr-title: root.is-capturing
+        ? "正在捕获当前上下文…"
+        : (root.explorer-toggle-visible && root.explorer-expanded
+            ? "资源管理器"
+            : (root.is-board
+                ? (root.panel-title == "WebTools" || root.panel-title == "" ? "WebTools · 快捷面板" : root.panel-title)
+                : (root.context-kind == "explorer" ? "资源管理器"
+                    : (root.context-kind == "folder" ? "选中目录"
+                        : (root.context-kind == "files" ? "选中文件"
+                            : (root.context-kind == "image" ? root.context-title
+                                : (root.consent-visible ? "已选文本 · AI 确认" : root.context-title)))))));
+
+    private property <length> notice-height: root.notice == "" ? 0px : notice-label.preferred-height + 16px + root.gap;
+    private property <length> status-height: root.status-text == "" ? 0px : status-label.preferred-height + 14px + root.gap;
+    private property <bool> status-is-err: root.status-is-error || (root.status-text != "" && (root.result-error || root.status-text == "窗口未能打开，请重试。" || root.status-text == "无法打开所选内容。" || root.status-text == "管理端未就绪" || root.status-text == "插件窗口交接失败，请重试。"));
+
+    private property <length> folder-height: 22px + root.shown-items * 24px +
+        (root.overflow-label == "" ? 0px : 19px) + 12px;
+    private property <length> files-height: 44px + root.shown-items * 20px +
         (root.overflow-label == "" ? 0px : 19px);
-    private property <length> action-label-height: root.actions.length > 0 ? 19px : 0px;
-    private property <length> result-static-height: root.result-cancel-visible ? 58px : 51px;
-    private property <length> consent-static-height: 20px + consent-heading.preferred-height +
-        12px + consent-source-label.preferred-height + 8px + 28px + 10px;
+    private property <length> action-label-height: root.actions.length > 0 ? 19px + root.gap * 0.5 : 0px;
+
     private property <bool> show-result: root.result-visible && !root.consent-visible;
-    private property <length> quick-static-height: root.consent-visible ? root.consent-static-height :
-        (root.show-result ? root.result-static-height : 0px);
-    private property <length> quick-wanted: root.consent-visible ?
-        min(120px, max(15px, consent-body.preferred-height)) :
-        (root.show-result ? min(220px, max(18px, ceil(result-body-label.preferred-height / 18px) * 18px)) : 0px);
-    // As in WPF UpdatePanelLayout, omit the preview card only after one 18-DIP
-    // line plus a 44-DIP action viewport no longer fits the work area.
+    // Fixed preview height keeps downstream action targets at delta-y = 0px!
+    private property <length> fixed-result-height: root.is-short ? 76px : 112px;
+    private property <length> consent-static-height: 20px + consent-heading.preferred-height +
+        12px + consent-source-label.preferred-height + 10px + 36px;
+    private property <length> quick-wanted: root.consent-visible
+        ? min(110px, max(24px, consent-body.preferred-height))
+        : 0px;
+    private property <length> quick-height: root.consent-visible
+        ? (root.consent-static-height + root.quick-wanted + root.gap)
+        : (root.show-result ? (root.fixed-result-height + root.gap) : 0px);
+
     private property <bool> text-card-shown: root.context-kind == "text" &&
-        root.available-height >= 64px + root.quick-static-height + root.action-label-height +
-            root.notice-height + root.status-height + 51px + 18px + root.action-minimum +
-            (root.quick-wanted > 0px ? 18px : 0px);
-    private property <length> context-static-height: root.context-kind == "text" ? (root.text-card-shown ? 51px : 0px) :
-        (root.context-kind == "folder" ? root.folder-height : (root.context-kind == "explorer" ? 86px : 0px));
-    private property <length> chrome-height: 64px + root.context-static-height + root.quick-static-height +
-        root.action-label-height + (root.context-kind == "files" ? root.files-height : 0px) +
-        root.notice-height + root.status-height;
-    private property <length> action-minimum: root.actions.length > 0 ? 44px : 38px;
-    // Keep at least one action reachable, shrinking the optional preview in 18-DIP lines first.
+        root.available-height >= root.pad-top + root.hdr-h + root.pad-bot + root.quick-height +
+            root.action-label-height + root.notice-height + root.status-height + 68px + root.action-minimum;
+    private property <length> image-card-height: root.is-short ? 96px : 120px;
+    private property <length> context-static-height: root.context-kind == "text" ? (root.text-card-shown ? 42px + root.gap : 0px) :
+        (root.context-kind == "image" ? root.image-card-height + root.gap :
+            (root.context-kind == "folder" ? root.folder-height + root.gap : (root.context-kind == "explorer" ? 76px + root.gap : 0px)));
     private property <length> preview-height: root.text-card-shown ?
-        max(18px, floor(min(54px, max(18px, ceil(text-preview.preferred-height / 18px) * 18px),
-            root.available-height - root.chrome-height - root.quick-wanted - root.action-minimum) / 18px) * 18px) : 0px;
-    private property <length> quick-body-height: root.quick-wanted == 0px ? 0px :
-        max(18px, min(root.quick-wanted, root.available-height - root.chrome-height -
-            root.preview-height - root.action-minimum));
+        (root.is-short ? 18px : max(18px, floor(min(54px, max(18px, ceil(text-preview.preferred-height / 18px) * 18px)) / 18px) * 18px)) : 0px;
     private property <length> context-head-height: root.context-static-height + root.preview-height;
-    private property <length> quick-height: root.quick-static-height + root.quick-body-height;
-    private property <length> actions-height: root.actions.length == 0 ? 38px :
-        min(240px, max(44px, min(root.actions.length * 40px,
-            root.available-height - root.chrome-height - root.preview-height - root.quick-body-height)));
-    private property <length> context-height: root.context-head-height + root.quick-height +
-        root.action-label-height + root.actions-height + (root.context-kind == "files" ? root.files-height : 0px);
-    private property <length> tile-side: max(1px, min(72px, (root.inner-width / 3) - 4px,
-        (root.available-height - 64px - root.notice-height - root.status-height - 36px) / 3 - 4px));
-    private property <length> grid-side: (root.tile-side + 4px) * 3;
-    private property <length> board-height: root.grid-side + 36px;
-    private property <length> desired-height: 64px + (root.is-board ? root.board-height : root.context-height) +
+
+    private property <length> action-minimum: root.actions.length > 0 ? 40px : 32px;
+    private property <length> chrome-height: root.pad-top + root.hdr-h + root.gap + root.pad-bot +
+        root.context-head-height + root.quick-height + root.action-label-height +
+        (root.context-kind == "files" ? root.files-height + root.gap : 0px) +
         root.notice-height + root.status-height;
+    private property <length> actions-height: root.actions.length == 0 ? 32px :
+        min(224px, max(40px, min(root.actions.length * 40px,
+            root.available-height - root.chrome-height)));
+    private property <length> context-height: root.context-head-height + root.quick-height +
+        root.action-label-height + root.actions-height +
+        (root.context-kind == "files" ? root.files-height + root.gap : 0px);
+
+    // Compact uTools-style fixed 3x3 portrait tile geometry (268x332 proportional scale)
+    private property <length> tile-w: max(1px, (root.inner-width - 8px) / 3);
+    private property <length> tile-h: root.is-short ? 66px : 78px;
+    private property <length> tile-row-gap: 4px;
+    private property <length> grid-height: (root.tile-h * 3) + (root.tile-row-gap * 2);
+    private property <length> board-foot-h: (root.board.length > 0 && (root.add-shortcut-visible || root.pages > 1)) ? 28px + root.gap : 0px;
+    private property <length> board-height: root.chooser-visible ? 280px : (root.grid-height + root.board-foot-h);
+    private property <length> desired-height: root.is-capturing
+        ? (root.pad-top + root.hdr-h + root.pad-bot)
+        : (root.pad-top + root.hdr-h + root.gap +
+            (root.is-board ? root.board-height : root.context-height) +
+            root.notice-height + root.status-height + root.pad-bot);
 
     forward-focus: keys;
     keys := FocusScope {
-        width: 100%; height: 100%;
+        width: 100%;
+        height: 100%;
         key-pressed(event) => {
             if event.text == Key.Escape {
                 if root.consent-visible {
-                    root.consent-visible = false; root.consent-cancelled();
+                    root.consent-visible = false;
+                    root.consent-cancelled();
                 } else if root.result-visible {
-                    root.result-visible = false; root.close-result();
+                    root.result-visible = false;
+                    root.close-result();
                 } else if root.chooser-visible {
                     root.chooser-visible = false;
                 } else if root.board-menu-visible {
                     root.board-menu-visible = false;
-                } else { root.hide(); }
+                } else {
+                    root.hide();
+                }
                 return accept;
             }
             return reject;
         }
+
         panel-root := Rectangle {
-            width: 100%; height: 100%;
+            width: 100%;
+            height: 100%;
             background: PanelColors.surface;
-            border-width: 1px; border-color: PanelColors.line; border-radius: 10px;
-            // The 1-DIP border plus 12-DIP padding puts content at (13, 13).
+            border-width: 1px;
+            border-color: PanelColors.line;
+            border-radius: PanelColors.r-card;
+            drop-shadow-color: #00000055;
+            drop-shadow-blur: 16px;
+            drop-shadow-offset-y: 4px;
+
+            // Header
             header := Rectangle {
-                x: 13px; y: 13px; width: root.inner-width; height: 30px;
-                PanelText {
-                    x: 0px; y: 0px; width: parent.width - 30px; height: 30px;
-                    text: root.panel-title; font-size: 13px; font-weight: 600;
+                x: root.pad-x;
+                y: root.pad-top;
+                width: root.inner-width;
+                height: root.hdr-h;
+
+                Rectangle {
+                    x: 2px;
+                    y: (parent.height - 6px) / 2;
+                    width: 6px;
+                    height: 6px;
+                    border-radius: 3px;
+                    background: (root.is-capturing || root.result-cancel-visible) ? PanelColors.link : PanelColors.quiet;
                 }
-                PanelButton {
-                    x: parent.width - 30px; y: 0px; width: 30px; height: 30px;
-                    text: "\u{E721}"; icon: true; text-size: 14px; pad-x: 0px; pad-y: 0px;
-                    activated => { root.open-search(); }
+
+                PanelText {
+                    x: 15px;
+                    y: 0px;
+                    width: parent.width - (root.explorer-toggle-visible ? 80px : 48px);
+                    height: parent.height;
+                    text: root.display-hdr-title;
+                    font-size: 13px;
+                    font-weight: 600;
+                }
+
+                // 资源管理器 ↔ 九宫格同框架折叠/展开切换按钮（延续 HostTheme 风格）
+                if !root.is-capturing && root.explorer-toggle-visible: Rectangle {
+                    x: parent.width - 60px;
+                    y: (parent.height - 28px) / 2;
+                    width: 28px;
+                    height: 28px;
+                    border-radius: 7px;
+                    background: explorer-toggle-hit.has-hover
+                        ? PanelColors.hover
+                        : (root.explorer-expanded ? PanelColors.accent-soft : transparent);
+                    accessible-role: button;
+                    accessible-label: root.explorer-expanded ? "折叠回九宫格面板" : "展开资源管理器操作";
+
+                    Image {
+                        x: 9px;
+                        y: 9px;
+                        width: 10px;
+                        height: 10px;
+                        source: @image-url("assets/trig-caret.svg");
+                        colorize: root.explorer-expanded
+                            ? PanelColors.accent-text
+                            : (explorer-toggle-hit.has-hover ? PanelColors.text : PanelColors.muted);
+                        transform-rotation: root.explorer-expanded ? 0deg : 180deg;
+                        animate transform-rotation { duration: 180ms; easing: ease-out; }
+                        image-fit: contain;
+                    }
+
+                    explorer-toggle-hit := TouchArea {
+                        width: 100%;
+                        height: 100%;
+                        mouse-cursor: pointer;
+                        clicked => { root.toggle-explorer-board(); }
+                    }
+                }
+
+                Rectangle {
+                    x: parent.width - 28px;
+                    y: (parent.height - 28px) / 2;
+                    width: 28px;
+                    height: 28px;
+                    border-radius: 7px;
+                    background: search-hit.has-hover ? PanelColors.hover : transparent;
+
+                    Image {
+                        x: 6px;
+                        y: 6px;
+                        width: 16px;
+                        height: 16px;
+                        source: @image-url("assets/search-outline.svg");
+                        colorize: search-hit.has-hover ? PanelColors.text : PanelColors.muted;
+                        image-fit: contain;
+                    }
+
+                    search-hit := TouchArea {
+                        width: 100%;
+                        height: 100%;
+                        mouse-cursor: pointer;
+                        clicked => { root.open-search(); }
+                    }
                 }
             }
 
-            text-card := Rectangle {
-                visible: !root.is-board && root.text-card-shown;
-                x: 13px; y: 51px; width: root.inner-width;
-                height: root.preview-height + 41px;
-                border-radius: 8px; background: PanelColors.raised;
-                text-preview := PanelText {
-                    x: 10px; y: 10px; width: parent.width - 20px; height: root.preview-height;
-                    text: root.context-text; font-size: 12px; wrap: word-wrap; vertical-alignment: top;
+            // Drag-to-top delete dropzone overlay covering the elevated header (uTools-style)
+            if root.is-board && root.drag-board-active: Rectangle {
+                x: 1px;
+                y: 1px;
+                width: parent.width - 2px;
+                height: root.pad-top + root.hdr-h + 2px;
+                border-top-left-radius: 13px;
+                border-top-right-radius: 13px;
+                border-bottom-left-radius: 10px;
+                border-bottom-right-radius: 10px;
+                background: root.drag-board-delete-hover
+                    ? #c93b37
+                    : (PanelColors.light ? #dc2626d8 : #963c38eb);
+
+                Image {
+                    x: (parent.width - 16px) / 2;
+                    y: (parent.height - 34px) / 2;
+                    width: 16px;
+                    height: 16px;
+                    source: @image-url("assets/trash-outline.svg");
+                    colorize: #ffffff;
+                    image-fit: contain;
                 }
+
                 PanelText {
-                    x: 10px; y: 16px + root.preview-height; width: parent.width - 20px; height: 15px;
-                    text: root.context-meta; font-size: 11px; color: PanelColors.muted;
+                    x: 8px;
+                    y: (parent.height - 34px) / 2 + 19px;
+                    width: parent.width - 16px;
+                    height: 16px;
+                    text: root.drag-board-delete-hover ? "松开即可移除" : "拖放到此处移除";
+                    font-size: 12px;
+                    font-weight: 600;
+                    color: #ffffff;
+                    horizontal-alignment: center;
                 }
             }
-            if !root.is-board && root.context-kind == "folder": Rectangle {
-                x: 13px; y: 51px; width: root.inner-width; height: root.folder-height - 8px;
-                PanelText { x: 4px; y: 0px; width: parent.width - 8px; height: 15px;
-                    text: "所选文件夹"; font-size: 11px; color: PanelColors.muted; }
+
+            // Content start Y = pad-top + hdr-h + gap
+            // 1. Notice banner (above board or above context)
+            notice-box := Rectangle {
+                visible: !root.is-capturing && root.notice != "";
+                x: root.pad-x;
+                y: root.pad-top + root.hdr-h + root.gap;
+                width: root.inner-width;
+                height: root.notice == "" ? 0px : notice-label.preferred-height + 14px;
+                border-radius: 8px;
+                border-width: root.notice-is-error ? 1px : 0px;
+                border-color: PanelColors.err;
+                background: root.notice-is-error ? PanelColors.err-bg : PanelColors.warn-bg;
+
+                notice-label := PanelText {
+                    x: 10px;
+                    y: 7px;
+                    width: parent.width - 20px;
+                    height: self.preferred-height;
+                    text: root.notice;
+                    font-size: 12px;
+                    color: root.notice-is-error ? PanelColors.err : PanelColors.warn;
+                    wrap: word-wrap;
+                }
+            }
+
+            // 2. Text context card
+            text-card := Rectangle {
+                visible: !root.is-capturing && !root.is-board && root.text-card-shown;
+                x: root.pad-x;
+                y: root.pad-top + root.hdr-h + root.gap + root.notice-height;
+                width: root.inner-width;
+                height: root.preview-height + 42px;
+                border-radius: PanelColors.r-card;
+                border-width: 1px;
+                border-color: PanelColors.divider;
+                background: PanelColors.raised;
+
+                text-preview := PanelText {
+                    x: 11px;
+                    y: 9px;
+                    width: parent.width - 22px;
+                    height: root.preview-height;
+                    text: root.context-text;
+                    font-family: root.context-is-url ? "Consolas" : "Segoe UI Variable";
+                    font-size: root.context-is-url ? 12px : 12.5px;
+                    wrap: word-wrap;
+                    vertical-alignment: top;
+                }
+
+                PanelText {
+                    x: 11px;
+                    y: 16px + root.preview-height;
+                    width: root.context-kind-badge != "" ? parent.width - 104px : parent.width - 22px;
+                    height: 16px;
+                    text: root.context-meta;
+                    font-size: 11.5px;
+                    color: PanelColors.quiet;
+                }
+
+                if root.context-kind-badge != "": PanelText {
+                    x: parent.width - 92px;
+                    y: 16px + root.preview-height;
+                    width: 81px;
+                    height: 16px;
+                    text: root.context-kind-badge;
+                    font-size: 11.5px;
+                    color: PanelColors.quiet;
+                    horizontal-alignment: right;
+                }
+            }
+
+            // 2b. Image context card
+            if !root.is-capturing && !root.is-board && root.context-kind == "image": Rectangle {
+                x: root.pad-x;
+                y: root.pad-top + root.hdr-h + root.gap + root.notice-height;
+                width: root.inner-width;
+                height: root.image-card-height;
+                border-radius: PanelColors.r-card;
+                border-width: 1px;
+                border-color: PanelColors.divider;
+                background: PanelColors.raised;
+
+                Rectangle {
+                    x: 9px;
+                    y: 8px;
+                    width: parent.width - 18px;
+                    height: parent.height - 34px;
+                    border-radius: 7px;
+                    background: PanelColors.surface;
+                    border-width: 1px;
+                    border-color: PanelColors.divider;
+                    clip: true;
+
+                    if root.context-has-image: Image {
+                        x: 4px;
+                        y: 4px;
+                        width: parent.width - 8px;
+                        height: parent.height - 8px;
+                        source: root.context-image;
+                        image-fit: contain;
+                    }
+
+                    if !root.context-has-image: PanelIcon {
+                        x: (parent.width - 36px) / 2;
+                        y: (parent.height - 36px) / 2;
+                        box-size: 36px;
+                        box-radius: 9px;
+                        inner-size: 18px;
+                        token: "image";
+                    }
+                }
+
+                PanelText {
+                    x: 11px;
+                    y: parent.height - 22px;
+                    width: root.context-kind-badge != "" ? parent.width - 104px : parent.width - 22px;
+                    height: 16px;
+                    text: root.context-meta;
+                    font-size: 11.5px;
+                    color: PanelColors.quiet;
+                }
+
+                if root.context-kind-badge != "": PanelText {
+                    x: parent.width - 92px;
+                    y: parent.height - 22px;
+                    width: 81px;
+                    height: 16px;
+                    text: root.context-kind-badge;
+                    font-size: 11.5px;
+                    color: PanelColors.quiet;
+                    horizontal-alignment: right;
+                }
+            }
+
+            // 3. Folder selection context card
+            if !root.is-capturing && !root.is-board && root.context-kind == "folder": Rectangle {
+                x: root.pad-x;
+                y: root.pad-top + root.hdr-h + root.gap + root.notice-height;
+                width: root.inner-width;
+                height: root.folder-height;
+                border-radius: PanelColors.r-card;
+                border-width: 1px;
+                border-color: PanelColors.divider;
+                background: PanelColors.raised;
+
+                PanelText {
+                    x: 11px;
+                    y: 8px;
+                    width: parent.width - 22px;
+                    height: 16px;
+                    text: "所选文件夹（" + root.context-items.length + " 个）";
+                    font-size: 11.5px;
+                    color: PanelColors.quiet;
+                }
+
                 for item[index] in root.context-items: Rectangle {
                     visible: index < 3;
-                    x: 4px; y: 24px + index * 24px; width: parent.width - 8px; height: 18px;
-                    PanelGlyph { x: 0px; y: 0px; width: 26px; height: 18px; text: "\u{E8B7}"; }
-                    PanelText { x: 26px; y: 0px; width: parent.width - 26px; height: 18px; text: item; }
+                    x: 11px;
+                    y: 28px + index * 24px;
+                    width: parent.width - 22px;
+                    height: 20px;
+
+                    Image {
+                        x: 0px;
+                        y: 2px;
+                        width: 15px;
+                        height: 15px;
+                        source: @image-url("assets/folder-outline.svg");
+                        colorize: PanelColors.muted;
+                        image-fit: contain;
+                    }
+
+                    PanelText {
+                        x: 22px;
+                        y: 0px;
+                        width: parent.width - 22px;
+                        height: 20px;
+                        text: item;
+                        font-size: 13px;
+                        font-weight: 500;
+                    }
                 }
+
                 if root.overflow-label != "": PanelText {
-                    x: 30px; y: 25px + root.shown-items * 24px; width: parent.width - 30px; height: 15px;
-                    text: root.overflow-label; font-size: 11px; color: PanelColors.muted;
+                    x: 33px;
+                    y: 28px + root.shown-items * 24px;
+                    width: parent.width - 44px;
+                    height: 16px;
+                    text: root.overflow-label;
+                    font-size: 11.5px;
+                    color: PanelColors.quiet;
                 }
-                Rectangle { x: 0px; y: parent.height - 1px; width: 100%; height: 1px; background: PanelColors.line; }
-            }
-            if !root.is-board && root.context-kind == "explorer": Rectangle {
-                x: 13px; y: 51px; width: root.inner-width; height: 76px;
-                border-radius: 8px; background: PanelColors.raised;
-                PanelGlyph { x: 10px; y: 10px; width: 32px; height: 56px; text: "\u{E8B7}"; font-size: 22px; horizontal-alignment: left; }
-                PanelText { x: 42px; y: 10px; width: parent.width - 52px; height: 15px;
-                    text: "正在浏览的目录 · 未选择项目"; font-size: 11px; color: PanelColors.muted; }
-                PanelText { x: 42px; y: 30px; width: parent.width - 52px; height: 18px;
-                    text: root.context-name; font-size: 13px; font-weight: 600; }
-                PanelText { x: 42px; y: 51px; width: parent.width - 52px; height: 15px;
-                    text: root.context-path; font-size: 11px; color: PanelColors.muted; }
             }
 
+            // 4. Explorer current directory card
+            if !root.is-capturing && !root.is-board && root.context-kind == "explorer": Rectangle {
+                x: root.pad-x;
+                y: root.pad-top + root.hdr-h + root.gap + root.notice-height;
+                width: root.inner-width;
+                height: 76px;
+                border-radius: PanelColors.r-card;
+                border-width: 1px;
+                border-color: PanelColors.divider;
+                background: PanelColors.raised;
+
+                PanelIcon {
+                    x: 11px;
+                    y: 20px;
+                    box-size: 36px;
+                    box-radius: 10px;
+                    inner-size: 18px;
+                    box-bg: PanelColors.surface;
+                    box-border: PanelColors.divider;
+                    token: "folder";
+                }
+
+                PanelText {
+                    x: 57px;
+                    y: 10px;
+                    width: parent.width - 68px;
+                    height: 16px;
+                    text: "正在浏览的目录 · 未选择项目";
+                    font-size: 11.5px;
+                    color: PanelColors.quiet;
+                }
+
+                PanelText {
+                    x: 57px;
+                    y: 29px;
+                    width: parent.width - 68px;
+                    height: 19px;
+                    text: root.context-name;
+                    font-size: 13.5px;
+                    font-weight: 600;
+                }
+
+                PanelText {
+                    x: 57px;
+                    y: 50px;
+                    width: parent.width - 68px;
+                    height: 16px;
+                    text: root.context-path;
+                    font-size: 11.5px;
+                    color: PanelColors.muted;
+                }
+            }
+
+            // 5. AI Consent confirmation card
             consent-card := Rectangle {
-                visible: !root.is-board && root.consent-visible;
-                x: 13px; y: 51px + root.context-head-height; width: root.inner-width;
-                height: root.quick-height - 10px; border-radius: 8px; background: PanelColors.raised;
+                visible: !root.is-capturing && !root.is-board && root.consent-visible;
+                x: root.pad-x;
+                y: root.pad-top + root.hdr-h + root.gap + root.notice-height + root.context-head-height;
+                width: root.inner-width;
+                height: root.quick-height - root.gap;
+                border-radius: PanelColors.r-card;
+                border-width: 1px;
+                border-color: PanelColors.line;
+                background: PanelColors.card;
+
                 consent-heading := PanelText {
-                    x: 10px; y: 10px; width: parent.width - 20px; height: self.preferred-height;
-                    text: "确认发送至当前共享 AI 服务？"; font-size: 12px; font-weight: 600; wrap: word-wrap;
+                    x: 11px;
+                    y: 10px;
+                    width: parent.width - 22px;
+                    height: self.preferred-height;
+                    text: "确认发送至当前共享 AI 服务？";
+                    font-size: 12.5px;
+                    font-weight: 600;
+                    wrap: word-wrap;
                 }
+
                 consent-source-label := PanelText {
-                    x: 10px; y: 16px + consent-heading.height; width: parent.width - 20px; height: self.preferred-height;
-                    text: root.consent-source; font-size: 11px; color: PanelColors.muted; wrap: word-wrap;
+                    x: 11px;
+                    y: 14px + consent-heading.height;
+                    width: parent.width - 22px;
+                    height: self.preferred-height;
+                    text: root.consent-source;
+                    font-size: 11.5px;
+                    color: PanelColors.muted;
+                    wrap: word-wrap;
                 }
-                PanelScroll {
-                    x: 10px; y: 22px + consent-heading.height + consent-source-label.height;
-                    width: parent.width - 20px; height: root.quick-body-height; body-height: consent-body.preferred-height;
-                    reserve-scrollbar: true;
-                    consent-body := PanelText { x: 0px; y: 0px; width: root.inner-width - 28px;
-                        height: self.preferred-height; text: root.consent-preview; font-size: 11px; wrap: word-wrap; vertical-alignment: top; }
+
+                Rectangle {
+                    x: 11px;
+                    y: 20px + consent-heading.height + consent-source-label.height;
+                    width: parent.width - 22px;
+                    height: root.quick-wanted + 12px;
+                    border-radius: 9px;
+                    border-width: 1px;
+                    border-color: PanelColors.divider;
+                    background: PanelColors.raised;
+
+                    PanelScroll {
+                        x: 8px;
+                        y: 6px;
+                        width: parent.width - 16px;
+                        height: parent.height - 12px;
+                        body-height: consent-body.preferred-height;
+                        reserve-scrollbar: true;
+
+                        consent-body := PanelText {
+                            x: 0px;
+                            y: 0px;
+                            width: parent.width - 8px;
+                            height: self.preferred-height;
+                            text: root.consent-preview;
+                            font-size: 12px;
+                            wrap: word-wrap;
+                            vertical-alignment: top;
+                        }
+                    }
                 }
+
                 PanelButton {
-                    x: parent.width - approve.width - self.width - 16px; y: parent.height - 38px;
-                    text: "取消"; pad-x: 10px; pad-y: 5px; height: 28px;
-                    activated => { root.consent-visible = false; root.consent-cancelled(); }
+                    x: parent.width - approve.width - self.width - 17px;
+                    y: parent.height - 36px;
+                    text: "取消";
+                    pad-x: 10px;
+                    pad-y: 4px;
+                    height: 26px;
+                    activated => {
+                        root.consent-visible = false;
+                        root.consent-cancelled();
+                    }
                 }
+
                 approve := PanelButton {
-                    x: parent.width - self.width - 10px; y: parent.height - 38px;
-                    text: "确认发送"; pad-x: 10px; pad-y: 5px; height: 28px; selected: true;
+                    x: parent.width - self.width - 11px;
+                    y: parent.height - 36px;
+                    text: "确认发送";
+                    pad-x: 10px;
+                    pad-y: 4px;
+                    height: 26px;
+                    primary: true;
                     activated => { root.consent-approved(); }
                 }
             }
+
+            // 6. Fixed-height Quick Result / Auto Translation Preview Card (delta-y = 0px)
             result-card := Rectangle {
-                visible: !root.is-board && root.show-result;
-                x: 13px; y: 51px + root.context-head-height; width: root.inner-width;
-                height: root.quick-height - 10px; border-radius: 8px; background: PanelColors.raised;
+                visible: !root.is-capturing && !root.is-board && root.show-result;
+                x: root.pad-x;
+                y: root.pad-top + root.hdr-h + root.gap + root.notice-height + root.context-head-height;
+                width: root.inner-width;
+                height: root.fixed-result-height;
+                border-radius: PanelColors.r-card;
+                border-width: 1px;
+                border-color: root.result-error ? PanelColors.err : PanelColors.line;
+                background: PanelColors.card;
+
+                Rectangle {
+                    visible: root.result-cancel-visible || root.result-error || root.result-cancelled;
+                    x: 11px;
+                    y: 16px;
+                    width: 6px;
+                    height: 6px;
+                    border-radius: 3px;
+                    background: root.result-error ? PanelColors.err : (root.result-cancelled ? PanelColors.quiet : PanelColors.link);
+                }
+
                 PanelText {
-                    x: 10px; y: 10px; width: parent.width - 20px - (root.result-cancel-visible ? cancel-result.width + 4px : 0px);
-                    height: root.result-cancel-visible ? 22px : 15px;
-                    text: root.result-source; font-size: 11px; color: PanelColors.muted;
+                    x: (root.result-cancel-visible || root.result-error || root.result-cancelled) ? 22px : 11px;
+                    y: 8px;
+                    width: parent.width - 96px;
+                    height: 22px;
+                    text: root.result-cancelled
+                        ? "自动翻译 · 已取消预览"
+                        : (root.result-error ? "自动翻译 · 预览失败" : root.result-source);
+                    font-size: 12px;
+                    font-weight: 500;
+                    color: root.result-error ? PanelColors.err : PanelColors.muted;
                 }
-                cancel-result := PanelButton {
-                    visible: root.result-cancel-visible;
-                    x: parent.width - self.width - 10px; y: 10px; text: "取消"; text-size: 11px;
-                    pad-x: 6px; pad-y: 2px; height: 22px;
-                    activated => { root.result-visible = false; root.close-result(); }
+
+                if root.result-cancel-visible: PanelButton {
+                    x: parent.width - self.width - 10px;
+                    y: 8px;
+                    text: "取消预览";
+                    text-size: 11.5px;
+                    pad-x: 8px;
+                    pad-y: 2px;
+                    height: 22px;
+                    activated => {
+                        root.result-cancel-visible = false;
+                        root.result-cancelled = true;
+                        root.cancel-preview();
+                    }
                 }
+
+                if !root.result-cancel-visible && (root.result-cancelled || root.result-error): PanelButton {
+                    x: parent.width - self.width - 10px;
+                    y: 8px;
+                    text: root.result-error ? "重试" : "重新预览";
+                    text-size: 11.5px;
+                    pad-x: 8px;
+                    pad-y: 2px;
+                    height: 22px;
+                    activated => {
+                        root.result-cancelled = false;
+                        root.result-error = false;
+                        root.retry-preview();
+                    }
+                }
+
+                if !root.result-cancel-visible && !root.result-error && !root.result-cancelled && root.result-body != "": PanelButton {
+                    x: parent.width - self.width - 10px;
+                    y: 8px;
+                    text: root.result-copied ? "已复制" : "复制";
+                    text-size: 11.5px;
+                    pad-x: 8px;
+                    pad-y: 2px;
+                    height: 22px;
+                    activated => {
+                        root.result-copied = true;
+                        root.copy-result();
+                    }
+                }
+
                 PanelScroll {
-                    x: 10px; y: root.result-cancel-visible ? 38px : 31px; width: parent.width - 20px;
-                    height: root.quick-body-height; body-height: max(self.height, result-body-label.preferred-height);
+                    x: 11px;
+                    y: 34px;
+                    width: parent.width - 22px;
+                    height: parent.height - 42px;
+                    body-height: max(self.height, result-body-label.preferred-height);
                     reserve-scrollbar: true;
+
                     result-body-label := PanelText {
-                        x: 0px; y: 0px; width: root.inner-width - 28px; height: max(self.preferred-height, root.quick-body-height);
-                        text: root.result-body; font-size: 12px; wrap: word-wrap; vertical-alignment: top;
+                        x: 0px;
+                        y: 0px;
+                        width: parent.width - 8px;
+                        height: max(self.preferred-height, parent.height);
+                        text: root.result-cancelled
+                            ? "已取消预览，未继续等待译文结果；下方「翻译」入口照常保留，点击可随时进入独立翻译窗口。"
+                            : root.result-body;
+                        font-size: 12.5px;
+                        color: root.result-error ? PanelColors.err : ((root.result-cancel-visible || root.result-cancelled) ? PanelColors.muted : PanelColors.text);
+                        wrap: word-wrap;
+                        vertical-alignment: top;
                     }
                 }
             }
-            if !root.is-board && root.actions.length > 0: PanelText {
-                x: 17px; y: 51px + root.context-head-height + root.quick-height;
-                width: root.inner-width - 8px; height: 15px;
-                text: "可用操作"; font-size: 11px; color: PanelColors.muted;
+
+            // 7. Context Actions List
+            if !root.is-capturing && !root.is-board && root.actions.length > 0: PanelText {
+                x: root.pad-x + 4px;
+                y: root.pad-top + root.hdr-h + root.gap + root.notice-height + root.context-head-height + root.quick-height;
+                width: root.inner-width - 8px;
+                height: 16px;
+                text: "可用操作";
+                font-size: 12px;
+                font-weight: 600;
+                color: PanelColors.quiet;
             }
-            if !root.is-board: PanelScroll {
-                x: 13px; y: 51px + root.context-head-height + root.quick-height + root.action-label-height;
-                width: root.inner-width; height: root.actions-height; body-height: root.actions.length * 40px;
+
+            if !root.is-capturing && !root.is-board: PanelScroll {
+                x: root.pad-x;
+                y: root.pad-top + root.hdr-h + root.gap + root.notice-height + root.context-head-height + root.quick-height + root.action-label-height;
+                width: root.inner-width;
+                height: root.actions-height;
+                body-height: root.actions.length * 40px;
+
                 for action[index] in root.actions: Rectangle {
-                    x: 2px; y: index * 40px + 2px; width: root.inner-width - 4px; height: 36px; border-radius: 8px;
-                    border-width: 1px; border-color: transparent;
+                    x: 0px;
+                    y: index * 40px + 1px;
+                    width: root.inner-width;
+                    height: 38px;
+                    border-radius: 8px;
                     opacity: index >= root.action-enabled.length || root.action-enabled[index] ? 1 : 0.45;
-                    background: root.selected-action == index || action-hit.pressed ? PanelColors.selected :
-                        (action-hit.has-hover ? PanelColors.hover : transparent);
+                    background: root.selected-action == index || action-hit.pressed
+                        ? PanelColors.selected
+                        : (action-hit.has-hover ? PanelColors.hover : transparent);
+
                     PanelIcon {
-                        x: 7px; y: 5px;
-                        glyph: index < root.action-glyphs.length ? root.action-glyphs[index] : "\u{E8A5}";
+                        x: 8px;
+                        y: 6px;
+                        box-size: 26px;
+                        box-radius: 7px;
+                        inner-size: 15px;
+                        box-bg: (index < root.action-tokens.length && (root.action-tokens[index] == "search" || root.action-tokens[index] == "link" || root.action-tokens[index] == "translate"))
+                            ? PanelColors.accent-soft
+                            : PanelColors.raised;
+                        glyph: index < root.action-glyphs.length ? root.action-glyphs[index] : "";
+                        token: index < root.action-tokens.length ? root.action-tokens[index] : "";
                         has-image: index < root.action-has-images.length && root.action-has-images[index];
                         image: root.action-images[index];
                     }
-                    PanelText { x: 43px; y: 5px; width: parent.width - 50px; height: 26px; text: action.title; }
+
+                    PanelText {
+                        x: 44px;
+                        y: 0px;
+                        width: parent.width - (action.hint != "" ? 130px : 52px);
+                        height: parent.height;
+                        text: action.title;
+                        font-size: 13px;
+                        font-weight: 500;
+                    }
+
+                    if action.hint != "": PanelText {
+                        x: parent.width - 84px;
+                        y: 0px;
+                        width: 76px;
+                        height: parent.height;
+                        text: action.hint;
+                        font-size: 11.5px;
+                        color: PanelColors.quiet;
+                        horizontal-alignment: right;
+                    }
+
                     action-hit := TouchArea {
-                        width: 100%; height: 100%; mouse-cursor: pointer;
+                        width: 100%;
+                        height: 100%;
+                        mouse-cursor: pointer;
                         enabled: index >= root.action-enabled.length || root.action-enabled[index];
-                        clicked => { root.selected-action = index; root.action-chosen(index); }
+                        pointer-event(event) => {
+                            if event.kind == PointerEventKind.down && event.button == PointerEventButton.left {
+                                root.action-pressed(index);
+                            }
+                        }
+                        changed has-hover => { root.action-hovered(index, self.has-hover); }
+                        clicked => {
+                            root.selected-action = index;
+                            root.action-chosen(index);
+                        }
                     }
                 }
+
                 if root.actions.length == 0: PanelText {
-                    x: 4px; y: 10px; width: root.inner-width - 8px; height: 16px;
-                    text: "暂无适配功能"; font-size: 12px; color: PanelColors.muted;
+                    x: 4px;
+                    y: 6px;
+                    width: root.inner-width - 8px;
+                    height: 20px;
+                    text: "暂无适配功能";
+                    font-size: 12.5px;
+                    color: PanelColors.quiet;
                 }
-            }
-            if !root.is-board && root.context-kind == "files": Rectangle {
-                x: 13px; y: 51px + root.context-head-height + root.quick-height + root.action-label-height + root.actions-height + 8px;
-                width: root.inner-width; height: root.files-height - 8px;
-                Rectangle { x: 0px; y: 0px; width: 100%; height: 1px; background: PanelColors.line; }
-                PanelGlyph { x: 4px; y: 11px; width: 16px; height: 18px; text: "\u{E8A5}"; }
-                PanelText {
-                    x: 28px; y: 11px; width: parent.width - 32px; height: 18px;
-                    text: root.context-meta == "" ? "选中的文件 \{root.context-items.length} 个" : root.context-meta;
-                    font-size: 12px; font-weight: 600;
-                }
-                for item[index] in root.context-items: PanelText {
-                    visible: index < 3; x: 4px; y: 36px + index * 19px; width: root.inner-width - 8px; height: 15px;
-                    text: item; font-size: 11px; color: PanelColors.muted;
-                }
-                if root.overflow-label != "": PanelText {
-                    x: 4px; y: 38px + root.shown-items * 19px; width: parent.width - 8px; height: 15px;
-                    text: root.overflow-label; font-size: 11px; color: PanelColors.muted;
-                }
-            }
-            notice-label := PanelText {
-                visible: root.notice != "";
-                x: 13px; y: root.is-board ? 51px : 51px + root.context-height;
-                width: root.inner-width; height: self.preferred-height;
-                text: root.notice; font-size: 11px; color: PanelColors.muted; wrap: word-wrap;
             }
 
-            if root.is-board: Rectangle {
-                x: 13px; y: 51px + root.notice-height; width: root.inner-width; height: root.board-height;
-                if !root.chooser-visible: Rectangle {
-                    x: 0px; y: 0px; width: 100%; height: 100%;
+            // 8. Files Footer (P3)
+            if !root.is-capturing && !root.is-board && root.context-kind == "files": Rectangle {
+                x: root.pad-x;
+                y: root.pad-top + root.hdr-h + root.gap + root.notice-height + root.context-head-height + root.quick-height + root.action-label-height + root.actions-height + root.gap;
+                width: root.inner-width;
+                height: root.files-height;
+
+                Rectangle { x: 0px; y: 0px; width: 100%; height: 1px; background: PanelColors.divider; }
+
+                Image {
+                    x: 4px;
+                    y: 11px;
+                    width: 15px;
+                    height: 15px;
+                    source: @image-url("assets/file-outline.svg");
+                    colorize: PanelColors.text;
+                    image-fit: contain;
+                }
+
+                PanelText {
+                    x: 25px;
+                    y: 10px;
+                    width: parent.width - 28px;
+                    height: 18px;
+                    text: root.context-meta == "" ? "选中的文件 \{root.context-items.length} 个" : root.context-meta;
+                    font-size: 12px;
+                    font-weight: 600;
+                }
+
+                for item[index] in root.context-items: Rectangle {
+                    visible: index < 3;
+                    x: 4px;
+                    y: 34px + index * 20px;
+                    width: root.inner-width - 8px;
+                    height: 18px;
+
+                    Image {
+                        x: 0px;
+                        y: 2px;
+                        width: 14px;
+                        height: 14px;
+                        source: (index < root.context-item-is-dir.length && root.context-item-is-dir[index])
+                            ? @image-url("assets/folder-outline.svg")
+                            : @image-url("assets/file-outline.svg");
+                        colorize: PanelColors.muted;
+                        image-fit: contain;
+                    }
+
+                    PanelText {
+                        x: 20px;
+                        y: 0px;
+                        width: parent.width - 20px;
+                        height: 18px;
+                        text: item;
+                        font-size: 12px;
+                        color: PanelColors.muted;
+                    }
+                }
+
+                if root.overflow-label != "": PanelText {
+                    x: 24px;
+                    y: 36px + root.shown-items * 20px;
+                    width: parent.width - 28px;
+                    height: 16px;
+                    text: root.overflow-label;
+                    font-size: 11.5px;
+                    color: PanelColors.quiet;
+                }
+            }
+
+            // 9. No-context 3x3 Portrait Shortcut Board (P1a / P1b / P1c)
+            if !root.is-capturing && root.is-board: Rectangle {
+                x: root.pad-x;
+                y: root.pad-top + root.hdr-h + root.gap + root.notice-height;
+                width: root.inner-width;
+                height: root.board-height;
+
+                if !root.chooser-visible && root.board.length > 0: Rectangle {
+                    x: 0px;
+                    y: 0px;
+                    width: 100%;
+                    height: 100%;
+
                     for tile[index] in root.board: Rectangle {
                         visible: index < 9;
-                        x: mod(index, 3) * (root.tile-side + 4px) + 2px;
-                        y: floor(index / 3) * (root.tile-side + 4px) + 2px;
-                        width: root.tile-side; height: root.tile-side; border-radius: 8px;
-                        border-width: 1px; border-color: transparent;
-                        background: root.selected-board == index || tile-hit.pressed ? PanelColors.selected :
-                            (tile-hit.has-hover ? PanelColors.hover : transparent);
-                        opacity: index >= root.board-enabled.length || root.board-enabled[index] ? 1 : 0.45;
+                        x: mod(index, 3) * (root.tile-w + 4px);
+                        y: floor(index / 3) * (root.tile-h + root.tile-row-gap);
+                        width: root.tile-w;
+                        height: root.tile-h;
+                        border-radius: 9px;
+                        border-width: 1px;
+                        border-color: (root.drag-board-active && root.drag-board-target == index && root.drag-board-index != index) || (root.drag-board-active && root.drag-board-index == index)
+                            ? PanelColors.accent
+                            : transparent;
+                        background: (root.drag-board-active && root.drag-board-target == index) || (root.drag-board-active && root.drag-board-index == index)
+                            ? PanelColors.accent-soft
+                            : (root.selected-board == index || tile-hit.pressed
+                                ? PanelColors.selected
+                                : (tile-hit.has-hover ? PanelColors.hover : transparent));
+                        opacity: root.drag-board-active && root.drag-board-index == index
+                            ? 0.38
+                            : (index >= root.board-enabled.length || root.board-enabled[index] ? 1 : 0.45);
+
+                        // Compact top-aligned 32x32 icon box
                         PanelIcon {
-                            x: (parent.width - 26px) / 2; y: (parent.height - 30px - tile-label.height) / 2;
-                            glyph: index < root.board-glyphs.length ? root.board-glyphs[index] : "\u{E8A5}";
+                            x: (parent.width - 32px) / 2;
+                            y: root.is-short ? 6px : 8px;
+                            box-size: 32px;
+                            box-radius: 9px;
+                            inner-size: 17px;
+                            box-bg: PanelColors.raised;
+                            box-border: PanelColors.divider;
+                            glyph: index < root.board-glyphs.length ? root.board-glyphs[index] : "";
+                            token: index < root.board-tokens.length ? root.board-tokens[index] : "";
                             has-image: index < root.board-has-images.length && root.board-has-images[index];
                             image: root.board-images[index];
                         }
-                        tile-label := Rectangle {
-                            x: 7px; width: max(0px, parent.width - 14px);
-                            height: 28px;
-                            y: (parent.height - 30px - self.height) / 2 + 30px;
-                            clip: true;
-                            // Segoe UI's fallback line box is slightly taller than
-                            // WPF's explicit 14-DIP line height. Remove outer leading
-                            // while keeping two complete glyph rows inside 28 DIPs.
-                            PanelText {
-                                x: 0px; y: -2px; width: 100%; height: 32px;
-                                text: tile.title; font-size: 11px; wrap: char-wrap;
-                                horizontal-alignment: center; vertical-alignment: center;
-                            }
+
+                        // Fixed 2-line title container below icon
+                        PanelText {
+                            x: 4px;
+                            y: root.is-short ? 40px : 44px;
+                            width: parent.width - 8px;
+                            height: 30px;
+                            text: tile.title;
+                            font-size: 11.5px;
+                            wrap: word-wrap;
+                            horizontal-alignment: center;
+                            vertical-alignment: top;
                         }
+
                         tile-hit := TouchArea {
-                            width: 100%; height: 100%; mouse-cursor: pointer;
+                            width: 100%;
+                            height: 100%;
+                            mouse-cursor: root.drag-board-active ? grabbing : pointer;
                             enabled: index >= root.board-enabled.length || root.board-enabled[index];
                             pointer-event(event) => {
                                 if event.kind == PointerEventKind.down && event.button == PointerEventButton.right {
+                                    root.board-hovered(index, false);
                                     root.board-menu-index = index;
-                                    root.board-menu-x = clamp(13px + 2px + mod(index, 3) * (root.tile-side + 4px) + self.mouse-x, 2px, root.width - 154px);
-                                    root.board-menu-y = clamp(51px + root.notice-height + 2px + floor(index / 3) * (root.tile-side + 4px) + self.mouse-y, 2px, root.height - 100px);
+                                    root.board-menu-x = clamp(root.pad-x + mod(index, 3) * (root.tile-w + 4px) + self.mouse-x, 8px, max(8px, root.width - 160px));
+                                    root.board-menu-y = clamp(root.pad-top + root.hdr-h + root.gap + root.notice-height + floor(index / 3) * (root.tile-h + root.tile-row-gap) + self.mouse-y, 8px, max(8px, root.height - 110px));
                                     root.board-menu-visible = true;
                                 } else if event.kind == PointerEventKind.down && event.button == PointerEventButton.left {
-                                    root.drag-board-index = index; root.drag-board-target = index;
-                                    root.drag-board-active = false; root.board-click-suppressed = false;
-                                } else if event.kind == PointerEventKind.move && root.drag-board-index == index && self.pressed {
-                                    if abs(self.mouse-x - self.pressed-x) > 5px || abs(self.mouse-y - self.pressed-y) > 5px {
-                                        root.drag-board-active = true;
-                                    }
+                                    root.drag-board-index = index;
+                                    root.drag-board-target = index;
+                                    root.drag-board-active = false;
+                                    root.drag-board-delete-hover = false;
+                                    root.board-click-suppressed = false;
                                 } else if event.kind == PointerEventKind.up && event.button == PointerEventButton.left && root.drag-board-index >= 0 {
                                     if root.drag-board-active {
-                                        root.board-reorder(root.drag-board-index, root.drag-board-target);
+                                        if root.drag-board-delete-hover {
+                                            root.board-context-action(root.drag-board-index, 0);
+                                        } else if root.drag-board-target >= 0 {
+                                            root.board-reorder(root.drag-board-index, root.drag-board-target);
+                                        }
                                         root.board-click-suppressed = true;
                                     }
-                                    root.drag-board-index = -1; root.drag-board-target = -1; root.drag-board-active = false;
+                                    root.drag-board-index = -1;
+                                    root.drag-board-target = -1;
+                                    root.drag-board-active = false;
+                                    root.drag-board-delete-hover = false;
+                                } else if event.kind == PointerEventKind.cancel {
+                                    root.drag-board-index = -1;
+                                    root.drag-board-target = -1;
+                                    root.drag-board-active = false;
+                                    root.drag-board-delete-hover = false;
+                                }
+                            }
+                            moved => {
+                                if self.pressed && root.drag-board-index == index {
+                                    if !root.drag-board-active && (abs(self.mouse-x - self.pressed-x) > 5px || abs(self.mouse-y - self.pressed-y) > 5px) {
+                                        root.drag-board-active = true;
+                                        root.board-hovered(index, false);
+                                    }
+                                    if root.drag-board-active {
+                                        if floor(index / 3) * (root.tile-h + root.tile-row-gap) + self.mouse-y < 0px {
+                                            root.drag-board-delete-hover = true;
+                                            root.drag-board-target = -1;
+                                        } else {
+                                            root.drag-board-delete-hover = false;
+                                            root.drag-board-target = clamp(
+                                                clamp(floor((floor(index / 3) * (root.tile-h + root.tile-row-gap) + self.mouse-y) / (root.tile-h + root.tile-row-gap)), 0, 2) * 3
+                                                + clamp(floor((mod(index, 3) * (root.tile-w + 4px) + self.mouse-x) / (root.tile-w + 4px)), 0, 2),
+                                                0,
+                                                max(0, min(8, root.board.length - 1))
+                                            );
+                                        }
+                                    }
                                 }
                             }
                             changed has-hover => {
-                                if self.has-hover && root.drag-board-active { root.drag-board-target = index; }
+                                root.board-hovered(
+                                    index,
+                                    self.has-hover
+                                        && !root.drag-board-active
+                                        && !root.board-menu-visible
+                                        && !root.chooser-visible
+                                        && !root.explorer-expanded
+                                        && !self.pressed
+                                );
                             }
                             clicked => {
                                 if !root.board-click-suppressed {
-                                    root.selected-board = index; root.board-chosen(index);
-                                } else { root.board-click-suppressed = false; }
+                                    root.selected-board = index;
+                                    root.board-chosen(index);
+                                } else {
+                                    root.board-click-suppressed = false;
+                                }
+                            }
+                        }
+
+                        // Hover "..." menu trigger on top-right
+                        Rectangle {
+                            x: parent.width - 22px;
+                            y: 4px;
+                            width: 18px;
+                            height: 18px;
+                            border-radius: 5px;
+                            opacity: tile-hit.has-hover || tile-more-hit.has-hover ? 1 : 0;
+                            background: tile-more-hit.has-hover ? PanelColors.pill : transparent;
+
+                            Image {
+                                x: 3px;
+                                y: 3px;
+                                width: 12px;
+                                height: 12px;
+                                source: @image-url("assets/more-dots.svg");
+                                colorize: tile-more-hit.has-hover ? PanelColors.text : PanelColors.muted;
+                                image-fit: contain;
+                            }
+
+                            tile-more-hit := TouchArea {
+                                width: 100%;
+                                height: 100%;
+                                mouse-cursor: pointer;
+                                clicked => {
+                                    root.board-hovered(index, false);
+                                    root.board-menu-index = index;
+                                    root.board-menu-x = clamp(root.pad-x + mod(index, 3) * (root.tile-w + 4px) + parent.x - 120px, 8px, max(8px, root.width - 160px));
+                                    root.board-menu-y = clamp(root.pad-top + root.hdr-h + root.gap + root.notice-height + floor(index / 3) * (root.tile-h + root.tile-row-gap) + 24px, 8px, max(8px, root.height - 110px));
+                                    root.board-menu-visible = true;
+                                }
                             }
                         }
                     }
-                    if root.board.length == 0: PanelText {
-                        x: 0px; y: 0px; width: 100%; height: root.grid-side;
-                        text: "添加常用功能到快捷面板"; font-size: 12px; color: PanelColors.muted; horizontal-alignment: center;
-                    }
-                    Rectangle {
-                        x: 0px; y: root.grid-side; width: 100%; height: 36px;
+
+                    // Board footer: + 添加 & Pager
+                    if root.add-shortcut-visible || root.pages > 1: Rectangle {
+                        x: 0px;
+                        y: root.grid-height + root.gap;
+                        width: 100%;
+                        height: 28px;
+
                         if root.add-shortcut-visible: PanelButton {
-                            x: 0px; y: 3px; text: "＋ 添加"; pad-x: 8px; pad-y: 4px;
-                            activated => { root.chooser-visible = true; root.board-add(); }
+                            x: 0px;
+                            y: 1px;
+                            text: "＋ 添加";
+                            pad-x: 9px;
+                            pad-y: 3px;
+                            height: 26px;
+                            activated => {
+                                root.chooser-visible = true;
+                                root.board-add();
+                            }
                         }
+
                         if root.pages > 1: Rectangle {
-                            x: 0px; y: 3px; width: 100%; height: 30px;
-                            previous := PanelButton {
-                                x: page.x - 34px; y: 0px; width: 28px; text: "‹"; pad-x: 4px; pad-y: 4px;
-                                enabled: root.previous-page-enabled; activated => { root.board-page(-1); }
+                            x: parent.width - 100px;
+                            y: 2px;
+                            width: 100px;
+                            height: 26px;
+
+                            Rectangle {
+                                x: 0px;
+                                y: 0px;
+                                width: 26px;
+                                height: 26px;
+                                border-radius: 7px;
+                                border-width: 1px;
+                                border-color: PanelColors.line;
+                                background: prev-hit.has-hover && root.previous-page-enabled ? PanelColors.hover : PanelColors.raised;
+                                opacity: root.previous-page-enabled ? 1 : 0.35;
+                                Image {
+                                    x: 6px;
+                                    y: 6px;
+                                    width: 14px;
+                                    height: 14px;
+                                    source: @image-url("assets/chevron-left.svg");
+                                    colorize: PanelColors.muted;
+                                    image-fit: contain;
+                                }
+                                prev-hit := TouchArea {
+                                    width: 100%;
+                                    height: 100%;
+                                    enabled: root.previous-page-enabled;
+                                    mouse-cursor: pointer;
+                                    clicked => { root.board-page(-1); }
+                                }
                             }
-                            page := PanelText {
-                                x: next-page.x - self.width - 6px; y: 0px; width: self.preferred-width; height: 30px;
-                                text: root.page-label; font-size: 11px; color: PanelColors.muted;
+
+                            PanelText {
+                                x: 26px;
+                                y: 0px;
+                                width: 48px;
+                                height: 26px;
+                                text: root.page-label;
+                                font-size: 12px;
+                                color: PanelColors.quiet;
+                                horizontal-alignment: center;
                             }
-                            next-page := PanelButton {
-                                x: parent.width - 28px; y: 0px; width: 28px; text: "›"; pad-x: 4px; pad-y: 4px;
-                                enabled: root.next-page-enabled; activated => { root.board-page(1); }
+
+                            Rectangle {
+                                x: 74px;
+                                y: 0px;
+                                width: 26px;
+                                height: 26px;
+                                border-radius: 7px;
+                                border-width: 1px;
+                                border-color: PanelColors.line;
+                                background: next-hit.has-hover && root.next-page-enabled ? PanelColors.hover : PanelColors.raised;
+                                opacity: root.next-page-enabled ? 1 : 0.35;
+                                Image {
+                                    x: 6px;
+                                    y: 6px;
+                                    width: 14px;
+                                    height: 14px;
+                                    source: @image-url("assets/chevron-right.svg");
+                                    colorize: PanelColors.muted;
+                                    image-fit: contain;
+                                }
+                                next-hit := TouchArea {
+                                    width: 100%;
+                                    height: 100%;
+                                    enabled: root.next-page-enabled;
+                                    mouse-cursor: pointer;
+                                    clicked => { root.board-page(1); }
+                                }
                             }
                         }
                     }
                 }
+
+                // P1b: Empty dashed board
+                if !root.chooser-visible && root.board.length == 0: Rectangle {
+                    x: 0px;
+                    y: 0px;
+                    width: 100%;
+                    height: root.grid-height;
+                    border-radius: PanelColors.r-card;
+                    border-width: 1px;
+                    border-color: PanelColors.line;
+                    background: PanelColors.card;
+
+                    PanelIcon {
+                        x: (parent.width - 36px) / 2;
+                        y: (parent.height - 96px) / 2;
+                        box-size: 36px;
+                        box-radius: 10px;
+                        inner-size: 18px;
+                        box-bg: PanelColors.raised;
+                        box-border: PanelColors.divider;
+                        token: "plugin";
+                    }
+
+                    PanelText {
+                        x: 20px;
+                        y: (parent.height - 96px) / 2 + 48px;
+                        width: parent.width - 40px;
+                        height: 20px;
+                        text: "添加常用功能到快捷面板";
+                        font-size: 12.5px;
+                        color: PanelColors.muted;
+                        horizontal-alignment: center;
+                    }
+
+                    if root.add-shortcut-visible: PanelButton {
+                        x: (parent.width - self.width) / 2;
+                        y: (parent.height - 96px) / 2 + 78px;
+                        text: "＋ 添加快捷功能";
+                        primary: true;
+                        pad-x: 12px;
+                        pad-y: 5px;
+                        activated => {
+                            root.chooser-visible = true;
+                            root.board-add();
+                        }
+                    }
+                }
+
+                // P1c: In-panel shortcut chooser
                 if root.chooser-visible: Rectangle {
-                    x: 0px; y: 0px; width: 100%; height: 100%;
-                    PanelText { x: 0px; y: 0px; width: parent.width - back.width; height: 32px; text: "添加快捷功能"; font-size: 12px; }
-                    back := PanelButton { x: parent.width - self.width; y: 2px; text: "返回"; pad-x: 8px; pad-y: 4px;
-                        activated => { root.chooser-visible = false; } }
+                    x: 0px;
+                    y: 0px;
+                    width: 100%;
+                    height: 100%;
+
+                    PanelText {
+                        x: 2px;
+                        y: 0px;
+                        width: parent.width - back.width - 8px;
+                        height: 30px;
+                        text: "添加快捷功能";
+                        font-size: 12.5px;
+                        font-weight: 600;
+                        color: PanelColors.muted;
+                    }
+
+                    back := PanelButton {
+                        x: parent.width - self.width;
+                        y: 1px;
+                        text: "返回";
+                        pad-x: 10px;
+                        pad-y: 4px;
+                        height: 26px;
+                        activated => { root.chooser-visible = false; }
+                    }
+
                     PanelScroll {
-                        x: 0px; y: 32px; width: 100%; height: parent.height - 32px; body-height: root.chooser-items.length * 54px;
+                        x: 0px;
+                        y: 36px;
+                        width: 100%;
+                        height: parent.height - 36px;
+                        body-height: root.chooser-items.length * 52px;
+
                         for item[index] in root.chooser-items: Rectangle {
-                            x: 2px; y: index * 54px + 2px; width: root.inner-width - 4px; height: 50px;
-                            border-radius: 8px; border-width: 1px; border-color: transparent;
-                            background: choice-hit.pressed ? PanelColors.selected :
-                                (choice-hit.has-hover ? PanelColors.hover : transparent);
-                            PanelText { x: 9px; y: 9px; width: parent.width - 18px; height: 18px; text: item.title; }
-                            PanelText { x: 9px; y: 27px; width: parent.width - 18px; height: 15px;
-                                text: item.hint; font-size: 11px; color: PanelColors.muted; }
-                            choice-hit := TouchArea { width: 100%; height: 100%; mouse-cursor: pointer;
-                                clicked => { root.chooser-chosen(index); root.chooser-visible = false; } }
+                            x: 0px;
+                            y: index * 52px + 1px;
+                            width: root.inner-width;
+                            height: 48px;
+                            border-radius: 8px;
+                            background: choice-hit.pressed
+                                ? PanelColors.selected
+                                : (choice-hit.has-hover ? PanelColors.hover : transparent);
+
+                            PanelText {
+                                x: 10px;
+                                y: 6px;
+                                width: parent.width - 78px;
+                                height: 18px;
+                                text: item.title;
+                                font-size: 13px;
+                                font-weight: 500;
+                            }
+
+                            PanelText {
+                                x: 10px;
+                                y: 25px;
+                                width: parent.width - 78px;
+                                height: 16px;
+                                text: item.hint;
+                                font-size: 11.5px;
+                                color: PanelColors.quiet;
+                            }
+
+                            Rectangle {
+                                x: parent.width - 64px;
+                                y: 12px;
+                                width: 56px;
+                                height: 24px;
+                                border-radius: 6px;
+                                border-width: 1px;
+                                border-color: PanelColors.line;
+                                background: PanelColors.raised;
+                                Text {
+                                    width: 100%;
+                                    height: 100%;
+                                    text: "＋ 固定";
+                                    font-size: 11.5px;
+                                    font-weight: 500;
+                                    color: PanelColors.text;
+                                    horizontal-alignment: center;
+                                    vertical-alignment: center;
+                                }
+                            }
+
+                            choice-hit := TouchArea {
+                                width: 100%;
+                                height: 100%;
+                                mouse-cursor: pointer;
+                                clicked => {
+                                    root.chooser-chosen(index);
+                                    root.chooser-visible = false;
+                                }
+                            }
                         }
+
                         if root.chooser-items.length == 0: PanelText {
-                            x: 8px; y: 16px; width: root.inner-width - 16px; height: 16px;
-                            text: "暂无可添加的通用功能"; font-size: 12px; color: PanelColors.muted;
+                            x: 8px;
+                            y: 28px;
+                            width: root.inner-width - 16px;
+                            height: 20px;
+                            text: "暂无可添加的通用功能";
+                            font-size: 12.5px;
+                            color: PanelColors.quiet;
+                            horizontal-alignment: center;
                         }
                     }
                 }
             }
-            status-label := PanelText {
-                visible: root.status-text != "";
-                x: 15px; y: 59px + (root.is-board ? root.board-height : root.context-height) + root.notice-height;
-                width: root.inner-width - 4px; height: self.preferred-height;
-                text: root.status-text; font-size: 11px; color: PanelColors.muted; wrap: word-wrap;
-            }
-            if root.board-menu-visible: Rectangle {
-                x: 0px; y: 0px; width: 100%; height: 100%; background: transparent;
-                TouchArea { width: 100%; height: 100%; clicked => { root.board-menu-visible = false; } }
-            }
-            if root.board-menu-visible: Rectangle {
-                x: root.board-menu-x; y: root.board-menu-y; width: 152px; height: 96px;
-                border-radius: 8px; border-width: 1px; border-color: PanelColors.line;
-                background: PanelColors.raised;
-                for menu-item[index] in ["移除快捷方式", "向前移动", "向后移动"]: Rectangle {
-                    x: 4px; y: 4px + index * 29px; width: parent.width - 8px; height: 28px;
-                    border-radius: 6px;
-                    background: menu-hit.pressed ? PanelColors.selected : (menu-hit.has-hover ? PanelColors.hover : transparent);
-                    PanelText { x: 10px; y: 0px; width: parent.width - 20px; height: 100%; text: menu-item; font-size: 12px; }
-                    menu-hit := TouchArea {
-                        width: 100%; height: 100%; mouse-cursor: pointer;
-                        clicked => { root.board-menu-visible = false; root.board-context-action(root.board-menu-index, index); }
+
+            // 9.5 Explorer Same-Frame Overlay & Slide-Up Drawer (over the 3x3 board)
+            if !root.is-capturing && root.explorer-toggle-visible: Rectangle {
+                x: 1px;
+                y: root.pad-top + root.hdr-h + 2px;
+                width: parent.width - 2px;
+                height: max(0px, parent.height - (root.pad-top + root.hdr-h + 3px));
+                border-bottom-left-radius: PanelColors.r-card - 1px;
+                border-bottom-right-radius: PanelColors.r-card - 1px;
+                clip: true;
+
+                // 半透明雾化遮罩：覆盖在底层九宫格上方，隐约透出底层九宫格，点击任意空白处平滑收起
+                Rectangle {
+                    x: 0px;
+                    y: 0px;
+                    width: parent.width;
+                    height: parent.height;
+                    background: PanelColors.light ? #f4f6fac8 : #12141bc6;
+                    opacity: root.explorer-expanded ? 1 : 0;
+                    animate opacity { duration: 180ms; easing: ease-out; }
+
+                    TouchArea {
+                        width: 100%;
+                        height: 100%;
+                        enabled: root.explorer-expanded;
+                        mouse-cursor: pointer;
+                        clicked => { root.toggle-explorer-board(); }
                     }
+
+                    // 上半区居中目录徽标卡片
+                    Rectangle {
+                        private property <length> drawer-h: min(max(116px, parent.height - 92px), max(116px, root.actions.length * 40px + 34px));
+                        private property <length> peek-h: max(76px, parent.height - self.drawer-h);
+                        x: 14px;
+                        y: max(8px, (self.peek-h - self.height) / 2);
+                        width: parent.width - 28px;
+                        height: 64px;
+                        border-radius: 12px;
+                        border-width: 1px;
+                        border-color: PanelColors.line;
+                        background: PanelColors.light ? #ffffffdd : #1d2029dd;
+
+                        PanelIcon {
+                            x: 11px;
+                            y: 14px;
+                            box-size: 36px;
+                            box-radius: 10px;
+                            inner-size: 18px;
+                            box-bg: PanelColors.accent-soft;
+                            token: "folder";
+                        }
+
+                        PanelText {
+                            x: 56px;
+                            y: 10px;
+                            width: parent.width - 66px;
+                            height: 18px;
+                            text: root.context-name != "" ? root.context-name : "Windows 资源管理器";
+                            font-size: 13px;
+                            font-weight: 600;
+                        }
+
+                        PanelText {
+                            x: 56px;
+                            y: 29px;
+                            width: parent.width - 66px;
+                            height: 15px;
+                            text: root.context-path;
+                            font-size: 11px;
+                            color: PanelColors.muted;
+                        }
+
+                        PanelText {
+                            x: 56px;
+                            y: 45px;
+                            width: parent.width - 66px;
+                            height: 13px;
+                            text: "点击此处收起至快捷面板";
+                            font-size: 10.5px;
+                            color: PanelColors.quiet;
+                        }
+                    }
+                }
+
+                // 底部圆角操作抽屉：在同一个面板框架内从底部平滑滑升/收起
+                Rectangle {
+                    private property <length> drawer-h: min(max(116px, parent.height - 92px), max(116px, root.actions.length * 40px + 34px));
+                    x: 0px;
+                    y: root.explorer-expanded ? (parent.height - self.drawer-h) : (parent.height + 16px);
+                    width: parent.width;
+                    height: self.drawer-h;
+                    border-top-left-radius: 14px;
+                    border-top-right-radius: 14px;
+                    border-width: 1px;
+                    border-color: PanelColors.line;
+                    background: PanelColors.surface;
+                    drop-shadow-color: #00000038;
+                    drop-shadow-blur: 14px;
+                    drop-shadow-offset-y: -2px;
+                    opacity: root.explorer-expanded ? 1 : 0;
+                    animate y { duration: 200ms; easing: cubic-bezier(0.22, 1.0, 0.36, 1.0); }
+                    animate opacity { duration: 150ms; easing: ease-out; }
+
+                    // 顶部抓手区（点击收起抽屉）
+                    Rectangle {
+                        x: 0px;
+                        y: 0px;
+                        width: parent.width;
+                        height: 22px;
+                        background: transparent;
+
+                        Rectangle {
+                            x: (parent.width - 34px) / 2;
+                            y: 9px;
+                            width: 34px;
+                            height: 4px;
+                            border-radius: 2px;
+                            background: handle-hit.has-hover ? PanelColors.muted : PanelColors.input-border;
+                        }
+
+                        handle-hit := TouchArea {
+                            width: 100%;
+                            height: 100%;
+                            enabled: root.explorer-expanded;
+                            mouse-cursor: pointer;
+                            clicked => { root.toggle-explorer-board(); }
+                        }
+                    }
+
+                    PanelScroll {
+                        visible: root.explorer-expanded;
+                        x: 10px;
+                        y: 22px;
+                        width: parent.width - 20px;
+                        height: max(0px, parent.height - 30px);
+                        body-height: root.actions.length * 40px;
+
+                        for action[index] in root.actions: Rectangle {
+                            x: 0px;
+                            y: index * 40px + 1px;
+                            width: parent.width;
+                            height: 38px;
+                            border-radius: 8px;
+                            opacity: index >= root.action-enabled.length || root.action-enabled[index] ? 1 : 0.45;
+                            background: root.selected-action == index || explorer-action-hit.pressed
+                                ? PanelColors.selected
+                                : (explorer-action-hit.has-hover ? PanelColors.hover : transparent);
+
+                            PanelIcon {
+                                x: 8px;
+                                y: 6px;
+                                box-size: 26px;
+                                box-radius: 7px;
+                                inner-size: 15px;
+                                box-bg: (index < root.action-tokens.length && root.action-tokens[index] == "terminal")
+                                    ? PanelColors.raised
+                                    : PanelColors.accent-soft;
+                                glyph: index < root.action-glyphs.length ? root.action-glyphs[index] : "";
+                                token: index < root.action-tokens.length ? root.action-tokens[index] : "";
+                                has-image: index < root.action-has-images.length && root.action-has-images[index];
+                                image: root.action-images[index];
+                            }
+
+                            PanelText {
+                                x: 44px;
+                                y: 0px;
+                                width: parent.width - (action.hint != "" ? 122px : 52px);
+                                height: parent.height;
+                                text: action.title;
+                                font-size: 13px;
+                                font-weight: 500;
+                            }
+
+                            if action.hint != "": PanelText {
+                                x: parent.width - 78px;
+                                y: 0px;
+                                width: 70px;
+                                height: parent.height;
+                                text: action.hint;
+                                font-size: 11px;
+                                color: PanelColors.quiet;
+                                horizontal-alignment: right;
+                            }
+
+                            explorer-action-hit := TouchArea {
+                                width: 100%;
+                                height: 100%;
+                                mouse-cursor: pointer;
+                                enabled: root.explorer-expanded && (index >= root.action-enabled.length || root.action-enabled[index]);
+                                pointer-event(event) => {
+                                    if event.kind == PointerEventKind.down && event.button == PointerEventButton.left {
+                                        root.action-pressed(index);
+                                    }
+                                }
+                                changed has-hover => { root.action-hovered(index, self.has-hover && root.explorer-expanded); }
+                                clicked => {
+                                    root.selected-action = index;
+                                    root.action-chosen(index);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // 10. Action Launch Status Bar (P6/P7)
+            status-box := Rectangle {
+                visible: !root.is-capturing && root.status-text != "";
+                x: root.pad-x;
+                y: root.pad-top + root.hdr-h + root.gap + root.notice-height + (root.is-board ? root.board-height : root.context-height) + root.gap;
+                width: root.inner-width;
+                height: root.status-text == "" ? 0px : status-label.preferred-height + 12px;
+                border-radius: 7px;
+                border-width: root.status-is-err ? 1px : 0px;
+                border-color: PanelColors.err;
+                background: root.status-is-err ? PanelColors.err-bg : PanelColors.raised;
+
+                status-label := PanelText {
+                    x: 10px;
+                    y: 6px;
+                    width: parent.width - 20px;
+                    height: self.preferred-height;
+                    text: root.status-text;
+                    font-size: 12px;
+                    color: root.status-is-err ? PanelColors.err : PanelColors.muted;
+                    wrap: word-wrap;
+                }
+            }
+
+            // 11. Board Tile Context Menu
+            if root.board-menu-visible: TouchArea {
+                width: parent.width;
+                height: parent.height;
+                clicked => { root.board-menu-visible = false; }
+            }
+
+            if root.board-menu-visible: Rectangle {
+                x: root.board-menu-x;
+                y: root.board-menu-y;
+                width: 158px;
+                height: 108px;
+                border-radius: PanelColors.r-ctrl;
+                border-width: 1px;
+                border-color: PanelColors.line;
+                background: PanelColors.sidebar;
+                drop-shadow-color: #00000070;
+                drop-shadow-blur: 16px;
+                drop-shadow-offset-y: 4px;
+
+                for menu-item[index] in ["向前移动", "向后移动", "移除快捷方式"]: Rectangle {
+                    x: 5px;
+                    y: 5px + index * 32px + (index == 2 ? 6px : 0px);
+                    width: parent.width - 10px;
+                    height: 30px;
+                    border-radius: 7px;
+                    background: menu-hit.has-hover ? PanelColors.hover : transparent;
+
+                    PanelText {
+                        x: 10px;
+                        y: 0px;
+                        width: parent.width - 20px;
+                        height: 100%;
+                        text: menu-item;
+                        font-size: 12.5px;
+                        color: index == 2 ? PanelColors.err : PanelColors.text;
+                    }
+
+                    menu-hit := TouchArea {
+                        width: 100%;
+                        height: 100%;
+                        mouse-cursor: pointer;
+                        clicked => {
+                            root.board-menu-visible = false;
+                            // Map visual order (1=prev, 2=next, 0=remove) back to panel_controller indices
+                            root.board-context-action(root.board-menu-index, index == 0 ? 1 : (index == 1 ? 2 : 0));
+                        }
+                    }
+                }
+
+                Rectangle {
+                    x: 10px;
+                    y: 71px;
+                    width: parent.width - 20px;
+                    height: 1px;
+                    background: PanelColors.divider;
                 }
             }
         }

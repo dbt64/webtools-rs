@@ -115,6 +115,14 @@ pub fn install(events: std::sync::mpsc::Sender<crate::app::AppEvent>) -> Tray {
             return;
         }
 
+        let clipboard_listener_active =
+            windows_sys::Win32::System::DataExchange::AddClipboardFormatListener(hwnd) != 0;
+        if clipboard_listener_active {
+            crate::clipboard::register_watcher();
+        } else {
+            eprintln!("tray: AddClipboardFormatListener failed");
+        }
+
         let mut data: NOTIFYICONDATAW = std::mem::zeroed();
         data.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
         data.hWnd = hwnd;
@@ -149,6 +157,10 @@ pub fn install(events: std::sync::mpsc::Sender<crate::app::AppEvent>) -> Tray {
         while GetMessageW(&mut message, std::ptr::null_mut(), 0, 0) > 0 {
             TranslateMessage(&message);
             DispatchMessageW(&message);
+        }
+        if clipboard_listener_active {
+            windows_sys::Win32::System::DataExchange::RemoveClipboardFormatListener(hwnd);
+            crate::clipboard::unregister_watcher();
         }
         Shell_NotifyIconW(NIM_DELETE, &data);
         if owns_icon { DestroyIcon(icon); }
@@ -193,6 +205,10 @@ unsafe extern "system" fn window_proc(
                     }
                 }
             }
+            0
+        }
+        WM_CLIPBOARDUPDATE => {
+            crate::clipboard::record_clipboard_update(crate::clipboard::sequence_number());
             0
         }
         WM_CLOSE => {

@@ -1,10 +1,10 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { readFile } from 'node:fs/promises'
-import { parseManifestV3 } from '../../plugin-sdk/declarative-v1/runtime-v3/manifest-v3.mjs'
+import { parseManifestV3 } from 'webtools-plugin-sdk/internal/runtime-v3/manifest-v3.mjs'
 import { parseManifestV3 as hostParse } from '../../electron/plugins/manifest-v3.ts'
 import { parseFeatureProjectionV2 } from '../../src/shared/feature-contracts.ts'
-import { acceptsInvocationContext } from '../../plugin-sdk/declarative-v1/web/invocation-context.mjs'
+import { acceptsInvocationContext } from 'webtools-plugin-sdk/internal/web/invocation-context.mjs'
 import { runtimeV3Manifest } from '../../electron/plugins/fixtures.mjs'
 
 const rule = { type: 'text', sources: ['selected-text'], textMatch: 'http-url' }

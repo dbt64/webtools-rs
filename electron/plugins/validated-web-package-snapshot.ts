@@ -1,4 +1,4 @@
-import type { ManifestV2, NetworkRuntimeSupportV2 } from '../../plugin-sdk/declarative-v1/runtime/manifest-v2.mjs'
+import type { ManifestV2, NetworkRuntimeSupportV2 } from 'webtools-plugin-sdk/internal/runtime/manifest-v2.mjs'
 
 export interface ValidatedWebResourceMetadata {
   readonly canonicalPath: string
