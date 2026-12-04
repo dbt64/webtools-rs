@@ -71,3 +71,60 @@ test('reports malformed output and preserves explicit cancellation', async () =>
   const canceled = new OpenAICompatibleAdapter(async () => { throw new DOMException('cancelled', 'AbortError') })
   await assert.rejects(() => canceled.complete({ endpoint: new URL('https://example.test/chat/completions'), apiKey: 'k', model: 'm', messages: [{ role: 'user', content: 'x' }], signal: controller.signal }), (error) => error.name === 'AbortError')
 })
+
+test('completeStream parses SSE chunks, emits done, and cancels reader on abort (#7)', async () => {
+  const sse = [
+    'data: {"choices":[{"delta":{"content":"Hel"}}]}\n\n',
+    'data: {"choices":[{"delta":{"content":"lo!"}}]}\n\n',
+    'data: [DONE]\n\n',
+  ]
+  const adapter = new OpenAICompatibleAdapter(async (_url, init) => {
+    const body = JSON.parse(String(init.body))
+    assert.equal(body.stream, true)
+    const stream = new ReadableStream({
+      start(controller) {
+        for (const chunk of sse) controller.enqueue(new TextEncoder().encode(chunk))
+        controller.close()
+      },
+    })
+    return new Response(stream, { status: 200, headers: { 'content-type': 'text/event-stream' } })
+  })
+
+  const chunks = []
+  const text = await adapter.completeStream({
+    endpoint: new URL('https://api.example.test/v1/chat/completions'),
+    apiKey: 'secret-key',
+    model: 'gpt-4o-mini',
+    messages: [{ role: 'user', content: 'hi' }],
+    signal: new AbortController().signal,
+  }, chunk => chunks.push(chunk))
+
+  assert.equal(text, 'Hello!')
+  assert.deepEqual(chunks, [{ delta: 'Hel' }, { delta: 'lo!' }, { done: true }])
+
+  // 调用方 abort：reader 被取消且抛 AbortError
+  const abortController = new AbortController()
+  let cancelled = false
+  const abortAdapter = new OpenAICompatibleAdapter(async () => {
+    const stream = new ReadableStream({
+      pull() {
+        return new Promise(() => {})
+      },
+      cancel() {
+        cancelled = true
+      },
+    })
+    return new Response(stream, { status: 200 })
+  })
+  const pending = abortAdapter.completeStream({
+    endpoint: new URL('https://api.example.test/v1/chat/completions'),
+    apiKey: 'secret-key',
+    model: 'gpt-4o-mini',
+    messages: [{ role: 'user', content: 'hi' }],
+    signal: abortController.signal,
+  }, () => {})
+  await new Promise(resolve => setImmediate(resolve))
+  abortController.abort()
+  await assert.rejects(() => pending, error => error.name === 'AbortError')
+  assert.equal(cancelled, true)
+})

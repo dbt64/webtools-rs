@@ -1,9 +1,10 @@
-import { clipboard, ClipboardItem, desktopCapturer, dialog, nativeImage, Notification, screen, shell, type BrowserWindow, type WebContents } from 'electron'
+import { app, clipboard, ClipboardItem, desktopCapturer, dialog, nativeImage, Notification, screen, shell, type BrowserWindow, type WebContents } from 'electron'
 import { lstat, open } from 'node:fs/promises'
 import { spawn } from 'node:child_process'
 import { extname } from 'node:path'
 import type { DataStore } from '../services/data-store.ts'
 import type { SharedAIService } from '../services/shared-ai-service.ts'
+import { electronCipher } from '../services/secret-store.ts'
 import { PluginManager } from './plugin-manager.ts'
 import type { PluginConsent } from './permission-broker.ts'
 import { formatPluginConsentDetail } from './plugin-consent-view.ts'
@@ -15,6 +16,10 @@ import { pluginRuntimeSession } from './plugin-runtime-session.ts'
 import { transcodeMedia } from './media-transcode.ts'
 import { createPluginWorkflowEffects } from './plugin-workflow-effects.ts'
 import { readClipboardImage } from './clipboard-image.ts'
+
+const KNOWN_SYSTEM_PATH_NAMES: ReadonlySet<string> = new Set([
+  'desktop', 'downloads', 'documents', 'pictures', 'music', 'videos', 'temp',
+])
 
 const consentText: Record<PluginConsent['kind'], string> = {
   'reset-config': '恢复此插件的默认设置？当前设置将保留为一份备份，并替换上一次设置备份。插件私有数据不会被删除。',
@@ -58,7 +63,7 @@ export function createElectronPluginHost(deps: { userData: string; hostVersion: 
   const confirm = (request: PluginConsent, signal?: AbortSignal) => confirmForWindow(deps.getWindow, request, signal)
   const featureIconCache = new Map<string, string | undefined>()
   const manager = new PluginManager({
-    userData: deps.userData, hostVersion: deps.hostVersion, confirm,
+    userData: deps.userData, hostVersion: deps.hostVersion, confirm, secretCipher: electronCipher,
     externalOpen: url => shell.openExternal(url), clipboardWrite: text => clipboard.writeText(text),
     pngDecoder: bytes => { const image = nativeImage.createFromBuffer(bytes); const size = image.getSize(); return !image.isEmpty() && size.width > 0 && size.height > 0 && size.width <= 256 && size.height <= 256 },
     deleteRuntimeData: deps.deleteRuntimeData,
@@ -176,6 +181,26 @@ export function createElectronPluginHost(deps: { userData: string; hostVersion: 
     clipboardHistory: deps.queryClipboardHistory,
     clipboardReadHistoryImage: deps.readClipboardHistoryImage,
     openPath: path => shell.openPath(path),
+    showItemInFolder: path => { shell.showItemInFolder(path) },
+    trashItem: path => shell.trashItem(path),
+    getKnownPath: name => {
+      if (typeof name !== 'string' || !KNOWN_SYSTEM_PATH_NAMES.has(name)) {
+        throw Object.assign(new Error('Unknown system path'), { code: 'INVALID_REQUEST' })
+      }
+      return app.getPath(name)
+    },
+    getFileIcon: async path => {
+      try {
+        const icon = await app.getFileIcon(path, { size: 'normal' })
+        if (icon.isEmpty()) return null
+        const resized = icon.resize({ width: 32, height: 32 })
+        const dataUrl = `data:image/png;base64,${resized.toPNG().toString('base64')}`
+        if (Buffer.byteLength(dataUrl, 'utf8') > 65_536) return null
+        return { dataUrl }
+      } catch {
+        return null
+      }
+    },
     pasteText: deps.pasteText,
     pasteFiles: pasteFilesViaHost,
     pasteClipboard: deps.pasteClipboard,
@@ -194,6 +219,8 @@ export function createElectronPluginHost(deps: { userData: string; hostVersion: 
     getFeatureShortcut: deps.getFeatureShortcut,
     isAIConfigured: async () => (await deps.sharedAI.getDefaultProviderInfo()).configured,
     completeAI: (prompt, signal) => completeSharedAIForWeb(deps.sharedAI, prompt, signal),
+    streamAI: (prompt, signal, onChunk) => deps.sharedAI.completeStream([{ role: 'user', content: prompt }], signal, onChunk, 2048),
+    listAIModels: () => deps.sharedAI.listModels(),
     ...acceptance?.webEffects,
   }
   let dragFallbackIcon: Electron.NativeImage | null = null
@@ -266,12 +293,26 @@ export function createElectronPluginHost(deps: { userData: string; hostVersion: 
         return await transcodeMedia(input, result.filePath, signal)
       } finally { mediaBusy.delete(w) }
     },
-    choosePaths: async (kind, multiple) => {
+    choosePaths: async (kind, multiple, options) => {
       const w = getWindow()
       if (!w || w.isDestroyed()) throw new Error('Window closed')
+      const filters = options?.filters?.map(filter => ({ name: filter.name, extensions: [...filter.extensions] }))
+      if (options?.mode === 'save') {
+        const result = await pluginRuntimeSession.withHostDialog(w, () => dialog.showSaveDialog(w, {
+          ...(options.defaultPath !== undefined ? { defaultPath: options.defaultPath } : {}),
+          ...(options.title !== undefined ? { title: options.title } : {}),
+          ...(filters !== undefined ? { filters } : {}),
+        }))
+        // save 模式只返回路径，绝不写文件
+        return result.canceled || !result.filePath ? null : result.filePath
+      }
       const properties: Electron.OpenDialogOptions['properties'] = [kind === 'file' ? 'openFile' : 'openDirectory']
       if (multiple) properties.push('multiSelections')
-      const result = await pluginRuntimeSession.withHostDialog(w, () => dialog.showOpenDialog(w, { properties }))
+      const result = await pluginRuntimeSession.withHostDialog(w, () => dialog.showOpenDialog(w, {
+        properties,
+        ...(options?.title !== undefined ? { title: options.title } : {}),
+        ...(filters !== undefined ? { filters } : {}),
+      }))
       return result.canceled ? [] : result.filePaths
     },
   })

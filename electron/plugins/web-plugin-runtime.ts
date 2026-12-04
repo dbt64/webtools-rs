@@ -292,7 +292,8 @@ export class WebPluginRuntime {
           ...(invocation.authority.isCurrent('sharedAI.complete') ? ['--webtools-plugin-ai'] : []),
           ...(invocation.authority.isCurrent('clipboard.write') || invocation.authority.isCurrent('clipboard.current.read') || invocation.authority.isCurrent('clipboard.history.read') ? ['--webtools-plugin-clipboard'] : []),
           ...(invocation.authority.isCurrent('system.notification') || invocation.authority.isCurrent('system.input.paste') || invocation.authority.isCurrent('system.input.simulate') || invocation.authority.isCurrent('system.screen.capture') || invocation.authority.isCurrent('system.browser.automation') || invocation.authority.isCurrent('system.media.image') || invocation.authority.isCurrent('system.media.transcode') ? ['--webtools-plugin-system'] : []),
-          ...(invocation.authority.isCurrent('system.file.select') || invocation.authority.isCurrent('system.file.drag') || invocation.authority.isCurrent('system.path.open') ? ['--webtools-plugin-files'] : []),
+          ...(invocation.authority.isCurrent('system.file.select') || invocation.authority.isCurrent('system.file.drag') || invocation.authority.isCurrent('system.path.open') || invocation.authority.isCurrent('system.file.trash') || invocation.authority.isCurrent('system.file.icon') ? ['--webtools-plugin-files'] : []),
+          ...(invocation.authority.isCurrent('external.open') ? ['--webtools-plugin-external'] : []),
           ...(invocation.authority.isCurrent('plugin.window.manage') ? ['--webtools-plugin-windows', `--webtools-plugin-window-id=${invocation.windowId ?? 'main'}`] : []),
         ] : []),
         ...(nodePreload ? [`--webtools-plugin-runtime=${Buffer.from(JSON.stringify(nodePreload)).toString('base64url')}`] : []),
@@ -472,7 +473,11 @@ export class WebPluginRuntime {
           return result
         }
         if (!runtime.capabilities) throw new BridgeWireError('NOT_AVAILABLE')
-        return runtime.capabilities.dispatch(request, signal)
+        return runtime.capabilities.dispatch(request, signal, chunk => {
+          if (this.active === runtime && runtime.generation === this.generation && runtime.state === 'READY') {
+            runtime.bridge?.publishEvent('ai.stream', chunk)
+          }
+        })
       },
     })
     const receive = (event: Electron.IpcMainEvent, raw: unknown) => runtime.bridge?.receive(event, raw)

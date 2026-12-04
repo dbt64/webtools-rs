@@ -1,5 +1,5 @@
 import { BridgeWireError, type JsonValue } from 'webtools-plugin-sdk/internal/web/protocol.mjs'
-import { validateCapabilityRequest, validateCapabilityResult, type CapabilityRequest, type ClipboardHistoryPage, type ClipboardHistoryQuery, type CursorPoint, type HostInfo, type HostRedirectInput, type KeyboardModifier, type MouseButton, type PixelColorInfo, type WindowContextInfo } from 'webtools-plugin-sdk/internal/web/capability-methods.mjs'
+import { validateCapabilityRequest, validateCapabilityResult, type AIModelInfo, type CapabilityRequest, type ClipboardHistoryPage, type ClipboardHistoryQuery, type CursorPoint, type FileDialogFilter, type HostInfo, type HostRedirectInput, type KeyboardModifier, type KnownSystemPathName, type MouseButton, type PixelColorInfo, type WindowContextInfo } from 'webtools-plugin-sdk/internal/web/capability-methods.mjs'
 import type { PluginConsent } from './permission-broker.ts'
 import type { PluginStore } from './plugin-store.ts'
 import { isWebFeatureAuthority, type WebFeatureAuthority, type WebCapability } from './web-feature-authority.ts'
@@ -28,6 +28,8 @@ export interface WebCapabilityEffects {
   hasForegroundGesture(): boolean
   isAIConfigured(): Promise<boolean>
   completeAI(prompt: string, signal: AbortSignal): Promise<{ text: string; outputTokens?: number | null }>
+  streamAI?(prompt: string, signal: AbortSignal, onChunk: (chunk: { delta?: string; done?: boolean }) => void): Promise<{ text: string }>
+  listAIModels?(): Promise<AIModelInfo[]>
   clipboardWrite(text: string): void | Promise<void>
   clipboardReadText?(): Promise<string>
   clipboardReadImage?(): Promise<string | null>
@@ -37,8 +39,12 @@ export interface WebCapabilityEffects {
   clipboardHistory?(query: ClipboardHistoryQuery): Promise<ClipboardHistoryPage>
   clipboardReadHistoryImage?(seq: number, thumbnail?: boolean): Promise<string | null>
   externalOpen?(url: string): Promise<void>
-  choosePaths?(kind: 'file' | 'directory', multiple: boolean): Promise<string[]>
+  choosePaths?(kind: 'file' | 'directory', multiple: boolean, options?: { mode?: 'open' | 'save'; defaultPath?: string; filters?: readonly FileDialogFilter[]; title?: string }): Promise<string[] | string | null>
   openPath?(path: string): Promise<string>
+  showItemInFolder?(path: string): void | Promise<void>
+  trashItem?(path: string): Promise<void>
+  getFileIcon?(path: string): Promise<{ dataUrl: string } | null>
+  getKnownPath?(name: KnownSystemPathName): string | Promise<string>
   notify?(title: string, body: string): Promise<void>
   pasteText?(text: string, mode?: import('webtools-plugin-sdk/internal/web/capability-methods.mjs').PasteCallMode): Promise<void>
   pasteFiles?(paths: string[], mode?: import('webtools-plugin-sdk/internal/web/capability-methods.mjs').PasteCallMode): Promise<void>
@@ -65,9 +71,12 @@ interface Dependencies {
 const DRAG_LOCAL_DRIVE_PATH = /^[a-z]:[\\/]/i
 const DRAG_ICON_DATA_URL = /^data:image\/png;base64,[a-z0-9+/]+=*$/iu
 const DRAG_ICON_MAX_LENGTH = 524_288
+const KNOWN_SYSTEM_PATH_NAMES: ReadonlySet<string> = new Set([
+  'desktop', 'downloads', 'documents', 'pictures', 'music', 'videos', 'temp',
+])
 
-/** 宿主权威校验：仅放行本地盘符绝对路径，拒绝 UNC、设备路径（\\?\ / \\.\）、.. 与盘符后的 NTFS ADS。 */
-export function isSafeLocalDragFilePath(filePath: unknown): filePath is string {
+/** 宿主权威校验（files.openPath / files.showInFolder / files.startDrag 共用）：仅放行本地盘符绝对路径，拒绝 UNC、设备路径（\\?\ / \\.\）、.. 与盘符后的 NTFS ADS。 */
+export function isSafeLocalFilePath(filePath: unknown): filePath is string {
   if (typeof filePath !== 'string' || filePath.length === 0 || filePath.length > 4096) return false
   if (/[\u0000-\u001f\u007f]/.test(filePath)) return false
   if (!DRAG_LOCAL_DRIVE_PATH.test(filePath)) return false
@@ -76,6 +85,9 @@ export function isSafeLocalDragFilePath(filePath: unknown): filePath is string {
   if (filePath.slice(3).split(/[\\/]+/).includes('..')) return false
   return true
 }
+
+/** 向后兼容导出别名，与 isSafeLocalFilePath 共用同一实现。 */
+export const isSafeLocalDragFilePath = isSafeLocalFilePath
 
 /** 宿主权威校验：拖拽图标仅允许 PNG DataURL，禁止本地/UNC 文件路径与非法 base64。 */
 export function isSafeDragIconDataUrl(icon: unknown): icon is string {
@@ -107,6 +119,8 @@ export class WebHostCapabilities {
   private readonly typeTextWindow: Array<{ at: number; chars: number }> = []
   private context: InvocationContext | null = null
   private activeWindow: WindowContextInfo | null = null
+  private currentFolderPath: string | null = null
+  private currentBrowserUrlValue: string | null = null
   private contextCreatedAt = 0
   private contextDelivered = false
   private contextExpired = false
@@ -122,8 +136,13 @@ export class WebHostCapabilities {
     this.setActiveWindow(deps.activeWindow)
     this.removeRevoke = deps.authority.onRevoke(() => this.dispose())
   }
-  setActiveWindow(window?: WindowContextInfo | null): void {
-    if (!window) { this.activeWindow = null; return }
+  setActiveWindow(window?: (WindowContextInfo & { readonly currentFolder?: string | null; readonly currentBrowserUrl?: string | null }) | null): void {
+    if (!window) {
+      this.activeWindow = null
+      this.currentFolderPath = null
+      this.currentBrowserUrlValue = null
+      return
+    }
     this.activeWindow = Object.freeze({
       processName: window.processName,
       className: window.className,
@@ -131,6 +150,8 @@ export class WebHostCapabilities {
       pid: window.pid,
       rect: Object.freeze({ ...window.rect }),
     })
+    this.currentFolderPath = typeof window.currentFolder === 'string' && window.currentFolder.trim() ? window.currentFolder : null
+    this.currentBrowserUrlValue = typeof window.currentBrowserUrl === 'string' && window.currentBrowserUrl.trim() ? window.currentBrowserUrl : null
   }
   setContext(input?: InvocationTextContext): void {
     this.context = null; this.contextDelivered = false; this.contextExpired = false; clearTimeout(this.contextTimer)
@@ -175,7 +196,7 @@ export class WebHostCapabilities {
     if (used + chars > 12_000) fail('LIMIT_EXCEEDED')
     this.typeTextWindow.push({ at: now, chars })
   }
-  async dispatch(value: CapabilityRequest, inputSignal: AbortSignal): Promise<JsonValue> {
+  async dispatch(value: CapabilityRequest, inputSignal: AbortSignal, streamSink?: (chunk: { streamId: string; delta?: string; done?: boolean }) => void): Promise<JsonValue> {
     const request = validateCapabilityRequest(value.method, value.payload)
     const signal = AbortSignal.any([inputSignal, this.controller.signal])
     this.check(signal)
@@ -336,25 +357,96 @@ export class WebHostCapabilities {
           validateCapabilityResult(request.method, result)
           return result as unknown as JsonValue
         }
+        case 'context.currentFolder': {
+          const result = this.currentFolderPath
+          validateCapabilityResult(request.method, result)
+          return result
+        }
+        case 'context.currentBrowserUrl': {
+          const result = this.currentBrowserUrlValue
+          validateCapabilityResult(request.method, result)
+          return result
+        }
         case 'files.select': {
           this.check(signal, 'system.file.select')
           if (!this.deps.effects.choosePaths) return fail('NOT_AVAILABLE')
           if (!this.deps.effects.hasForegroundGesture()) return fail('USER_CANCELLED')
-          const paths = await abortable(this.deps.effects.choosePaths(request.payload.kind, request.payload.multiple), signal)
-          this.check(signal, 'system.file.select'); validateCapabilityResult(request.method, paths); return paths
+          const payload = request.payload
+          const selected = payload.mode === 'save'
+            ? await abortable(this.deps.effects.choosePaths('file', false, {
+              mode: 'save',
+              ...(payload.defaultPath !== undefined ? { defaultPath: payload.defaultPath } : {}),
+              ...(payload.filters !== undefined ? { filters: payload.filters } : {}),
+              ...(payload.title !== undefined ? { title: payload.title } : {}),
+            }), signal)
+            : await abortable(this.deps.effects.choosePaths(payload.kind, payload.multiple, {
+              mode: 'open',
+              ...(payload.filters !== undefined ? { filters: payload.filters } : {}),
+              ...(payload.title !== undefined ? { title: payload.title } : {}),
+            }), signal)
+          this.check(signal, 'system.file.select')
+          validateCapabilityResult(request.method, selected)
+          return selected
         }
         case 'files.openPath': {
           this.check(signal, 'system.path.open')
           if (!this.deps.effects.openPath) return fail('NOT_AVAILABLE')
           if (!this.deps.effects.hasForegroundGesture()) return fail('USER_CANCELLED')
+          if (!isSafeLocalFilePath(request.payload.path)) return fail('INVALID_REQUEST')
           if (await this.deps.effects.openPath(request.payload.path)) return fail('NOT_AVAILABLE')
           this.check(signal, 'system.path.open'); return null
+        }
+        case 'files.showInFolder': {
+          this.check(signal, 'system.path.open')
+          if (!this.deps.effects.showItemInFolder) return fail('NOT_AVAILABLE')
+          if (!isSafeLocalFilePath(request.payload.path)) return fail('INVALID_REQUEST')
+          // 只读资源管理器定位（非破坏性），不要求前台手势
+          await abortable(Promise.resolve(this.deps.effects.showItemInFolder(request.payload.path)), signal)
+          this.check(signal, 'system.path.open'); return null
+        }
+        case 'files.trash': {
+          this.check(signal, 'system.file.trash')
+          if (!this.deps.effects.trashItem) return fail('NOT_AVAILABLE')
+          if (!this.deps.effects.hasForegroundGesture()) return fail('USER_CANCELLED')
+          if (!isSafeLocalFilePath(request.payload.path) || /^[a-z]:[\\/]*$/i.test(request.payload.path)) return fail('INVALID_REQUEST')
+          try {
+            await abortable(this.deps.effects.trashItem(request.payload.path), signal)
+          } catch (error) {
+            if (error instanceof BridgeWireError) throw error
+            return fail('INVALID_REQUEST')
+          }
+          this.check(signal, 'system.file.trash'); return null
+        }
+        case 'files.getIcon': {
+          this.check(signal, 'system.file.icon')
+          if (!this.deps.effects.getFileIcon) return fail('NOT_AVAILABLE')
+          if (!isSafeLocalFilePath(request.payload.path)) return fail('INVALID_REQUEST')
+          // 只读系统图标查询，不要求手势，按 60 次/分钟限流
+          this.rate('file.icon', 60)
+          const icon = await abortable(this.deps.effects.getFileIcon(request.payload.path), signal)
+          this.check(signal, 'system.file.icon')
+          const result = icon && typeof icon.dataUrl === 'string' && Buffer.byteLength(icon.dataUrl, 'utf8') <= 65536
+            ? { dataUrl: icon.dataUrl }
+            : null
+          validateCapabilityResult(request.method, result)
+          return result
+        }
+        case 'files.getKnownPath': {
+          this.check(signal, 'system.path.open')
+          if (typeof request.payload.name !== 'string' || !KNOWN_SYSTEM_PATH_NAMES.has(request.payload.name)) {
+            return fail('INVALID_REQUEST')
+          }
+          if (!this.deps.effects.getKnownPath) return fail('NOT_AVAILABLE')
+          const knownPath = await abortable(Promise.resolve(this.deps.effects.getKnownPath(request.payload.name)), signal)
+          this.check(signal, 'system.path.open')
+          validateCapabilityResult(request.method, knownPath)
+          return knownPath
         }
         case 'files.startDrag': {
           this.check(signal, 'system.file.drag')
           if (!this.deps.effects.startFileDrag) return fail('NOT_AVAILABLE')
           if (!this.deps.effects.hasForegroundGesture()) return fail('USER_CANCELLED')
-          if (!request.payload.files.every(isSafeLocalDragFilePath)) return fail('INVALID_REQUEST')
+          if (!request.payload.files.every(isSafeLocalFilePath)) return fail('INVALID_REQUEST')
           if (request.payload.icon !== undefined && !isSafeDragIconDataUrl(request.payload.icon)) return fail('INVALID_REQUEST')
           await abortable(this.deps.effects.startFileDrag(request.payload.files, request.payload.icon), signal)
           this.check(signal, 'system.file.drag'); return null
@@ -417,6 +509,7 @@ export class WebHostCapabilities {
             platform: info.platform,
             arch: info.arch,
             supportedCapabilities: [...info.supportedCapabilities],
+            isDarkColors: info.isDarkColors,
           }
           validateCapabilityResult(request.method, result)
           return result
@@ -462,6 +555,18 @@ export class WebHostCapabilities {
           validateCapabilityResult(request.method, result)
           return result
         }
+        case 'storage.secrets.get': case 'storage.secrets.set': case 'storage.secrets.delete': case 'storage.secrets.list': {
+          this.check(signal, 'plugin.storage.secrets'); this.rate('storage', 60)
+          const id = this.deps.authority.snapshot.manifest.id
+          let result: unknown = null
+          const mayCommit = () => !signal.aborted && this.deps.isRuntimeCurrent() && this.deps.authority.isCurrent('plugin.storage.secrets')
+          if (request.method === 'storage.secrets.list') result = await abortable(this.deps.store.listSecrets(id), signal)
+          else if (request.method === 'storage.secrets.get') result = await abortable(this.deps.store.getSecret(id, request.payload.key), signal)
+          else if (request.method === 'storage.secrets.set') await abortable(this.deps.store.setSecret(id, request.payload.key, request.payload.value, mayCommit), signal)
+          else if (request.method === 'storage.secrets.delete') await abortable(this.deps.store.deleteSecret(id, request.payload.key, mayCommit), signal)
+          this.check(signal, 'plugin.storage.secrets'); validateCapabilityResult(request.method, result)
+          return result === null ? null : result as JsonValue
+        }
         case 'storage.get': case 'storage.set': case 'storage.delete': case 'storage.list':
         case 'storage.files.list': case 'storage.files.read': case 'storage.files.write': case 'storage.files.delete':
         case 'storage.backup.export': case 'storage.backup.import': {
@@ -498,6 +603,52 @@ export class WebHostCapabilities {
           if (request.method === 'config.get') result = await abortable(this.deps.store.configuration.get(manifest), signal)
           else await abortable(this.deps.store.configuration.set(manifest, request.payload.key, request.payload.value, mayCommit), signal)
           this.check(signal, cap); validateCapabilityResult(request.method, result); return result
+        }
+        case 'ai.models': {
+          this.check(signal, 'sharedAI.complete')
+          if (!this.deps.effects.listAIModels) return fail('NOT_AVAILABLE')
+          const models = await abortable(this.deps.effects.listAIModels(), signal)
+          this.check(signal, 'sharedAI.complete')
+          validateCapabilityResult(request.method, models)
+          return models as unknown as JsonValue
+        }
+        case 'ai.stream': {
+          this.check(signal, 'sharedAI.complete')
+          if (this.aiBusy) fail('LIMIT_EXCEEDED')
+          if (!this.deps.effects.hasForegroundGesture()) return fail('USER_CANCELLED')
+          if (!this.deps.effects.streamAI) return fail('NOT_AVAILABLE')
+          this.rate('ai', 15); this.aiBusy = true
+          const streamController = new AbortController()
+          let timedOut = false
+          const onOuterAbort = () => streamController.abort()
+          signal.addEventListener('abort', onOuterAbort, { once: true })
+          const streamTimer = setTimeout(() => {
+            timedOut = true
+            streamController.abort()
+          }, 120_000)
+          streamTimer.unref?.()
+          try {
+            if (!await abortable(this.deps.effects.isAIConfigured(), streamController.signal)) fail('NOT_AVAILABLE')
+            this.check(streamController.signal, 'sharedAI.complete')
+            const response = await abortable(
+              this.deps.effects.streamAI(request.payload.prompt, streamController.signal, chunk => {
+                if (streamController.signal.aborted) return
+                streamSink?.({ streamId: request.payload.streamId, ...chunk })
+              }),
+              streamController.signal,
+            )
+            this.check(streamController.signal, 'sharedAI.complete')
+            const result = { text: response.text }
+            validateCapabilityResult(request.method, result)
+            return result
+          } catch (error) {
+            if (timedOut) return fail('TIMEOUT')
+            throw error
+          } finally {
+            clearTimeout(streamTimer)
+            signal.removeEventListener('abort', onOuterAbort)
+            this.aiBusy = false
+          }
         }
         case 'ai.complete': {
           this.check(signal, 'sharedAI.complete')

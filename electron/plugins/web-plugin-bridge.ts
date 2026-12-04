@@ -108,7 +108,7 @@ export class WebPluginBridge {
     }
     if (this.pending.size >= 16) { this.reply(id, 'LIMIT_EXCEEDED'); return }
     const controller = new AbortController()
-    const timeout = capability?.method === 'files.select' || capability?.method === 'tasks.request' ? Infinity : capability?.method === 'ai.complete' ? 60_000 : 30_000
+    const timeout = capability?.method === 'files.select' || capability?.method === 'tasks.request' ? Infinity : capability?.method === 'ai.stream' ? 120_000 : capability?.method === 'ai.complete' ? 60_000 : 30_000
     const entry: Pending = { event, controller, deadline: this.now() + timeout,
       timer: Number.isFinite(timeout) ? setTimeout(() => this.finish(id, entry, 'TIMEOUT'), timeout) : undefined }
     this.pending.set(id, entry)
@@ -199,9 +199,11 @@ export class WebPluginBridge {
   publishEvent(event: 'window.message', payload: { from: string; data: import('webtools-plugin-sdk/internal/web/protocol.mjs').JsonValue }): void
   publishEvent(event: 'window.closed', payload: { id: string }): void
   publishEvent(event: 'clipboard.changed', payload: import('webtools-plugin-sdk/internal/web/protocol.mjs').ClipboardHistoryEntry): void
-  publishEvent(event: 'tasks.trigger' | 'subInput.change' | 'search.result-selected' | 'context.changed' | 'lifecycle.changed' | 'window.message' | 'window.closed' | 'clipboard.changed', payload: import('webtools-plugin-sdk/internal/web/protocol.mjs').ScheduledTrigger | import('webtools-plugin-sdk/internal/web/protocol.mjs').PluginLifecycleEvent | import('webtools-plugin-sdk/internal/web/protocol.mjs').ClipboardHistoryEntry | { value: string; revision: number } | { id: string; query: string; revision: number; item: { id: string; title: string; description: string; icon: string } } | { from: string; data: import('webtools-plugin-sdk/internal/web/protocol.mjs').JsonValue } | { id: string } | null): void {
+  publishEvent(event: 'ai.stream', payload: import('webtools-plugin-sdk/internal/web/protocol.mjs').AIStreamChunkEvent): void
+  publishEvent(event: 'tasks.trigger' | 'subInput.change' | 'search.result-selected' | 'context.changed' | 'lifecycle.changed' | 'window.message' | 'window.closed' | 'clipboard.changed' | 'ai.stream', payload: import('webtools-plugin-sdk/internal/web/protocol.mjs').ScheduledTrigger | import('webtools-plugin-sdk/internal/web/protocol.mjs').PluginLifecycleEvent | import('webtools-plugin-sdk/internal/web/protocol.mjs').ClipboardHistoryEntry | import('webtools-plugin-sdk/internal/web/protocol.mjs').AIStreamChunkEvent | { value: string; revision: number } | { id: string; query: string; revision: number; item: { id: string; title: string; description: string; icon: string } } | { from: string; data: import('webtools-plugin-sdk/internal/web/protocol.mjs').JsonValue } | { id: string } | null): void {
     if (event === 'tasks.trigger') { this.send({ type: 'event', protocolMajor: BRIDGE_MAJOR, event, payload: payload as import('webtools-plugin-sdk/internal/web/protocol.mjs').ScheduledTrigger }); return }
     if (event === 'clipboard.changed') { this.send({ type: 'event', protocolMajor: BRIDGE_MAJOR, event, payload: payload as import('webtools-plugin-sdk/internal/web/protocol.mjs').ClipboardHistoryEntry }); return }
+    if (event === 'ai.stream') { this.send({ type: 'event', protocolMajor: BRIDGE_MAJOR, event, payload: payload as import('webtools-plugin-sdk/internal/web/protocol.mjs').AIStreamChunkEvent }); return }
     if (event === 'window.message') { this.send({ type: 'event', protocolMajor: BRIDGE_MAJOR, event, payload: payload as { from: string; data: import('webtools-plugin-sdk/internal/web/protocol.mjs').JsonValue } }); return }
     if (event === 'window.closed') { this.send({ type: 'event', protocolMajor: BRIDGE_MAJOR, event, payload: payload as { id: string } }); return }
     if (event === 'lifecycle.changed') { this.send({ type: 'event', protocolMajor: BRIDGE_MAJOR, event, payload: payload as import('webtools-plugin-sdk/internal/web/protocol.mjs').PluginLifecycleEvent }); return }

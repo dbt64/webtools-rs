@@ -840,3 +840,47 @@ test('clipboard.subscribe rolls back subscription when aborted mid-flight (A4/I3
   await waitUntil(() => trace.some(item => item[0] === 'unsub'))
   assert.equal(subs.size, 0)
 })
+
+test('performCloseRuntime aborts in-flight ai.stream HTTP signal immediately on window close (#7)', async t => {
+  const { PluginManager } = await import('./plugin-manager.ts')
+  const { encodeMessage } = await import('webtools-plugin-sdk/internal/web/protocol.mjs')
+  const { mkdtemp, rm } = await import('node:fs/promises'); const { tmpdir } = await import('node:os')
+  const root = await mkdtemp(join(tmpdir(), 'webtools-ai-stream-close-')); t.after(() => rm(root, { recursive: true, force: true }))
+  const manager = new PluginManager({ userData: root, hostVersion: '0.1.0', confirm: async () => true, externalOpen: async () => {}, clipboardWrite: () => {},
+    ai: { complete: async () => ({ text: '' }), getDefaultProviderInfo: async () => ({ providerName: 'test', model: 'test' }) } })
+  await manager.initialize(); t.after(() => manager.close())
+  const manifest = runtimeV3Manifest({ requestedCapabilities: ['sharedAI.complete'], features: [{ ...runtimeV3Manifest().features[0], requiredCapabilities: ['sharedAI.complete'] }] })
+  await manager.install(runtimeV3Package(manifest), manager.session)
+  await manager.setEnabled(manifest.id, true, manager.session)
+
+  let streamSignal
+  const h = harness(true, true, undefined, () => ({
+    store: manager.store,
+    effects: {
+      confirm: async () => true,
+      hasForegroundGesture: () => true,
+      isAIConfigured: async () => true,
+      completeAI: async () => ({ text: '' }),
+      streamAI: (_prompt, signal) => {
+        streamSignal = signal
+        return new Promise(() => {})
+      },
+      clipboardWrite() {},
+    },
+  }))
+  t.after(() => h.runtime.close())
+  const ticket = await manager.authorizeWebFeature({ pluginId: manifest.id, featureId: 'hello' }, null, a => h.runtime.openAuthority(a).then(() => {}))
+  await ticket.completion
+
+  const view = h.views[0]
+  view.getBounds = () => ({ x: 0, y: 0, width: 360, height: 585 })
+  const contents = view.webContents
+  contents.emit('before-mouse-event', {}, { type: 'mouseDown', x: 10, y: 10 })
+  h.ipcMain.emit(PLUGIN_BRIDGE_CLIENT_ROUTE, { sender: contents, senderFrame: contents.mainFrame }, encodeMessage({ type: 'request', protocolMajor: 1, requestId: '1', method: 'ai.stream', payload: { prompt: 'stream forever', streamId: 's-close' } }, 'client'))
+  await waitUntil(() => Boolean(streamSignal))
+  assert.equal(streamSignal.aborted, false)
+
+  // 关闭窗口触发 performCloseRuntime，必须在途立即 abort
+  await h.runtime.close()
+  assert.equal(streamSignal.aborted, true)
+})

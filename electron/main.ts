@@ -1224,6 +1224,7 @@ app.whenReady().then(async () => {
       platform: process.platform,
       arch: process.arch,
       supportedCapabilities: [...V3_CAPABILITIES],
+      isDarkColors: pluginTheme ? pluginTheme.current.scheme === 'dark' : nativeTheme.shouldUseDarkColors,
     }),
     hideWindow: async target => {
       if (target && !target.isDestroyed()) target.hide()

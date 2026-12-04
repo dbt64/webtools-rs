@@ -133,7 +133,20 @@ pub fn is_valid_active_window(value: &Value) -> bool {
     let Some(object) = value.as_object() else {
         return false;
     };
-    if object.len() != 5 {
+    if object.len() < 5
+        || object.keys().any(|k| {
+            !matches!(
+                k.as_str(),
+                "processName"
+                    | "className"
+                    | "title"
+                    | "pid"
+                    | "rect"
+                    | "currentFolder"
+                    | "currentBrowserUrl"
+            )
+        })
+    {
         return false;
     }
     let Some(process_name) = object.get("processName").and_then(Value::as_str) else {
@@ -151,6 +164,26 @@ pub fn is_valid_active_window(value: &Value) -> bool {
     let Some(rect) = object.get("rect").and_then(Value::as_object) else {
         return false;
     };
+    if let Some(folder) = object.get("currentFolder") {
+        let Some(s) = folder.as_str() else {
+            return false;
+        };
+        if s.chars().count() > 1024 || s.chars().any(|c| c < ' ') {
+            return false;
+        }
+    }
+    if let Some(url) = object.get("currentBrowserUrl") {
+        let Some(s) = url.as_str() else {
+            return false;
+        };
+        if s.chars().count() > 2048
+            || s.chars().any(|c| c < ' ')
+            || s.contains('?')
+            || s.contains('#')
+        {
+            return false;
+        }
+    }
     if process_name.chars().count() > 128
         || class_name.chars().count() > 128
         || title.chars().count() > 512

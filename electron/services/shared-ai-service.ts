@@ -9,7 +9,7 @@ interface SharedAISettingsStore {
   snapshot(): { settings: { sharedAI: SharedAISettings } }
 }
 
-type CompletionAdapter = Pick<OpenAICompatibleAdapter | AnthropicMessagesAdapter, 'complete'>
+type CompletionAdapter = Pick<OpenAICompatibleAdapter | AnthropicMessagesAdapter, 'complete'> & Partial<Pick<OpenAICompatibleAdapter, 'completeStream'>>
 
 export interface AIProviderInfo {
   providerId: AIProviderId
@@ -111,6 +111,56 @@ export class SharedAIService {
     const request: AICompletionRequest = { endpoint, apiKey, model, messages, signal, maxOutputTokens, ...(onOutputTokens ? { onOutputTokens } : {}) }
     const adapter = descriptor.protocol === 'anthropic-messages' ? this.anthropicAdapter : this.openAICompatibleAdapter
     const text = await adapter.complete(request)
+    return { text, providerId, providerName: descriptor.name, model }
+  }
+
+  /** 返回当前已配置模型的脱敏列表（不含 API Key 与端点 URL）。 */
+  async listModels(): Promise<Array<{ id: string; providerId: string; providerName: string; configured: boolean }>> {
+    const settings = this.dataStore.snapshot().settings.sharedAI
+    const result: Array<{ id: string; providerId: string; providerName: string; configured: boolean }> = []
+    for (const descriptor of getAIProviderDescriptors()) {
+      const info = await this.getProviderInfo(descriptor.id)
+      if (!info.model) continue
+      result.push({
+        id: info.model,
+        providerId: info.providerId,
+        providerName: info.providerName,
+        configured: info.configured && settings.defaultProviderId === descriptor.id || info.configured,
+      })
+    }
+    return result
+  }
+
+  /** 流式补全（支持 OpenAI SSE；Anthropic 适配器降级为单次补全后输出 delta+done）。 */
+  async completeStream(messages: AIMessage[], signal: AbortSignal,
+    onChunk: (chunk: { delta?: string; done?: boolean }) => void, maxOutputTokens = 2048): Promise<SharedAICompletion> {
+    if (!Array.isArray(messages) || messages.length === 0 || messages.length > 100
+      || messages.some((message) => !message || !['system', 'user', 'assistant'].includes(message.role) || typeof message.content !== 'string' || message.content.length > 50_000)) {
+      throw new ServiceError('INVALID_AI_REQUEST', 'AI 请求内容无效。')
+    }
+    const settings = this.dataStore.snapshot().settings.sharedAI
+    const providerId = settings.defaultProviderId
+    const descriptor = getAIProviderDescriptor(providerId)
+    const config = settings.providers[providerId]
+    const model = this.resolveModel(providerId, descriptor.defaultModel, config)
+    if (!model) throw new ServiceError('AI_NOT_CONFIGURED', '请在设置的 AI 区域填写模型名称。')
+    const apiKey = await this.credentials.get(providerId)
+    if (!apiKey) throw new ServiceError('AI_NOT_CONFIGURED', `请在设置中保存 ${descriptor.name} API Key。`)
+    if (isCredentialLikeAIValue(model) || model === apiKey) throw new ServiceError('AI_CONFIGURATION_INVALID', '模型 ID 中不能填写 API Key，请重新配置模型和凭据。')
+
+    let endpoint: URL
+    try { endpoint = resolveAIProviderEndpoint(providerId, config) }
+    catch (error) { throw new ServiceError('AI_CONFIGURATION_INVALID', error instanceof Error ? error.message : 'AI 服务配置无效。') }
+
+    const request: AICompletionRequest = { endpoint, apiKey, model, messages, signal, maxOutputTokens }
+    const adapter = descriptor.protocol === 'anthropic-messages' ? this.anthropicAdapter : this.openAICompatibleAdapter
+    if (typeof adapter.completeStream === 'function') {
+      const text = await adapter.completeStream(request, onChunk)
+      return { text, providerId, providerName: descriptor.name, model }
+    }
+    const text = await adapter.complete(request)
+    onChunk({ delta: text })
+    onChunk({ done: true })
     return { text, providerId, providerName: descriptor.name, model }
   }
 

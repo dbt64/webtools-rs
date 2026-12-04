@@ -2,12 +2,13 @@ import type { CapabilityV2 } from 'webtools-plugin-sdk/internal/runtime/manifest
 import { isValidatedPluginRuntimeSnapshot, type ValidatedPluginRuntimeSnapshot } from './package-validator.ts'
 
 const authorities = new WeakSet<object>()
-export type WebCapability = CapabilityV2 | 'plugin.window.manage' | 'plugin.navigation' | 'clipboard.current.read' | 'clipboard.history.read' | 'system.file.select' | 'system.file.drag' | 'system.path.open' | 'system.notification' | 'system.input.paste' | 'system.input.simulate' | 'system.screen.capture' | 'plugin.tasks' | 'system.browser.automation' | 'system.media.image' | 'system.media.transcode'
-export const IMPLEMENTED_WEB_CAPABILITIES: readonly WebCapability[] = ['plugin.storage.read', 'plugin.storage.write', 'sharedAI.complete', 'clipboard.write', 'clipboard.read', 'plugin.config.read', 'plugin.config.write', 'external.open', 'plugin.window.manage', 'plugin.navigation', 'clipboard.current.read', 'clipboard.history.read', 'system.file.select', 'system.file.drag', 'system.path.open', 'system.notification', 'system.input.paste', 'system.input.simulate', 'system.screen.capture', 'plugin.tasks', 'system.browser.automation', 'system.media.image', 'system.media.transcode']
+export type WebCapability = CapabilityV2 | 'plugin.storage.secrets' | 'plugin.window.manage' | 'plugin.navigation' | 'clipboard.current.read' | 'clipboard.history.read' | 'system.file.select' | 'system.file.drag' | 'system.path.open' | 'system.file.trash' | 'system.file.icon' | 'system.notification' | 'system.input.paste' | 'system.input.simulate' | 'system.screen.capture' | 'plugin.tasks' | 'system.browser.automation' | 'system.media.image' | 'system.media.transcode'
+export const IMPLEMENTED_WEB_CAPABILITIES: readonly WebCapability[] = ['plugin.storage.read', 'plugin.storage.write', 'plugin.storage.secrets', 'sharedAI.complete', 'clipboard.write', 'clipboard.read', 'plugin.config.read', 'plugin.config.write', 'external.open', 'plugin.window.manage', 'plugin.navigation', 'clipboard.current.read', 'clipboard.history.read', 'system.file.select', 'system.file.drag', 'system.path.open', 'system.file.trash', 'system.file.icon', 'system.notification', 'system.input.paste', 'system.input.simulate', 'system.screen.capture', 'plugin.tasks', 'system.browser.automation', 'system.media.image', 'system.media.transcode']
 /** An implemented method is usable only if this validated package defines its inputs. */
 export function isWebCapabilityImplemented(capability: WebCapability, manifest: { manifestVersion: number; configuration?: unknown }): boolean {
   return IMPLEMENTED_WEB_CAPABILITIES.includes(capability)
     && (capability !== 'external.open' || manifest.manifestVersion === 3)
+    && (capability !== 'plugin.storage.secrets' || manifest.manifestVersion === 3)
     && (capability !== 'plugin.window.manage' || manifest.manifestVersion === 3)
     && (capability !== 'plugin.navigation' || manifest.manifestVersion === 3)
     && (capability !== 'clipboard.current.read' || manifest.manifestVersion === 3)

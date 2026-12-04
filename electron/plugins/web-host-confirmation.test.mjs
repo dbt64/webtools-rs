@@ -22,7 +22,8 @@ test('production Host confirmation passes the same abort signal into Electron Me
   } }
   const pluginRuntimeSession = { withHostDialog: (_window, openDialog) => openDialog() }
   const createHost = runInNewContext(`${source}\ncreateElectronPluginHost`, { PluginManager, completeSharedAIForWeb, formatPluginConsentDetail,
-    fail, LIMITS, join, extname, dialog, pluginRuntimeSession, clipboard: { writeText: () => {} }, shell: {}, nativeImage: {},
+    fail, LIMITS, join, extname, app: {}, dialog, pluginRuntimeSession, clipboard: { writeText: () => {} }, shell: {}, nativeImage: {},
+    electronCipher: { isAvailable: async () => true, encrypt: async v => v, decrypt: async v => v },
     createPluginWorkflowEffects: () => ({}), readClipboardImage: () => null, transcodeMedia: async () => null })
   const window = { isDestroyed: () => false, webContents: { isDestroyed: () => false } }
   const host = createHost({ userData: root, hostVersion: '0.1.0', sharedAI: {}, dataStore: {}, getWindow: () => window })
@@ -38,8 +39,9 @@ test('clipboard files pipe propagates CLIPBOARD_ERROR instead of silently fallin
   const source = stripTypeScriptTypes((await readFile(new URL('./electron-plugin-host.ts', import.meta.url), 'utf8'))
     .replace(/^import .*\r?\n/gm, '').replace('export function createElectronPluginHost', 'function createElectronPluginHost'))
   const createHost = runInNewContext(`${source}\ncreateElectronPluginHost`, { PluginManager, completeSharedAIForWeb, formatPluginConsentDetail,
-    fail, LIMITS, join, extname, dialog: { showMessageBox: async () => ({ response: 1 }) }, pluginRuntimeSession: { withHostDialog: (_w, fn) => fn() },
+    fail, LIMITS, join, extname, app: {}, dialog: { showMessageBox: async () => ({ response: 1 }) }, pluginRuntimeSession: { withHostDialog: (_w, fn) => fn() },
     clipboard: { writeText: () => {} }, shell: {}, nativeImage: {},
+    electronCipher: { isAvailable: async () => true, encrypt: async v => v, decrypt: async v => v },
     createPluginWorkflowEffects: () => ({}), readClipboardImage: () => null, transcodeMedia: async () => null })
   const host = createHost({
     userData: root, hostVersion: '0.1.0', sharedAI: {}, dataStore: {}, getWindow: () => null,
@@ -64,8 +66,9 @@ test('startFileDrag rejects UNC, device paths, malformed DATA icon and guards de
     createFromPath: () => { createFromPathCalled++; return { isEmpty: () => false } },
   }
   const createHost = runInNewContext(`${source}\ncreateElectronPluginHost`, { PluginManager, completeSharedAIForWeb, formatPluginConsentDetail,
-    fail, LIMITS, join, extname, lstat, dialog: { showMessageBox: async () => ({ response: 1 }) }, pluginRuntimeSession: { withHostDialog: (_w, fn) => fn() },
+    fail, LIMITS, join, extname, lstat, app: {}, dialog: { showMessageBox: async () => ({ response: 1 }) }, pluginRuntimeSession: { withHostDialog: (_w, fn) => fn() },
     clipboard: { writeText: () => {} }, shell: {}, nativeImage: nativeImageStub,
+    electronCipher: { isAvailable: async () => true, encrypt: async v => v, decrypt: async v => v },
     createPluginWorkflowEffects: () => ({}), readClipboardImage: () => null, transcodeMedia: async () => null })
   let destroyed = false
   const fakeContents = { isDestroyed: () => destroyed, startDrag: () => { startDragCalls++ } }
@@ -90,4 +93,27 @@ test('startFileDrag rejects UNC, device paths, malformed DATA icon and guards de
   const raceContents = { isDestroyed: () => (++checkCount) > 1, startDrag: () => { startDragCalls++ } }
   await assert.rejects(() => effects.startFileDrag([localFile], undefined, raceContents), e => e.code === 'NOT_AVAILABLE')
   assert.equal(startDragCalls, 1)
+})
+
+test('electron-plugin-host getKnownPath defensively rejects internal Electron path names (#6)', async t => {
+  const root = await mkdtemp(join(tmpdir(), 'webtools-known-path-')); t.after(() => rm(root, { recursive: true, force: true }))
+  const source = stripTypeScriptTypes((await readFile(new URL('./electron-plugin-host.ts', import.meta.url), 'utf8'))
+    .replace(/^import .*\r?\n/gm, '').replace('export function createElectronPluginHost', 'function createElectronPluginHost'))
+  const called = []
+  const createHost = runInNewContext(`${source}\ncreateElectronPluginHost`, { PluginManager, completeSharedAIForWeb, formatPluginConsentDetail,
+    fail, LIMITS, join, extname, app: { getPath: name => { called.push(name); return `C:\\Mock\\${name}` } },
+    dialog: { showMessageBox: async () => ({ response: 1 }) }, pluginRuntimeSession: { withHostDialog: (_w, fn) => fn() },
+    clipboard: { writeText: () => {} }, shell: {}, nativeImage: {},
+    electronCipher: { isAvailable: async () => true, encrypt: async v => v, decrypt: async v => v },
+    createPluginWorkflowEffects: () => ({}), readClipboardImage: () => null, transcodeMedia: async () => null })
+  const host = createHost({ userData: root, hostVersion: '0.1.0', sharedAI: {}, dataStore: {}, getWindow: () => null })
+  t.after(() => host.manager.close())
+
+  for (const name of ['desktop', 'downloads', 'documents', 'pictures', 'music', 'videos', 'temp']) {
+    assert.equal(host.webEffects.getKnownPath(name), `C:\\Mock\\${name}`)
+  }
+  for (const bad of ['userData', 'appData', 'exe', 'home', 'logs']) {
+    assert.throws(() => host.webEffects.getKnownPath(bad), e => e.code === 'INVALID_REQUEST')
+  }
+  assert.deepEqual(called, ['desktop', 'downloads', 'documents', 'pictures', 'music', 'videos', 'temp'])
 })

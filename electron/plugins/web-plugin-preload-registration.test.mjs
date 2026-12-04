@@ -30,3 +30,14 @@ test('Web preload exposes the bridge and releases its page lifecycle listener on
   assert.equal(portUnsubscribed, true)
   assert.equal(removedListener, pageHide)
 })
+
+test('Web preload parses --webtools-plugin-external into capabilityNamespaces (#1)', () => {
+  let exposed
+  const contextBridge = { exposeInMainWorld: (key, api) => { exposed = { key, api } } }
+  const port = { send() {}, listen: () => () => {} }
+  const page = { addEventListener() {}, removeEventListener() {} }
+
+  registerWebPluginPreload(contextBridge, port, page, ['--webtools-plugin-files', '--webtools-plugin-external'])
+  assert.equal(exposed.key, '__webtoolsPluginBridge')
+  assert.deepEqual(exposed.api.capabilityNamespaces, ['files', 'external'])
+})

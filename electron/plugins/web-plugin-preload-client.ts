@@ -6,7 +6,7 @@ interface Port { send(raw: string): void; listen(listener: (raw: unknown) => voi
 const failure = (code: BridgeErrorCode): Outcome & { ok: false } => ({ ok: false, error: { code, retryable: false } })
 
 /** Trusted preload owns IDs. The exposed cancel closure captures its ID privately. */
-export function createPluginPreloadFacade(port: Port, capabilityNamespaces: readonly ('ai' | 'clipboard' | 'windows' | 'files' | 'system')[] = [], windowId = 'main') {
+export function createPluginPreloadFacade(port: Port, capabilityNamespaces: readonly ('ai' | 'clipboard' | 'windows' | 'files' | 'system' | 'external')[] = [], windowId = 'main') {
   let nextId = 1
   let accepted = false
   let closed = false
@@ -54,7 +54,7 @@ export function createPluginPreloadFacade(port: Port, capabilityNamespaces: read
     } catch { dispose('INTERNAL_ERROR') }
   })
   const facade = Object.freeze({
-    capabilityNamespaces: Object.freeze([...new Set(capabilityNamespaces.filter(name => name === 'ai' || name === 'clipboard' || name === 'windows' || name === 'files' || name === 'system'))]),
+    capabilityNamespaces: Object.freeze([...new Set(capabilityNamespaces.filter(name => name === 'ai' || name === 'clipboard' || name === 'windows' || name === 'files' || name === 'system' || name === 'external'))]),
     windowId,
     getReady: () => ready,
     onClose: (listener: () => void) => {
@@ -64,7 +64,7 @@ export function createPluginPreloadFacade(port: Port, capabilityNamespaces: read
       return () => { listeners.delete(listener) }
     },
     onEvent: (event: string, listener: (payload: unknown) => void) => {
-      if (typeof listener !== 'function' || !['tasks.trigger', 'subInput.change', 'search.result-selected', 'context.changed', 'lifecycle.changed', 'window.message', 'window.closed', 'clipboard.changed'].includes(event)) throw new TypeError('Invalid plugin event listener')
+      if (typeof listener !== 'function' || !['tasks.trigger', 'subInput.change', 'search.result-selected', 'context.changed', 'lifecycle.changed', 'window.message', 'window.closed', 'clipboard.changed', 'ai.stream'].includes(event)) throw new TypeError('Invalid plugin event listener')
       if (closed) return () => {}
       const subscriptions = eventListeners.get(event) ?? new Set()
       if (subscriptions.size >= 8) throw new Error('Search event listener limit reached')
@@ -95,7 +95,7 @@ export function createPluginPreloadFacade(port: Port, capabilityNamespaces: read
       const deadline = method === 'files.select' || method === 'tasks.request' ? undefined : setTimeout(() => {
         if (!finish(id, failure('TIMEOUT'))) return
         try { port.send(encodeMessage({ type: 'cancel', protocolMajor: BRIDGE_MAJOR, requestId: id }, 'client')) } catch {}
-      }, method === 'system.mediaTranscode' ? 180_000 : method === 'ai.complete' ? 60_000 : 30_000)
+      }, method === 'system.mediaTranscode' ? 180_000 : method === 'ai.stream' ? 120_000 : method === 'ai.complete' ? 60_000 : 30_000)
       pending.set(id, { resolve, timer: deadline })
       try { port.send(raw) } catch { finish(id, failure('INTERNAL_ERROR')) }
       return Object.freeze({ response, cancel })

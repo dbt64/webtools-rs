@@ -124,11 +124,20 @@ test('desktop file selection and opening use the plugin capability and user gest
   const background = await setup(t, { choosePaths: async () => ['D:\\example.txt'], hasForegroundGesture: () => false }, ['system.file.select'])
   await assert.rejects(() => background.call('files.select', { kind: 'file', multiple: false }), e => e.code === 'USER_CANCELLED')
 })
-async function setup(t, overrides = {}, capabilities = caps) {
+async function setup(t, overrides = {}, capabilities = caps, pluginId) {
   const root = await mkdtemp(join(tmpdir(), 'webtools-capability-')); t.after(() => rm(root, { recursive: true, force: true }))
-  const base = runtimeV3Manifest(); const m = runtimeV3Manifest({ requestedCapabilities: capabilities,
+  const base = runtimeV3Manifest(); const m = runtimeV3Manifest({ ...(pluginId ? { id: pluginId } : {}), requestedCapabilities: capabilities,
     features: [{ ...base.features[0], requiredCapabilities: capabilities, acceptedContexts: [{ type: 'text', sources: ['launcher-input'] }] }] })
-  const manager = new PluginManager({ userData: root, hostVersion: '0.1.0', confirm: async () => true,
+  const testSecretCipher = {
+    isAvailable: async () => true,
+    encrypt: async value => Buffer.from(`enc:${value}`, 'utf8').toString('base64'),
+    decrypt: async value => {
+      const decoded = Buffer.from(value, 'base64').toString('utf8')
+      if (!decoded.startsWith('enc:')) throw new Error('corrupt')
+      return decoded.slice(4)
+    },
+  }
+  const manager = new PluginManager({ userData: root, hostVersion: '0.1.0', secretCipher: testSecretCipher, confirm: async () => true,
     externalOpen: async () => {}, clipboardWrite: () => {}, ai: { complete: async () => ({ text: 'unused' }), getDefaultProviderInfo: async () => ({ providerName: 'test', model: 'test' }) } })
   await manager.initialize(); t.after(() => manager.close())
   await manager.install(runtimeV3Package(m), manager.session); await manager.setEnabled(m.id, true, manager.session)
@@ -354,7 +363,7 @@ test('Phase 2 capabilities enforce single-purpose permissions, foreground gestur
     getCursorPoint: async () => ({ x: 100, y: 200 }),
     getPixelColor: async (x, y) => ({ hex: '#FF00AA', r: 255, g: 0, b: 170, x, y }),
     startFileDrag: async (files, icon) => { calls.push(['drag', files, icon]) },
-    getHostInfo: () => ({ appName: 'WebTools', appVersion: '0.1.0', protocolMajor: 1, platform: 'win32', arch: 'x64', supportedCapabilities: ['system.input.simulate', 'system.file.drag', 'plugin.navigation'] }),
+    getHostInfo: () => ({ appName: 'WebTools', appVersion: '0.1.0', protocolMajor: 1, platform: 'win32', arch: 'x64', supportedCapabilities: ['system.input.simulate', 'system.file.drag', 'plugin.navigation'], isDarkColors: false }),
     hideCurrentWindow: async () => { calls.push(['hide']) },
     returnToLauncher: async () => { calls.push(['launcher']) },
     redirectFeature: async input => { calls.push(['redirect', input.pluginId, input.featureId]) },
@@ -384,7 +393,7 @@ test('Phase 2 capabilities enforce single-purpose permissions, foreground gestur
     startFileDrag: async () => {},
     redirectFeature: async () => {},
     getCursorPoint: async () => ({ x: 1, y: 2 }),
-    getHostInfo: () => ({ appName: 'WebTools', appVersion: '0.1.0', protocolMajor: 1, platform: 'win32', arch: 'x64', supportedCapabilities: [] }),
+    getHostInfo: () => ({ appName: 'WebTools', appVersion: '0.1.0', protocolMajor: 1, platform: 'win32', arch: 'x64', supportedCapabilities: [], isDarkColors: false }),
   }, ['system.path.open', 'plugin.window.manage', 'system.screen.capture'])
   await assert.rejects(() => wrongPerm.call('files.startDrag', { files: ['D:\\demo.txt'] }), e => e.code === 'PERMISSION_DENIED')
   await assert.rejects(() => wrongPerm.call('host.redirect', { pluginId: 'dev.webtools.ocr', featureId: 'scan' }), e => e.code === 'PERMISSION_DENIED')
@@ -533,7 +542,7 @@ test('host.redirect enforces redirectDepth >= 1 with REDIRECT_DEPTH_EXCEEDED and
         clipboardWrite: () => {},
         externalOpen: async () => assert.fail('redirected command must not receive foreground gesture'),
         redirectFeature: async () => assert.fail('redirected command must not chain redirect'),
-        getHostInfo: () => ({ appName: 'WebTools', appVersion: '0.1.0', protocolMajor: 1, platform: 'win32', arch: 'x64', supportedCapabilities: [] }),
+        getHostInfo: () => ({ appName: 'WebTools', appVersion: '0.1.0', protocolMajor: 1, platform: 'win32', arch: 'x64', supportedCapabilities: [], isDarkColors: false }),
       },
     }),
     diagnostics: new PluginRuntimeDiagnostics([]),
@@ -598,4 +607,293 @@ test('resolveRedirectTextContext selects target acceptedContexts source and reje
     () => resolveRedirectTextContext([{ type: 'none', sources: [] }], 'hello'),
     e => e.code === 'CONTEXT_NOT_ACCEPTED',
   )
+})
+
+test('files.select supports open and save modes, returns null on save cancel, and enforces foreground gesture (#2)', async t => {
+  const received = []
+  let cancelSave = false
+  const env = await setup(t, {
+    hasForegroundGesture: () => true,
+    choosePaths: async (kind, multiple, options) => {
+      received.push({ kind, multiple, options })
+      if (options?.mode === 'save') return cancelSave ? null : 'D:\\exports\\note.json'
+      return ['D:\\imports\\a.txt']
+    },
+  }, ['system.file.select'])
+
+  assert.deepEqual(
+    await env.call('files.select', { mode: 'open', kind: 'file', multiple: true, title: 'Open Files', filters: [{ name: 'Text', extensions: ['txt'] }] }),
+    ['D:\\imports\\a.txt'],
+  )
+  assert.equal(
+    await env.call('files.select', { mode: 'save', defaultPath: 'note.json', title: 'Save Note', filters: [{ name: 'JSON', extensions: ['json'] }] }),
+    'D:\\exports\\note.json',
+  )
+  cancelSave = true
+  assert.equal(await env.call('files.select', { mode: 'save' }), null)
+  assert.equal(received.length, 3)
+  assert.equal(received[0].options.mode, 'open')
+  assert.equal(received[1].options.mode, 'save')
+  assert.equal(received[1].options.defaultPath, 'note.json')
+
+  const bg = await setup(t, {
+    hasForegroundGesture: () => false,
+    choosePaths: async () => 'D:\\exports\\blocked.json',
+  }, ['system.file.select'])
+  await assert.rejects(() => bg.call('files.select', { mode: 'save', defaultPath: 'blocked.json' }), e => e.code === 'USER_CANCELLED')
+})
+
+test('files.showInFolder reuses system.path.open and shared isSafeLocalFilePath without requiring foreground gesture (#3a)', async t => {
+  const { isSafeLocalFilePath, isSafeLocalDragFilePath } = await import('./web-host-capabilities.ts')
+  assert.equal(isSafeLocalFilePath, isSafeLocalDragFilePath)
+
+  const revealed = []
+  const env = await setup(t, {
+    hasForegroundGesture: () => false,
+    showItemInFolder: path => { revealed.push(path) },
+  }, ['system.path.open'])
+
+  assert.equal(await env.call('files.showInFolder', { path: 'D:\\docs\\report.pdf' }), null)
+  assert.deepEqual(revealed, ['D:\\docs\\report.pdf'])
+
+  for (const badPath of [
+    '\\\\attacker.example\\share\\file.txt',
+    'C:\\docs\\report.pdf:hidden',
+    'C:\\docs\\..\\secret.txt',
+  ]) {
+    await assert.rejects(() => env.call('files.showInFolder', { path: badPath }), e => e.code === 'INVALID_REQUEST')
+  }
+  assert.equal(revealed.length, 1)
+
+  const denied = await setup(t, { showItemInFolder: () => {} }, ['system.file.select'])
+  await assert.rejects(() => denied.call('files.showInFolder', { path: 'D:\\docs\\report.pdf' }), e => e.code === 'PERMISSION_DENIED')
+})
+
+test('files.trash enforces system.file.trash, foreground gesture, safe local paths, and maps trashItem errors to INVALID_REQUEST (#3b)', async t => {
+  const trashed = []
+  let failTrash = false
+  const env = await setup(t, {
+    hasForegroundGesture: () => true,
+    trashItem: async path => {
+      if (failTrash) throw new Error('ENOENT: missing file')
+      trashed.push(path)
+    },
+  }, ['system.file.trash'])
+
+  assert.equal(await env.call('files.trash', { path: 'D:\\temp\\draft.txt' }), null)
+  assert.deepEqual(trashed, ['D:\\temp\\draft.txt'])
+
+  // 非法路径与盘符根目录必须拒绝
+  for (const badPath of [
+    'C:\\',
+    'D:/',
+    '\\\\server\\share\\file.txt',
+    'C:\\docs\\a.txt:hidden',
+    'C:\\docs\\..\\secret.txt',
+  ]) {
+    await assert.rejects(() => env.call('files.trash', { path: badPath }), e => e.code === 'INVALID_REQUEST')
+  }
+
+  // shell.trashItem 抛错映射为 INVALID_REQUEST
+  failTrash = true
+  await assert.rejects(() => env.call('files.trash', { path: 'D:\\temp\\missing.txt' }), e => e.code === 'INVALID_REQUEST')
+  assert.equal(trashed.length, 1)
+
+  // 无前景手势返回 USER_CANCELLED
+  const bg = await setup(t, { hasForegroundGesture: () => false, trashItem: async () => {} }, ['system.file.trash'])
+  await assert.rejects(() => bg.call('files.trash', { path: 'D:\\temp\\draft.txt' }), e => e.code === 'USER_CANCELLED')
+
+  // 无权限返回 PERMISSION_DENIED
+  const denied = await setup(t, { trashItem: async () => {} }, ['system.path.open'])
+  await assert.rejects(() => denied.call('files.trash', { path: 'D:\\temp\\draft.txt' }), e => e.code === 'PERMISSION_DENIED')
+})
+
+test('files.getIcon enforces system.file.icon, 64KB cap, 60/min rate limit, and safe local paths without gesture (#4)', async t => {
+  const smallIcon = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUg=='
+  const oversizedIcon = `data:image/png;base64,${'A'.repeat(66000)}`
+  let returnOversized = false
+  const env = await setup(t, {
+    hasForegroundGesture: () => false,
+    getFileIcon: async () => ({ dataUrl: returnOversized ? oversizedIcon : smallIcon }),
+  }, ['system.file.icon'])
+
+  // 正常返回（无需手势）
+  assert.deepEqual(await env.call('files.getIcon', { path: 'D:\\apps\\tool.exe' }), { dataUrl: smallIcon })
+
+  // 超过 64 KB 返回 null
+  returnOversized = true
+  assert.equal(await env.call('files.getIcon', { path: 'D:\\apps\\huge.exe' }), null)
+  returnOversized = false
+
+  // 非法路径拒绝（在限流计数前拦截）
+  await assert.rejects(() => env.call('files.getIcon', { path: '\\\\server\\share\\a.exe' }), e => e.code === 'INVALID_REQUEST')
+
+  // 限流：前 2 次已消耗，再连续 58 次成功，第 61 次触发 LIMIT_EXCEEDED
+  for (let i = 0; i < 58; i++) {
+    assert.deepEqual(await env.call('files.getIcon', { path: `D:\\apps\\f${i}.exe` }), { dataUrl: smallIcon })
+  }
+  await assert.rejects(() => env.call('files.getIcon', { path: 'D:\\apps\\f61.exe' }), e => e.code === 'LIMIT_EXCEEDED')
+
+  // 窗口推进 60 秒后恢复
+  env.setNow(60_001)
+  assert.deepEqual(await env.call('files.getIcon', { path: 'D:\\apps\\after-window.exe' }), { dataUrl: smallIcon })
+
+  // 无权限拒绝
+  const denied = await setup(t, { getFileIcon: async () => ({ dataUrl: smallIcon }) }, ['system.path.open'])
+  await assert.rejects(() => denied.call('files.getIcon', { path: 'D:\\apps\\tool.exe' }), e => e.code === 'PERMISSION_DENIED')
+})
+
+test('storage.secrets isolates per plugin, enforces 4KB/64KB quotas and key format, and excludes secrets from backup (#5)', async t => {
+  const env = await setup(t, {}, ['plugin.storage.secrets', 'plugin.storage.read'])
+
+  // 基本 set / get / list / delete
+  assert.deepEqual(await env.call('storage.secrets.list', null), [])
+  assert.equal(await env.call('storage.secrets.get', { key: 'api.token_1' }), null)
+  assert.equal(await env.call('storage.secrets.set', { key: 'api.token_1', value: 's3cr3t-value' }), null)
+  assert.equal(await env.call('storage.secrets.set', { key: 'db-pass.2', value: 'p@ssword' }), null)
+  assert.equal(await env.call('storage.secrets.get', { key: 'api.token_1' }), 's3cr3t-value')
+  // list 只返回排序后的键名数组，绝不返回值
+  assert.deepEqual(await env.call('storage.secrets.list', null), ['api.token_1', 'db-pass.2'])
+
+  // 明文备份导出不得包含 secrets
+  const backup = await env.call('storage.backup.export', null)
+  assert.equal(JSON.stringify(backup).includes('s3cr3t-value'), false)
+
+  // 删除键
+  assert.equal(await env.call('storage.secrets.delete', { key: 'api.token_1' }), null)
+  assert.equal(await env.call('storage.secrets.get', { key: 'api.token_1' }), null)
+  assert.deepEqual(await env.call('storage.secrets.list', null), ['db-pass.2'])
+
+  // 非法 key 拒绝
+  for (const badKey of ['ab', 'UPPER.key', 'bad key', 'bad\nkey', '__proto__', 'a'.repeat(65)]) {
+    await assert.rejects(() => env.call('storage.secrets.set', { key: badKey, value: 'ok' }), e => e.code === 'INVALID_REQUEST')
+  }
+
+  // 单键超 4 KB (4096 UTF-8 bytes) 拒绝
+  await assert.rejects(() => env.call('storage.secrets.set', { key: 'big.key', value: 'x'.repeat(4097) }), e => e.code === 'LIMIT_EXCEEDED')
+
+  // 总配额超 64 KB (65536 UTF-8 bytes) 拒绝：写 16 个 4096 B 键（共 65536 B），第 17 个触发 LIMIT_EXCEEDED
+  await env.call('storage.secrets.delete', { key: 'db-pass.2' })
+  const chunk4k = 'a'.repeat(4096)
+  for (let i = 0; i < 16; i++) {
+    await env.call('storage.secrets.set', { key: `slot.${String(i).padStart(2, '0')}`, value: chunk4k })
+  }
+  await assert.rejects(() => env.call('storage.secrets.set', { key: 'slot.16', value: 'b' }), e => e.code === 'LIMIT_EXCEEDED')
+
+  // 删除私有数据同步清理 secrets
+  await env.manager.store.deletePrivateData(env.m.id)
+  assert.deepEqual(await env.call('storage.secrets.list', null), [])
+
+  // 无权限拒绝
+  const denied = await setup(t, {}, ['plugin.storage.read', 'plugin.storage.write'])
+  await assert.rejects(() => denied.call('storage.secrets.list', null), e => e.code === 'PERMISSION_DENIED')
+})
+
+test('capability tables strictly agree across SDK CAPABILITIES_V3, schema enum, V3_CAPABILITIES, and IMPLEMENTED_WEB_CAPABILITIES (26 items)', async () => {
+  const { readFile } = await import('node:fs/promises')
+  const { CAPABILITIES_V3 } = await import('webtools-plugin-sdk/manifest')
+  const { V3_CAPABILITIES } = await import('./plugin-registry.ts')
+  const { IMPLEMENTED_WEB_CAPABILITIES } = await import('./web-feature-authority.ts')
+  const schemaV3 = JSON.parse(await readFile(new URL(import.meta.resolve('webtools-plugin-sdk/manifest.schema.v3.json')), 'utf8'))
+
+  const expected = [...CAPABILITIES_V3].sort()
+  assert.equal(expected.length, 26)
+  assert.deepEqual([...schemaV3.$defs.capability.enum].sort(), expected)
+  assert.deepEqual([...V3_CAPABILITIES].sort(), expected)
+  assert.deepEqual([...IMPLEMENTED_WEB_CAPABILITIES].sort(), expected)
+})
+
+test('host.info.isDarkColors and files.getKnownPath enforce whitelist and system.path.open permission (#6)', async t => {
+  const requestedNames = []
+  const env = await setup(t, {
+    getHostInfo: () => ({ appName: 'WebTools', appVersion: '0.1.0', protocolMajor: 1, platform: 'win32', arch: 'x64', supportedCapabilities: ['system.path.open'], isDarkColors: true }),
+    getKnownPath: name => { requestedNames.push(name); return `C:\\Users\\demo\\${name}` },
+  }, ['system.path.open'])
+
+  const info = await env.call('host.info', null)
+  assert.equal(info.isDarkColors, true)
+
+  for (const name of ['desktop', 'downloads', 'documents', 'pictures', 'music', 'videos', 'temp']) {
+    assert.equal(await env.call('files.getKnownPath', { name }), `C:\\Users\\demo\\${name}`)
+  }
+  assert.equal(requestedNames.length, 7)
+
+  for (const bad of ['userData', 'appData', 'exe', 'home', 'logs']) {
+    await assert.rejects(() => env.call('files.getKnownPath', { name: bad }), e => e.code === 'INVALID_REQUEST')
+  }
+  // 绕过 SDK 直接发 bridge 请求时，宿主自身闭集校验必须在调用 effects 前拒绝
+  await assert.rejects(
+    () => env.service.dispatch({ method: 'files.getKnownPath', payload: { name: 'userData' } }, new AbortController().signal),
+    e => e.code === 'INVALID_REQUEST',
+  )
+  assert.equal(requestedNames.length, 7)
+
+  const denied = await setup(t, { getKnownPath: name => `C:\\Users\\demo\\${name}` }, ['system.file.select'])
+  await assert.rejects(() => denied.call('files.getKnownPath', { name: 'downloads' }), e => e.code === 'PERMISSION_DENIED')
+})
+
+test('ai.models, ai.stream, and context folder/browserUrl enforce permissions, abort, and 120s timeout (#7, #8)', async t => {
+  const chunks = []
+  let streamSignal
+  const env = await setup(t, {
+    hasForegroundGesture: () => true,
+    listAIModels: async () => [{ id: 'gpt-4o-mini', providerId: 'openai', providerName: 'OpenAI', configured: true }],
+    streamAI: async (_prompt, signal, onChunk) => {
+      streamSignal = signal
+      onChunk({ delta: 'hi ' })
+      onChunk({ delta: 'there' })
+      onChunk({ done: true })
+      return { text: 'hi there' }
+    },
+  }, ['sharedAI.complete'])
+
+  const models = await env.call('ai.models', null)
+  assert.deepEqual(models, [{ id: 'gpt-4o-mini', providerId: 'openai', providerName: 'OpenAI', configured: true }])
+
+  const res = await env.service.dispatch(
+    { method: 'ai.stream', payload: { prompt: 'hello', streamId: 's-1' } },
+    new AbortController().signal,
+    chunk => chunks.push(chunk),
+  )
+  assert.deepEqual(res, { text: 'hi there' })
+  assert.deepEqual(chunks, [
+    { streamId: 's-1', delta: 'hi ' },
+    { streamId: 's-1', delta: 'there' },
+    { streamId: 's-1', done: true },
+  ])
+  assert.equal(streamSignal.aborted, false)
+
+  // 权限撤销时 onRevoke 触发 dispose 并中止在途流
+  let hungSignal
+  const hungEnv = await setup(t, {
+    hasForegroundGesture: () => true,
+    streamAI: (_prompt, signal) => {
+      hungSignal = signal
+      return new Promise(() => {})
+    },
+  }, ['sharedAI.complete'])
+  const pendingStream = hungEnv.service.dispatch(
+    { method: 'ai.stream', payload: { prompt: 'hang', streamId: 's-2' } },
+    new AbortController().signal,
+  )
+  await new Promise(resolve => setImmediate(resolve))
+  assert.equal(hungSignal.aborted, false)
+  hungEnv.authority.revoke()
+  assert.equal(hungSignal.aborted, true)
+  await assert.rejects(() => pendingStream)
+
+  // context.currentFolder / context.currentBrowserUrl 零新增权限，从 activeWindow 通道透传
+  env.service.setActiveWindow({
+    processName: 'explorer',
+    className: 'CabinetWClass',
+    title: 'WebTools',
+    pid: 1001,
+    rect: { x: 0, y: 0, width: 800, height: 600 },
+    currentFolder: 'D:\\Projects\\WebTools',
+    currentBrowserUrl: 'https://example.com/docs',
+  })
+  assert.equal(await env.call('context.currentFolder', null), 'D:\\Projects\\WebTools')
+  assert.equal(await env.call('context.currentBrowserUrl', null), 'https://example.com/docs')
+  // context.activeWindow 仍保持严格的 5 字段契约
+  assert.deepEqual(Object.keys(await env.call('context.activeWindow', null)).sort(), ['className', 'pid', 'processName', 'rect', 'title'])
 })

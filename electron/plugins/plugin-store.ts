@@ -3,6 +3,11 @@ import { LIMITS, opaqueKey, parseStrictJson, record, validPluginId, validateSett
 import { ManagedFs, SerialQueue, isMissing } from './managed-fs.ts'
 import { fail } from './errors.ts'
 import { PluginConfigurationStore, runtimeConfigPaths } from './plugin-configuration.ts'
+import { SecretStoreCore, type SecretCipher } from '../services/secret-store-core.ts'
+
+const PLUGIN_SECRET_KEY_PATTERN = /^[a-z0-9._-]{3,64}$/
+const PLUGIN_SECRET_MAX_VALUE_BYTES = 4096
+const PLUGIN_SECRET_MAX_TOTAL_BYTES = 65536
 
 export class PluginStore {
   private static readonly maxFileBytes = 4 * 1024 * 1024
@@ -10,16 +15,55 @@ export class PluginStore {
   private static readonly maxFilesBytes = 32 * 1024 * 1024
   private static readonly maxBackupBytes = 8 * 1024 * 1024
   private readonly writes = new SerialQueue()
+  private readonly secretCipher?: SecretCipher
+  private readonly secretStores = new Map<string, SecretStoreCore>()
   readonly fs: ManagedFs
   readonly configuration: PluginConfigurationStore
-  constructor(fs: ManagedFs) { this.fs = fs; this.configuration = new PluginConfigurationStore(fs, this.writes) }
+  constructor(fs: ManagedFs, secretCipher?: SecretCipher) { this.fs = fs; this.secretCipher = secretCipher; this.configuration = new PluginConfigurationStore(fs, this.writes) }
   private validateDocument(values: Record<string, PluginJson>): void {
     const json = JSON.stringify(values)
     if (Object.keys(values).length > LIMITS.keys || Buffer.byteLength(json) > LIMITS.data) fail('STORAGE_LIMIT')
     // The on-disk envelope counts towards the reader's depth budget.
     try { parseStrictJson(json) } catch { fail('STORAGE_LIMIT') }
   }
-  private logical(scope: 'data' | 'config', id: string): string { if (!validPluginId(id)) fail('INVALID_INPUT'); return `${scope}/${id}.json` }
+  private logical(scope: 'data' | 'config' | 'secrets', id: string): string { if (!validPluginId(id)) fail('INVALID_INPUT'); return `${scope}/${id}.json` }
+  private async getPluginSecretStore(id: string): Promise<SecretStoreCore> {
+    if (!this.secretCipher) fail('NOT_AVAILABLE')
+    const logicalPath = this.logical('secrets', id)
+    let store = this.secretStores.get(id)
+    if (!store) {
+      const fullPath = await this.fs.path(logicalPath)
+      store = new SecretStoreCore(fullPath, this.secretCipher, {
+        keyPattern: PLUGIN_SECRET_KEY_PATTERN,
+        maxValueBytes: PLUGIN_SECRET_MAX_VALUE_BYTES,
+        maxTotalBytes: PLUGIN_SECRET_MAX_TOTAL_BYTES,
+      })
+      this.secretStores.set(id, store)
+    }
+    return store
+  }
+  async getSecret(id: string, key: string): Promise<string | null> {
+    const store = await this.getPluginSecretStore(id)
+    return await store.getSecret(key)
+  }
+  async setSecret(id: string, key: string, value: string, mayCommit: () => boolean): Promise<void> {
+    const store = await this.getPluginSecretStore(id)
+    return this.writes.run(async () => {
+      if (!mayCommit()) fail('SESSION_EXPIRED')
+      await store.setSecret(key, value)
+    })
+  }
+  async deleteSecret(id: string, key: string, mayCommit: () => boolean): Promise<void> {
+    const store = await this.getPluginSecretStore(id)
+    return this.writes.run(async () => {
+      if (!mayCommit()) fail('SESSION_EXPIRED')
+      await store.deleteSecret(key)
+    })
+  }
+  async listSecrets(id: string): Promise<string[]> {
+    const store = await this.getPluginSecretStore(id)
+    return await store.listKeys()
+  }
   private fileRoot(id: string): string { if (!validPluginId(id)) fail('INVALID_INPUT'); return `data/${id}/files` }
   private fileLogicalPath(id: string, value: unknown): string {
     if (typeof value !== 'string' || !value || Buffer.byteLength(value, 'utf8') > 512 || value.startsWith('/') || value.endsWith('/')
@@ -130,7 +174,8 @@ export class PluginStore {
   }
   async deletePrivateData(id: string): Promise<void> {
     await this.writes.run(async () => {
-      const paths = [...(['config', 'data'] as const).map(scope => this.logical(scope, id)), this.fileRoot(id), ...runtimeConfigPaths(id)]
+      this.secretStores.delete(id)
+      const paths = [...(['config', 'data', 'secrets'] as const).map(scope => this.logical(scope, id)), this.fileRoot(id), ...runtimeConfigPaths(id)]
       for (const path of paths) await this.fs.remove(await this.fs.path(path))
     })
   }

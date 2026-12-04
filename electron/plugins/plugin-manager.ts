@@ -6,6 +6,7 @@ import { LIMITS, boundedString, compareVersions, opaqueKey, record, validPluginI
 import { ManagedFs, SerialQueue } from './managed-fs.ts'
 import { PluginRegistry, WEB_GRANTABLE_CAPABILITIES, V3_CAPABILITIES, type PluginRecord, type RegistryData, type InstalledVersion } from './plugin-registry.ts'
 import { PluginStore } from './plugin-store.ts'
+import type { SecretCipher } from '../services/secret-store-core.ts'
 import { validateIncomingPackage, validatePackage, validatePackageV3ForRuntime, type ValidatedPackage, type ValidatedRuntimePackageV3 } from './package-validator.ts'
 import type { ValidatedPluginPackageSnapshotV3 } from './validated-plugin-package-snapshot.ts'
 import { materializeRuntimePackage } from './plugin-package-installer.ts'
@@ -24,7 +25,7 @@ import { isWebCapabilityImplemented } from './web-feature-authority.ts'
 import type { PluginConfigurationDTO, PluginConfigurationIdentity, PluginConfigurationReset, PluginConfigurationUpdate } from '../../src/shared/plugin-contracts.ts'
 import type { ResolvedFeatureCandidate } from './feature-registry.ts'
 
-export interface PluginManagerDependencies extends PluginHostEffects { userData: string; hostVersion: string; pngDecoder?: (bytes: Buffer) => boolean; projectFeatureIcon?: (snapshot: ValidatedPluginPackageSnapshotV3, featureId: string) => string | undefined; deleteRuntimeData?: (pluginId: string) => Promise<void>; closeFeatureWindows?: (pluginId: string) => Promise<void>; clearTemporaryWindowTarget?: (pluginId: string) => void; now?: () => number }
+export interface PluginManagerDependencies extends PluginHostEffects { userData: string; hostVersion: string; secretCipher?: SecretCipher; pngDecoder?: (bytes: Buffer) => boolean; projectFeatureIcon?: (snapshot: ValidatedPluginPackageSnapshotV3, featureId: string) => string | undefined; deleteRuntimeData?: (pluginId: string) => Promise<void>; closeFeatureWindows?: (pluginId: string) => Promise<void>; clearTemporaryWindowTarget?: (pluginId: string) => void; now?: () => number }
 interface PendingAIReview { reviewId: string; pluginId: string; session: string; runtime: DeclarativeRuntime; version: string; hash: string; actionId: string; input: unknown; digest: string; provider: PluginProviderInfo; expiresAt: number; generation: number }
 function digestReview(actionId: string, input: unknown): string { return createHash('sha256').update(JSON.stringify({ actionId, input })).digest('hex') }
 export class PluginManager {
@@ -51,7 +52,7 @@ export class PluginManager {
   private currentSession = randomUUID()
   private closed = false
   constructor(deps: PluginManagerDependencies) {
-    this.deps = deps; this.fs = new ManagedFs(join(deps.userData, 'plugins')); this.registry = new PluginRegistry(this.fs); this.store = new PluginStore(this.fs); this.broker = new PermissionBroker(deps)
+    this.deps = deps; this.fs = new ManagedFs(join(deps.userData, 'plugins')); this.registry = new PluginRegistry(this.fs); this.store = new PluginStore(this.fs, deps.secretCipher); this.broker = new PermissionBroker(deps)
   }
   get session(): string { return this.currentSession }
   isWebPackage(id: string): boolean { return this.data.plugins.some(p => p.id === id && p.manifestVersion === 3) }
