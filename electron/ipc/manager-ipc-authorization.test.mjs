@@ -114,15 +114,21 @@ test('production IPC registrations do not bypass the role-checked registrars', a
   assert.match(main, /registerManagerInvokeHandlers\(ipcMain,\s*context => isCurrentWindowMainFrame\(context, managerWindow\)/)
   assert.match(main, /registerManagerEventHandlers\(ipcMain,\s*context => isCurrentWindowMainFrame\(context, managerWindow\)/)
   assert.match(main, /const nativePipeAuthenticationToken = process\.env\.WEBTOOLS_NATIVE_PIPE_TOKEN/)
-  assert.match(main, /new NativeManagerClient\(nativePipeName, nativePipeAuthenticationToken, true, true\)/)
+  assert.match(main, /new NativeManagerClient\(nativePipeName, nativePipeAuthenticationToken, true, true(?:, true)?\)/)
   assert.match(main, /delete process\.env\.WEBTOOLS_NATIVE_PIPE\s+delete process\.env\.WEBTOOLS_NATIVE_PIPE_TOKEN/)
   assert.ok(main.indexOf('delete process.env.WEBTOOLS_NATIVE_PIPE_TOKEN') < main.indexOf('app.whenReady()'), 'pipe credentials must be removed before any BrowserWindow renderer is created')
   for (const source of sources) assert.match(source, /(?:createManagerInvokeRegistry|registerManagerInvokeHandlers|registerManagerEventHandlers)\(/)
-  // The plugin window chrome surface is the only direct handle registration; it authenticates the
-  // sender through chromeOwnerFor instead of the Manager registry.
-  assert.deepEqual([...main.matchAll(/ipcMain\.handle\s*\(\s*([^,]+),/g)].map(match => match[1].trim()),
-    ['PLUGIN_WINDOW_CHROME_CHANNELS.getState', 'PLUGIN_WINDOW_CHROME_CHANNELS.action'])
-  assert.match(main, /ipcMain\.handle\(PLUGIN_WINDOW_CHROME_CHANNELS\.getState,[\s\S]{0,300}chromeOwnerFor/)
-  assert.match(main, /ipcMain\.handle\(PLUGIN_WINDOW_CHROME_CHANNELS\.action,[\s\S]{0,300}chromeOwnerFor/)
+  // plugin window chrome surface 是唯一允许直接 ipcMain.handle 的入口，
+  // 四个通道都必须通过 chromeOwnerFor 鉴权
+  const chromeChannels = [
+    'PLUGIN_WINDOW_CHROME_CHANNELS.getState',
+    'PLUGIN_WINDOW_CHROME_CHANNELS.action',
+    'PLUGIN_WINDOW_CHROME_CHANNELS.input',
+    'PLUGIN_WINDOW_CHROME_CHANNELS.selectResult',
+  ]
+  assert.deepEqual([...main.matchAll(/ipcMain\.handle\s*\(\s*([^,]+),/g)].map(match => match[1].trim()), chromeChannels)
+  for (const channel of chromeChannels) {
+    assert.match(main, new RegExp(`ipcMain\\.handle\\(${channel.replace('.', '\\.')},[\\s\\S]{0,300}chromeOwnerFor`))
+  }
   assert.doesNotMatch(main, /ipcMain\.on\s*\(/)
 })

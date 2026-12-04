@@ -99,6 +99,19 @@ pub fn pinned_rows<'a>(
         .collect()
 }
 
+/// 九宫格（board）模式下的可见固定项：按当前外部窗口上下文过滤声明式 `windowFilter`。
+pub fn board_rows_for_window<'a>(
+    rows: &'a [FeatureRow],
+    pins: &[(String, String, String)],
+    proc_name: Option<&str>,
+    class_name: Option<&str>,
+) -> Vec<&'a FeatureRow> {
+    pinned_rows(rows, pins)
+        .into_iter()
+        .filter(|row| webtools_ipc::projection::matches_window_filter(row, proc_name, class_name))
+        .collect()
+}
+
 /// One page of the 3x3 board.
 pub fn board_slice<'a>(
     rows: &'a [FeatureRow],
@@ -182,6 +195,51 @@ mod tests {
     fn board_shows_only_general_features() {
         let rows = rows();
         assert_eq!(titles(&visible(&rows, None)), vec!["打开管理端"]);
+    }
+
+    #[test]
+    fn board_rows_for_window_shows_or_hides_pinned_window_filter_features() {
+        let snapshot = json!({
+            "projectionVersion": 2,
+            "hostSessionId": "0f1e2d3c-4b5a-4978-8a9b-0c1d2e3f4a5b",
+            "revision": 2,
+            "generatedAtUnixMs": 1,
+            "features": [
+                {
+                    "ref": { "pluginId": "dev.example.ide", "featureId": "format" },
+                    "pluginName": "IDE 工具", "title": "格式化代码", "commands": [],
+                    "acceptedContexts": [{ "type": "none", "sources": [] }],
+                    "iconToken": "code", "featureKind": "runtime-v3",
+                    "windowFilter": { "processNames": ["Code.exe"] }
+                },
+                {
+                    "ref": { "pluginId": "webtools.core", "featureId": "open-manager" },
+                    "pluginName": "核心", "title": "打开管理端", "commands": [],
+                    "acceptedContexts": [{ "type": "none", "sources": [] }],
+                    "iconToken": "plugin", "featureKind": "built-in"
+                }
+            ]
+        });
+        let rows = parse_projection(&snapshot).unwrap().features;
+        let pins = vec![
+            ("dev.example.ide".into(), "format".into(), "格式化代码".into()),
+            ("webtools.core".into(), "open-manager".into(), "打开管理端".into()),
+        ];
+
+        // 当前窗口匹配 Code 时，带 windowFilter 的固定项显示
+        assert_eq!(
+            titles(&board_rows_for_window(&rows, &pins, Some("Code"), Some("Chrome_WidgetWin_1"))),
+            vec!["格式化代码", "打开管理端"]
+        );
+        // 当前窗口为其他应用或 None 时，带 windowFilter 的固定项隐藏，普通项保留
+        assert_eq!(
+            titles(&board_rows_for_window(&rows, &pins, Some("notepad"), None)),
+            vec!["打开管理端"]
+        );
+        assert_eq!(
+            titles(&board_rows_for_window(&rows, &pins, None, None)),
+            vec!["打开管理端"]
+        );
     }
 
     #[test]

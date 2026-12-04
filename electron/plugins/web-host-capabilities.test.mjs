@@ -151,9 +151,7 @@ test('external browser action requires declared grant and one-use explicit activ
   assert.equal(opened.length, 0)
   assert.equal(await env.call('external.open', { url: 'https://www.bing.com/search?q=selected%20text' }), null)
   assert.deepEqual(opened, ['https://www.bing.com/search?q=selected%20text'])
-  assert.equal(env.prompts.length, 1)
-  assert.equal(env.prompts[0].kind, 'external')
-  assert.match(env.prompts[0].preview, /bing\.com/)
+  assert.equal(env.prompts.length, 0)
   await assert.rejects(() => env.call('external.open', { url: 'https://example.com' }), error => error.code === 'USER_CANCELLED')
   const denied = await setup(t, { externalOpen: async url => opened.push(url) })
   await assert.rejects(() => denied.call('external.open', { url: 'https://example.com' }), error => error.code === 'PERMISSION_DENIED')
@@ -233,10 +231,10 @@ test('storage uses Main namespace, read/write/delete and rolling quota; no calle
   await assert.rejects(() => env.call('storage.get', { key: 'note' }), e => e.code === 'LIMIT_EXCEEDED')
   env.setNow(60000); assert.equal(await env.call('storage.get', { key: 'note' }), null)
 })
-test('AI requires foreground intent plus confirmation on every call; returns text only, caps rates and safe errors', async t => {
+test('AI requires foreground intent without repeated confirmation after grant; returns text only, caps rates and safe errors', async t => {
   const env = await setup(t)
-  for (let i = 0; i < 5; i++) assert.deepEqual(await env.call('ai.complete', { prompt: 'hello' }), { text: 'answer' })
-  assert.equal(env.prompts.length, 5); assert.equal(env.aiCalls(), 5)
+  for (let i = 0; i < 15; i++) assert.deepEqual(await env.call('ai.complete', { prompt: 'hello' }), { text: 'answer' })
+  assert.equal(env.prompts.length, 0); assert.equal(env.aiCalls(), 15)
   await assert.rejects(() => env.call('ai.complete', { prompt: 'hello' }), e => e.code === 'LIMIT_EXCEEDED')
   const background = await setup(t, { hasForegroundGesture: () => false })
   await assert.rejects(() => background.call('ai.complete', { prompt: 'hello' }), e => e.code === 'USER_CANCELLED')
@@ -244,23 +242,44 @@ test('AI requires foreground intent plus confirmation on every call; returns tex
   const unavailable = await setup(t, { isAIConfigured: async () => false })
   await assert.rejects(() => unavailable.call('ai.complete', { prompt: 'hello' }), e => e.code === 'NOT_AVAILABLE')
 })
-test('confirmation deny/cancel and revoke during asynchronous confirmation leave clipboard unchanged', async t => {
-  const denied = await setup(t, { confirm: async () => false })
-  await assert.rejects(() => denied.call('clipboard.write', { text: 'safe' }), e => e.code === 'USER_CANCELLED')
-  assert.deepEqual(denied.writes, [])
-  let resolve; const env = await setup(t, { confirm: () => new Promise(done => { resolve = done }) })
-  const pending = env.call('clipboard.write', { text: 'safe' }); pending.catch(() => {})
+test('confirmation deny/cancel and revoke during asynchronous confirmation block scheduled task persistence', async t => {
+  const taskPayload = { code: 'daily-check', description: '每日检查', schedule: { kind: 'once', atMs: 1_900_000_000_000 } }
+  let created = 0
+  const denied = await setup(t, { confirm: async () => false, scheduledTasks: async () => { created++; return taskPayload } }, ['plugin.tasks'])
+  await assert.rejects(() => denied.call('tasks.request', taskPayload), e => e.code === 'USER_CANCELLED')
+  assert.equal(created, 0)
+  let resolve; const env = await setup(t, { confirm: () => new Promise(done => { resolve = done }), scheduledTasks: async () => { created++; return taskPayload } }, ['plugin.tasks'])
+  const pending = env.call('tasks.request', taskPayload); pending.catch(() => {})
   await new Promise(done => setImmediate(done)); env.authority.revoke(); resolve(true)
-  await assert.rejects(pending); assert.deepEqual(env.writes, [])
+  await assert.rejects(pending); assert.equal(created, 0)
 })
 test('capability confirmation receives the composed cancellation signal so Host modal and preview can close', async t => {
   let observed
-  const env = await setup(t, { confirm: (_request, signal) => { observed = signal; return new Promise(() => {}) } })
-  const controller = new AbortController(); const pending = env.call('clipboard.write', { text: 'safe' }, controller.signal); pending.catch(() => {})
+  const taskPayload = { code: 'daily-check', description: '每日检查', schedule: { kind: 'once', atMs: 1_900_000_000_000 } }
+  let created = 0
+  const env = await setup(t, { confirm: (_request, signal) => { observed = signal; return new Promise(() => {}) }, scheduledTasks: async () => { created++; return taskPayload } }, ['plugin.tasks'])
+  const controller = new AbortController(); const pending = env.call('tasks.request', taskPayload, controller.signal); pending.catch(() => {})
   await new Promise(done => setImmediate(done))
   assert.ok(observed, 'Host confirmation must receive an AbortSignal')
   controller.abort(); await assert.rejects(pending, e => e.code === 'CANCELLED'); assert.equal(observed.aborted, true)
-  assert.deepEqual(env.writes, [])
+  assert.equal(created, 0)
+})
+test('paste fast-path forwards fire-and-forget mode and uses atomic pasteFiles effect when available', async t => {
+  const events = []
+  const env = await setup(t, {
+    pasteText: async (text, mode) => { events.push(['text', text, mode]) },
+    pasteFiles: async (paths, mode) => { events.push(['files', paths, mode]) },
+    pasteClipboard: async mode => { events.push(['clipboard', mode]) },
+    clipboardWriteFiles: async () => { events.push(['fallback-write-files']) },
+  }, ['system.input.paste'])
+  assert.equal(await env.call('system.pasteText', { text: 'hello', mode: 'fire-and-forget' }), null)
+  assert.equal(await env.call('system.pasteFiles', { paths: ['D:\\demo.txt'], mode: 'fire-and-forget' }), null)
+  assert.equal(await env.call('system.pasteClipboard', { mode: 'wait' }), null)
+  assert.deepEqual(events, [
+    ['text', 'hello', 'fire-and-forget'],
+    ['files', ['D:\\demo.txt'], 'fire-and-forget'],
+    ['clipboard', 'wait'],
+  ])
 })
 test('AI cancellation/revocation aborts pending local work; late response never returns and concurrent calls deny', async t => {
   let resolve; let observed
@@ -271,14 +290,312 @@ test('AI cancellation/revocation aborts pending local work; late response never 
   controller.abort(); await assert.rejects(pending, e => e.code === 'CANCELLED'); assert.equal(observed.aborted, true)
   resolve({ text: 'late' })
 })
-test('clipboard successful bounded write, byte excess, consent quota, and storage revocation before commit', async t => {
+test('clipboard successful bounded write, foreground gesture check, and storage revocation before commit', async t => {
   const env = await setup(t)
   await env.call('clipboard.write', { text: 'x'.repeat(65536) }); assert.equal(env.writes[0].length, 65536)
+  assert.equal(env.prompts.length, 0)
   await assert.rejects(() => env.call('clipboard.write', { text: 'x'.repeat(65537) }), e => e.code === 'LIMIT_EXCEEDED')
-  for (let i = 1; i < 5; i++) await env.call('clipboard.write', { text: 'safe' })
-  await assert.rejects(() => env.call('clipboard.write', { text: 'safe' }), e => e.code === 'LIMIT_EXCEEDED')
+  for (let i = 1; i <= 8; i++) await env.call('clipboard.write', { text: 'safe-' + i })
+  assert.equal(env.writes.length, 9)
+  const bg = await setup(t, { hasForegroundGesture: () => false })
+  await assert.rejects(() => bg.call('clipboard.write', { text: 'bg' }), e => e.code === 'USER_CANCELLED')
+  const denied = await setup(t, {}, [])
+  await assert.rejects(() => denied.call('clipboard.write', { text: 'no-grant' }), e => e.code === 'PERMISSION_DENIED')
   const original = env.manager.store.fs.atomicJson.bind(env.manager.store.fs)
   env.manager.store.fs.atomicJson = async (...args) => { env.authority.revoke(); return original(...args) }
   await assert.rejects(() => env.call('storage.set', { key: 'note', value: 'stale' }))
   assert.equal(await env.manager.store.readData(env.m.id, 'note'), null)
+})
+test('clipboard.history, readHistoryImage and context.activeWindow enforce permission and return frozen data', async t => {
+  const samplePage = {
+    entries: [{ seq: 3, kind: 'text', capturedAt: 1700000000000, sourceApp: 'Code.exe', text: 'copied' }],
+    hasMore: false,
+    latestSeq: 3,
+  }
+  const sampleWin = {
+    processName: 'Code.exe',
+    className: 'Chrome_WidgetWin_1',
+    title: 'app.ts',
+    pid: 2048,
+    rect: { x: 10, y: 20, width: 1200, height: 800 },
+  }
+  const env = await setup(t, {
+    hasForegroundGesture: () => false,
+    clipboardHistory: async query => {
+      assert.equal(query.limit, 10)
+      return samplePage
+    },
+    clipboardReadHistoryImage: async (seq, thumbnail) => {
+      assert.equal(seq, 3)
+      assert.equal(thumbnail, true)
+      return 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUg=='
+    },
+  }, ['clipboard.history.read'])
+  // 首屏读取历史与缩略图无需前台手势
+  assert.deepEqual(await env.call('clipboard.history', { limit: 10 }), samplePage)
+  assert.match(await env.call('clipboard.readHistoryImage', { seq: 3, thumbnail: true }), /^data:image\/png;base64,/)
+  // 未设置活动窗口时返回 null，设置后返回快照副本
+  assert.equal(await env.call('context.activeWindow', null), null)
+  env.service.setActiveWindow(sampleWin)
+  assert.deepEqual(await env.call('context.activeWindow', null), sampleWin)
+  // 未授权 clipboard.history.read 时拒绝
+  const denied = await setup(t, {}, ['clipboard.write'])
+  await assert.rejects(() => denied.call('clipboard.history', { limit: 5 }), e => e.code === 'PERMISSION_DENIED')
+  await assert.rejects(() => denied.call('clipboard.readHistoryImage', { seq: 1 }), e => e.code === 'PERMISSION_DENIED')
+})
+
+test('Phase 2 capabilities enforce single-purpose permissions, foreground gestures, and typeText rolling quota', async t => {
+  const calls = []
+  const env = await setup(t, {
+    keyboardTap: async (key, modifiers) => { calls.push(['tap', key, modifiers]) },
+    typeText: async text => { calls.push(['type', text.length]) },
+    mouseMove: async (x, y) => { calls.push(['move', x, y]) },
+    mouseClick: async (button, double) => { calls.push(['click', button, double]) },
+    getCursorPoint: async () => ({ x: 100, y: 200 }),
+    getPixelColor: async (x, y) => ({ hex: '#FF00AA', r: 255, g: 0, b: 170, x, y }),
+    startFileDrag: async (files, icon) => { calls.push(['drag', files, icon]) },
+    getHostInfo: () => ({ appName: 'WebTools', appVersion: '0.1.0', protocolMajor: 1, platform: 'win32', arch: 'x64', supportedCapabilities: ['system.input.simulate', 'system.file.drag', 'plugin.navigation'] }),
+    hideCurrentWindow: async () => { calls.push(['hide']) },
+    returnToLauncher: async () => { calls.push(['launcher']) },
+    redirectFeature: async input => { calls.push(['redirect', input.pluginId, input.featureId]) },
+  }, ['system.input.simulate', 'system.screen.capture', 'system.file.drag', 'plugin.window.manage', 'plugin.navigation'])
+
+  await env.call('system.keyboardTap', { key: 'a', modifiers: ['ctrl'] })
+  await env.call('system.mouseMove', { x: 10, y: 20 })
+  await env.call('system.mouseClick', { button: 'left', double: false })
+  assert.deepEqual(await env.call('system.getCursorPoint', null), { x: 100, y: 200 })
+  assert.deepEqual(await env.call('system.getPixelColor', { x: 100, y: 200 }), { hex: '#FF00AA', r: 255, g: 0, b: 170, x: 100, y: 200 })
+  await env.call('files.startDrag', { files: ['D:\\demo.txt'] })
+  assert.equal((await env.call('host.info', null)).appName, 'WebTools')
+  await env.call('host.hideWindow', null)
+  await env.call('host.returnToLauncher', null)
+  await env.call('host.redirect', { pluginId: 'dev.webtools.ocr', featureId: 'scan' })
+
+  // typeText 60 秒滚动 12,000 字符配额验证
+  await env.call('system.typeText', { text: 'a'.repeat(4000) })
+  await env.call('system.typeText', { text: 'b'.repeat(4000) })
+  await env.call('system.typeText', { text: 'c'.repeat(4000) })
+  await assert.rejects(() => env.call('system.typeText', { text: 'd' }), e => e.code === 'LIMIT_EXCEEDED')
+  env.setNow(61_000)
+  await env.call('system.typeText', { text: 'ok-after-window' })
+
+  // 权限单一语义隔离：system.path.open 不能调 files.startDrag；plugin.window.manage 不能调 host.redirect；host.info 无需权限
+  const wrongPerm = await setup(t, {
+    startFileDrag: async () => {},
+    redirectFeature: async () => {},
+    getCursorPoint: async () => ({ x: 1, y: 2 }),
+    getHostInfo: () => ({ appName: 'WebTools', appVersion: '0.1.0', protocolMajor: 1, platform: 'win32', arch: 'x64', supportedCapabilities: [] }),
+  }, ['system.path.open', 'plugin.window.manage', 'system.screen.capture'])
+  await assert.rejects(() => wrongPerm.call('files.startDrag', { files: ['D:\\demo.txt'] }), e => e.code === 'PERMISSION_DENIED')
+  await assert.rejects(() => wrongPerm.call('host.redirect', { pluginId: 'dev.webtools.ocr', featureId: 'scan' }), e => e.code === 'PERMISSION_DENIED')
+  // 仅授予 system.screen.capture 即可只读调用 getCursorPoint，且 host.info 零权限可调用
+  assert.deepEqual(await wrongPerm.call('system.getCursorPoint', null), { x: 1, y: 2 })
+  assert.equal((await wrongPerm.call('host.info', null)).protocolMajor, 1)
+
+  // 无前台手势时写操作与退回搜索框均拦截
+  const bg = await setup(t, {
+    hasForegroundGesture: () => false,
+    keyboardTap: async () => {},
+    startFileDrag: async () => {},
+    returnToLauncher: async () => {},
+    redirectFeature: async () => {},
+  }, ['system.input.simulate', 'system.file.drag', 'plugin.window.manage', 'plugin.navigation'])
+  await assert.rejects(() => bg.call('system.keyboardTap', { key: 'a' }), e => e.code === 'USER_CANCELLED')
+  await assert.rejects(() => bg.call('files.startDrag', { files: ['D:\\demo.txt'] }), e => e.code === 'USER_CANCELLED')
+  await assert.rejects(() => bg.call('host.returnToLauncher', null), e => e.code === 'USER_CANCELLED')
+  await assert.rejects(() => bg.call('host.redirect', { pluginId: 'dev.webtools.ocr', featureId: 'scan' }), e => e.code === 'USER_CANCELLED')
+})
+
+test('files.startDrag rejects UNC paths, extended device paths, traversal, ADS, and unsafe icon inputs', async t => {
+  let called = 0
+  const env = await setup(t, {
+    hasForegroundGesture: () => true,
+    startFileDrag: async () => { called++ },
+  }, ['system.file.drag'])
+
+  // UNC 路径、\\?\ 设备路径、\\.\ 设备路径、.. 穿越、盘符后 ADS 均必须被拒
+  for (const badPath of [
+    '\\\\attacker.example\\share\\secret.txt',
+    '\\\\?\\C:\\x',
+    '\\\\.\\NUL',
+    'C:\\dir\\..\\secret.txt',
+    'C:\\demo.txt:hidden',
+  ]) {
+    await assert.rejects(
+      () => env.call('files.startDrag', { files: [badPath] }),
+      e => e.code === 'INVALID_REQUEST',
+      `path ${badPath} must be rejected`,
+    )
+  }
+
+  // icon 仅允许合法 PNG DataURL，禁止本地/UNC 路径与畸形 DATA:image/png;base64,...
+  for (const badIcon of [
+    'C:\\evil.png',
+    '\\\\attacker.example\\share\\icon.png',
+    'DATA:image/png;base64,...',
+  ]) {
+    await assert.rejects(
+      () => env.call('files.startDrag', { files: ['C:\\demo.txt'], icon: badIcon }),
+      e => e.code === 'INVALID_REQUEST',
+      `icon ${badIcon} must be rejected`,
+    )
+  }
+  assert.equal(called, 0)
+
+  // 合法本地盘符路径与大写前缀合法 Base64 DataURL 正常放行
+  assert.equal(
+    await env.call('files.startDrag', { files: ['C:\\demo.txt'], icon: 'DATA:image/png;base64,iVBORw0KGgo=' }),
+    null,
+  )
+  assert.equal(called, 1)
+})
+
+test('host.redirect enforces redirectDepth >= 1 with REDIRECT_DEPTH_EXCEEDED and strips command gesture', async t => {
+  const { EventEmitter } = await import('node:events')
+  const { NodeCommandExecutionAdapter } = await import('./node-command-execution.ts')
+  const { PluginRuntimeDiagnostics } = await import('./plugin-runtime-diagnostics.ts')
+  const { validatePackageV3ForRuntime } = await import('./package-validator.ts')
+  const { createWebFeatureAuthority } = await import('./web-feature-authority.ts')
+  const { FeatureActivationService, FeaturePresentationRouter } = await import('../services/feature-activation.ts')
+
+  const seenDepths = []
+  const depth0 = await setup(t, {
+    hasForegroundGesture: () => true,
+    redirectFeature: async input => { seenDepths.push(input.depth) },
+  }, ['plugin.navigation'])
+  assert.equal(await depth0.call('host.redirect', { pluginId: 'dev.webtools.ocr', featureId: 'scan' }), null)
+  assert.deepEqual(seenDepths, [0])
+
+  // 模拟 redirectDepth = 1 的已重定向上下文：再次跳转必须拒绝返回 REDIRECT_DEPTH_EXCEEDED
+  const depth1Caps = new WebHostCapabilities({
+    authority: depth0.authority,
+    store: {},
+    redirectDepth: 1,
+    isRuntimeCurrent: () => true,
+    effects: {
+      confirm: async () => true,
+      hasForegroundGesture: () => true,
+      isAIConfigured: async () => false,
+      completeAI: async () => ({ text: '', outputTokens: 0 }),
+      clipboardWrite: () => {},
+      redirectFeature: async () => assert.fail('depth >= 1 must not invoke redirectFeature'),
+    },
+  })
+  t.after(() => depth1Caps.dispose())
+  await assert.rejects(
+    () => depth1Caps.dispatch({ method: 'host.redirect', payload: { pluginId: 'dev.webtools.ocr', featureId: 'scan' } }, new AbortController().signal),
+    e => e.code === 'REDIRECT_DEPTH_EXCEEDED',
+  )
+
+  // 验证经 FeatureActivationService.activate(redirectDepth: 1) 拉起的 node-command：
+  // 1) 不整体禁用 command，只读 host.info 仍可执行；
+  // 2) 强制 gesture = false（external.open 报 USER_CANCELLED）；
+  // 3) 禁止再跳一次（host.redirect 报 REDIRECT_DEPTH_EXCEEDED）；
+  // 4) activate(redirectDepth: 2) 直接报 REDIRECT_DEPTH_EXCEEDED。
+  const cmdManifest = runtimeV3Manifest({
+    runtime: { kind: 'node' },
+    requestedCapabilities: ['external.open', 'plugin.navigation'],
+    features: [{
+      id: 'quick',
+      title: 'Quick',
+      entry: { kind: 'node-command', module: 'command.cjs' },
+      presentation: { type: 'command' },
+      requiredCapabilities: ['external.open', 'plugin.navigation'],
+    }],
+    runtimeFiles: [{ path: 'command.cjs', role: 'node-command', mediaType: 'text/javascript' }],
+  })
+  const cmdPkg = await validatePackageV3ForRuntime(runtimeV3Package(cmdManifest, [{ name: 'command.cjs', data: 'module.exports=()=>{}' }]), '0.1.0')
+  const cmdAuthority = createWebFeatureAuthority(cmdPkg.snapshot, 'quick', () => true, () => {})
+  const replies = []
+  const child = new EventEmitter()
+  child.postMessage = msg => {
+    if (msg.type === 'start') {
+      queueMicrotask(() => {
+        child.emit('message', { type: 'capability', id: 1, method: 'host.info', payload: null })
+        child.emit('message', { type: 'capability', id: 2, method: 'external.open', payload: { url: 'https://example.test' } })
+        child.emit('message', { type: 'capability', id: 3, method: 'host.redirect', payload: { pluginId: 'dev.webtools.ocr', featureId: 'scan' } })
+      })
+    } else if (msg.type === 'capability-result') {
+      replies.push(msg)
+      if (replies.length === 3) queueMicrotask(() => child.emit('message', { type: 'completed' }))
+    }
+  }
+  child.kill = () => { child.emit('exit', 0); return true }
+  const commands = new NodeCommandExecutionAdapter({
+    fork: () => { queueMicrotask(() => child.emit('spawn')); return child },
+    resolve: async () => ({ pluginId: cmdManifest.id, packageHash: cmdPkg.hash, preloadPath: 'D:/isolated/command.cjs', preloadHash: 'a'.repeat(64), localDataPath: 'D:/isolated/data' }),
+    capabilities: () => ({
+      store: {},
+      effects: {
+        confirm: async () => true,
+        isAIConfigured: async () => false,
+        completeAI: async () => ({ text: '', outputTokens: 0 }),
+        clipboardWrite: () => {},
+        externalOpen: async () => assert.fail('redirected command must not receive foreground gesture'),
+        redirectFeature: async () => assert.fail('redirected command must not chain redirect'),
+        getHostInfo: () => ({ appName: 'WebTools', appVersion: '0.1.0', protocolMajor: 1, platform: 'win32', arch: 'x64', supportedCapabilities: [] }),
+      },
+    }),
+    diagnostics: new PluginRuntimeDiagnostics([]),
+    onOwnershipChanged() {},
+    onCleanupFailed() {},
+  })
+  const router = new FeaturePresentationRouter({}, commands)
+  const activation = new FeatureActivationService(
+    async (_ref, dispatch) => ({ completion: dispatch(cmdAuthority, () => true) }),
+    router,
+  )
+
+  const outcome = await activation.activate({
+    ref: { pluginId: cmdManifest.id, featureId: 'quick' },
+    surface: 'manager',
+    redirectDepth: 1,
+  })
+  assert.equal(outcome.status, 'completed')
+  const byId = new Map(replies.map(r => [r.id, r]))
+  assert.equal(byId.get(1)?.ok, true)
+  assert.equal(byId.get(2)?.ok, false)
+  assert.equal(byId.get(2)?.code, 'USER_CANCELLED')
+  assert.equal(byId.get(3)?.ok, false)
+  assert.equal(byId.get(3)?.code, 'REDIRECT_DEPTH_EXCEEDED')
+
+  await assert.rejects(
+    () => activation.activate({ ref: { pluginId: cmdManifest.id, featureId: 'quick' }, surface: 'manager', redirectDepth: 2 }),
+    e => e.code === 'REDIRECT_DEPTH_EXCEEDED',
+  )
+})
+
+test('resolveRedirectTextContext selects target acceptedContexts source and rejects unsupported text targets', async () => {
+  const { resolveRedirectTextContext } = await import('../services/feature-activation.ts')
+
+  // 目标只接受 selected-text 时，>300 字符的长文本应成功匹配 selected-text
+  const longText = '中'.repeat(500)
+  const selectedCtx = resolveRedirectTextContext(
+    [{ type: 'text', sources: ['selected-text'] }],
+    longText,
+  )
+  assert.equal(selectedCtx.type, 'text')
+  assert.equal(selectedCtx.source, 'selected-text')
+  assert.equal(selectedCtx.text, longText)
+
+  // 目标同时支持 launcher-input 且在 300 字符内时选中首个可用 source；超 300 字符按该 source 上限拒绝
+  const launcherCtx = resolveRedirectTextContext(
+    [{ type: 'text', sources: ['launcher-input', 'selected-text'] }],
+    'hello',
+  )
+  assert.equal(launcherCtx.source, 'launcher-input')
+  assert.throws(
+    () => resolveRedirectTextContext([{ type: 'text', sources: ['launcher-input'] }], 'a'.repeat(301)),
+    e => e.code === 'LIMIT_EXCEEDED',
+  )
+
+  // 目标不接受 text（如只接受 files 或 none）时必须拒绝并返回 CONTEXT_NOT_ACCEPTED
+  assert.throws(
+    () => resolveRedirectTextContext([{ type: 'files', sources: ['explorer-selection'] }], 'hello'),
+    e => e.code === 'CONTEXT_NOT_ACCEPTED',
+  )
+  assert.throws(
+    () => resolveRedirectTextContext([{ type: 'none', sources: [] }], 'hello'),
+    e => e.code === 'CONTEXT_NOT_ACCEPTED',
+  )
 })

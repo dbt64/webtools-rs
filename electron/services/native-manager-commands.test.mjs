@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { parseNativeManagerCommand } from './native-manager-commands.ts'
+import { join } from 'node:path'
+import { parseNativeManagerCommand, resolveClipboardHistoryImagePath } from './native-manager-commands.ts'
 import { ElectronHostOwnership } from './electron-host-ownership.ts'
 
 test('page, plugin and Translation commands execute under their owned intent rather than the pipe envelope ID', async () => {
@@ -69,4 +70,68 @@ test('feature-invoke accepts exact bounded FeatureRef requests from supported in
     { requestId, ref: { ...ref, path: 'C:\\private' }, source: 'launcher' },
     { requestId, ref: { pluginId: 'x'.repeat(2048), featureId: 'legacy-manager-page' }, source: 'launcher' },
   ]) assert.throws(() => parseNativeManagerCommand(invoke(payload)))
+})
+
+test('resolveClipboardHistoryImagePath aligns isolated/dev/prod directories and blocks traversal', () => {
+  const fallback = 'C:\\Users\\demo\\AppData\\Roaming\\Nook'
+  assert.equal(
+    resolveClipboardHistoryImagePath({ fileName: '0000000042.png' }, fallback),
+    join(fallback, 'clipboard-history', 'images', '0000000042.png'),
+  )
+  const isolatedImagesDir = 'D:\\tmp\\wt-isolated-profile\\clipboard-history\\images'
+  assert.equal(
+    resolveClipboardHistoryImagePath({ fileName: '0000000007.png', imagesDir: isolatedImagesDir }, fallback),
+    join(isolatedImagesDir, '0000000007.png'),
+  )
+  for (const bad of [
+    null,
+    { fileName: '../secret.png', imagesDir: isolatedImagesDir },
+    { fileName: 'abc.png', imagesDir: isolatedImagesDir },
+    { fileName: '0000000001.png', imagesDir: 'relative\\clipboard-history\\images' },
+    { fileName: '0000000001.png', imagesDir: 'D:\\tmp\\..\\clipboard-history\\images' },
+    { fileName: '0000000001.png', imagesDir: 'C:\\Windows\\System32' },
+    { fileName: '0000000001.png', imagesDir: 'D:\\tmp\\clipboard-history\\images\n' },
+  ]) {
+    assert.equal(resolveClipboardHistoryImagePath(bad, fallback), null)
+  }
+})
+
+test('native-clipboard-changed-v1 enforces unified 800KB UTF-8 text budget', () => {
+  const okText = '中'.repeat(200_000) // 600,000 UTF-8 bytes <= 800,000
+  const parsed = parseNativeManagerCommand({
+    protocolVersion: 1,
+    requestId: 'clip-1',
+    type: 'native-clipboard-changed-v1',
+    payload: { seq: 1, kind: 'text', capturedAt: 1700000000000, text: okText },
+  })
+  assert.equal(parsed.kind, 'native-clipboard-changed')
+  assert.equal(parsed.entry.text.length, 200_000)
+
+  const tooBig = '中'.repeat(270_000) // 810,000 UTF-8 bytes > 800,000
+  assert.throws(() => parseNativeManagerCommand({
+    protocolVersion: 1,
+    requestId: 'clip-2',
+    type: 'native-clipboard-changed-v1',
+    payload: { seq: 2, kind: 'text', capturedAt: 1700000000001, text: tooBig },
+  }))
+})
+
+test('native-clipboard-changed-v1 enforces 256-byte UTF-8 limit on sourceApp', () => {
+  const okApp = '汉'.repeat(85) // 255 UTF-8 bytes <= 256
+  const parsed = parseNativeManagerCommand({
+    protocolVersion: 1,
+    requestId: 'clip-app-ok',
+    type: 'native-clipboard-changed-v1',
+    payload: { seq: 10, kind: 'text', capturedAt: 1700000000010, sourceApp: okApp, text: 'hello' },
+  })
+  assert.equal(parsed.kind, 'native-clipboard-changed')
+  assert.equal(parsed.entry.sourceApp, okApp)
+
+  const tooLongApp = '汉'.repeat(86) // 258 UTF-8 bytes > 256
+  assert.throws(() => parseNativeManagerCommand({
+    protocolVersion: 1,
+    requestId: 'clip-app-bad',
+    type: 'native-clipboard-changed-v1',
+    payload: { seq: 11, kind: 'text', capturedAt: 1700000000011, sourceApp: tooLongApp, text: 'hello' },
+  }))
 })

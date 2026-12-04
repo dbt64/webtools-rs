@@ -1,5 +1,6 @@
 import { isFeatureRef, type FeatureRef } from './feature-contracts.ts'
 import { validateInvocationContext, type InvocationContext } from 'webtools-plugin-sdk/internal/web/invocation-context.mjs'
+import type { WindowContextInfo } from 'webtools-plugin-sdk/internal/web/capability-methods.mjs'
 
 export const FEATURE_INVOCATION_MAX_BYTES = 16 * 1024
 export const FEATURE_INVOCATION_RESULT_MAX_BYTES = 256
@@ -29,6 +30,7 @@ export interface FeatureInvocationRequest {
   readonly source: 'launcher' | 'super-panel' | 'hotkey'
   readonly context?: InvocationContext & { readonly capturedAtUnixMs: number }
   readonly quickResult?: { readonly version: 1 }
+  readonly activeWindow?: WindowContextInfo
 }
 
 export type FeatureInvocationResult =
@@ -70,9 +72,33 @@ export function isFeatureInvocationRequestId(value: unknown): value is string {
   return typeof value === 'string' && requestIdPattern.test(value)
 }
 
+function parseActiveWindowContext(value: unknown): WindowContextInfo | null {
+  if (!hasExactOwnFields(value, ['processName', 'className', 'title', 'pid', 'rect'])) return null
+  if (typeof value.processName !== 'string' || value.processName.length > 128) return null
+  if (typeof value.className !== 'string' || value.className.length > 128) return null
+  if (typeof value.title !== 'string' || value.title.length > 512) return null
+  if (!Number.isSafeInteger(value.pid) || (value.pid as number) < 0 || (value.pid as number) > 0xFFFF_FFFF) return null
+  const rawRect = value.rect
+  if (!hasExactOwnFields(rawRect, ['x', 'y', 'width', 'height'])) return null
+  if (!['x', 'y', 'width', 'height'].every(k => Number.isSafeInteger(rawRect[k]))
+    || (rawRect.width as number) < 0 || (rawRect.height as number) < 0) return null
+  return {
+    processName: value.processName,
+    className: value.className,
+    title: value.title,
+    pid: value.pid as number,
+    rect: {
+      x: rawRect.x as number,
+      y: rawRect.y as number,
+      width: rawRect.width as number,
+      height: rawRect.height as number,
+    },
+  }
+}
+
 /** Closed, bounded Native request; optional text is captured for this exact Feature click. */
 export function parseFeatureInvocationRequest(value: unknown): FeatureInvocationRequest | null {
-  const optional = value && typeof value === 'object' ? ['context', 'quickResult'].filter(key => Object.hasOwn(value, key)) : []
+  const optional = value && typeof value === 'object' ? ['context', 'quickResult', 'activeWindow'].filter(key => Object.hasOwn(value, key)) : []
   if (!hasExactOwnFields(value, ['requestId', 'ref', 'source', ...optional])
     || !isFeatureInvocationRequestId(value.requestId)
     || !isFeatureRef(value.ref)
@@ -81,11 +107,14 @@ export function parseFeatureInvocationRequest(value: unknown): FeatureInvocation
     || value.source !== 'super-panel' || !optional.includes('context')
     || Object.getOwnPropertyDescriptor(value.context ?? {}, 'type')?.value !== 'text'
     || Object.getOwnPropertyDescriptor(value.context ?? {}, 'source')?.value !== 'selected-text')) return null
+  const activeWindow = optional.includes('activeWindow') ? parseActiveWindowContext(value.activeWindow) : undefined
+  if (optional.includes('activeWindow') && !activeWindow) return null
   const request: FeatureInvocationRequest = {
     requestId: value.requestId,
     ref: { pluginId: value.ref.pluginId, featureId: value.ref.featureId },
     source: value.source,
     ...(optional.includes('quickResult') ? { quickResult: { version: 1 as const } } : {}),
+    ...(activeWindow ? { activeWindow } : {}),
   }
   if (Object.hasOwn(value, 'context')) {
     const context = value.context
@@ -106,7 +135,7 @@ export function parseFeatureInvocationRequest(value: unknown): FeatureInvocation
       return withinJsonByteLimit({ ...request, context: normalized }, FEATURE_INVOCATION_MAX_BYTES) ? { ...request, context: normalized } : null
     } catch { return null }
   }
-  return withinJsonByteLimit(request, 1024) ? request : null
+  return withinJsonByteLimit(request, activeWindow ? FEATURE_INVOCATION_MAX_BYTES : 1024) ? request : null
 }
 
 /** Closed response parser so Native can reject malformed or mismatched acknowledgements. */

@@ -60,7 +60,10 @@ parentPort.on('message', event => {
     if (typeof handler !== 'function') throw new Error('Node command module must export a command handler function.')
     const grants: readonly string[] = message.capabilities
     const webtools = Object.freeze({
-      context: Object.freeze({ current: () => request('context.current', null) }),
+      context: Object.freeze({
+        current: () => request('context.current', null),
+        activeWindow: () => request('context.activeWindow', null),
+      }),
       shortcuts: Object.freeze({ current: () => request('shortcuts.current', null) }),
       tasks: Object.freeze({ request: (input: unknown) => request('tasks.request', input), list: () => request('tasks.list', null), remove: (code: string) => request('tasks.remove', { code }) }),
       config: Object.freeze({ get: () => request('config.get', null),

@@ -35,7 +35,7 @@ export interface FeatureInvocationDependencies {
   isWebFeature?(ref: FeatureRef): boolean
   authorizeWeb?(ref: FeatureRef, dispatch: (authority: WebFeatureAuthority) => Promise<void>): Promise<{ completion: Promise<void> }>
   openWeb?(requestId: string, authority: WebFeatureAuthority, context?: InvocationTextContext): Promise<void>
-  activateWebFeature?(ref: FeatureRef, context?: InvocationTextContext, surface?: 'launcher' | 'super-panel' | 'hotkey', quickResult?: NodeCommandOptions): Promise<FeatureActivationOutcome | void>
+  activateWebFeature?(ref: FeatureRef, context?: InvocationTextContext, surface?: 'launcher' | 'super-panel' | 'hotkey', quickResult?: NodeCommandOptions, activeWindow?: import('webtools-plugin-sdk/internal/web/capability-methods.mjs').WindowContextInfo): Promise<FeatureActivationOutcome | void>
   supportsQuickResult?(): boolean
   publishQuickResult?(payload: FeatureQuickResultPayload): Promise<void>
   clearQuickResult?(binding: FeatureResultControl): Promise<void>
@@ -168,7 +168,7 @@ export class FeatureInvocationService {
           const options: NodeCommandOptions | undefined = request.quickResult ? { resultTarget: 'super-panel', signal: entry.abort.signal,
             effects: this.deps.quickResultEffects?.(binding, entry.abort.signal) } : undefined
           if (options) this.displayed = null
-          const outcome = await this.deps.activateWebFeature(request.ref, runtimeContext(age()), request.source, options)
+          const outcome = await this.deps.activateWebFeature(request.ref, runtimeContext(age()), request.source, options, request.activeWindow)
           if (entry.abort.signal.aborted || this.replay.get(request.requestId) !== entry) return result(request.requestId, 'cancelled', 'cancelled')
           if (request.quickResult && outcome?.status === 'completed' && outcome.result) {
             const payload = parseFeatureQuickResultPayload({ resultVersion: 1, ...binding, text: outcome.result.text })

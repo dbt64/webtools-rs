@@ -1,6 +1,5 @@
-import { BridgeWireError, measureUtf8, type JsonValue } from 'webtools-plugin-sdk/internal/web/protocol.mjs'
-import { validateCapabilityRequest, validateCapabilityResult, type CapabilityRequest } from 'webtools-plugin-sdk/internal/web/capability-methods.mjs'
-import type { CapabilityV2 } from 'webtools-plugin-sdk/internal/runtime/manifest-v2.mjs'
+import { BridgeWireError, type JsonValue } from 'webtools-plugin-sdk/internal/web/protocol.mjs'
+import { validateCapabilityRequest, validateCapabilityResult, type CapabilityRequest, type ClipboardHistoryPage, type ClipboardHistoryQuery, type CursorPoint, type HostInfo, type HostRedirectInput, type KeyboardModifier, type MouseButton, type PixelColorInfo, type WindowContextInfo } from 'webtools-plugin-sdk/internal/web/capability-methods.mjs'
 import type { PluginConsent } from './permission-broker.ts'
 import type { PluginStore } from './plugin-store.ts'
 import { isWebFeatureAuthority, type WebFeatureAuthority, type WebCapability } from './web-feature-authority.ts'
@@ -35,21 +34,52 @@ export interface WebCapabilityEffects {
   clipboardWriteImage?(dataUrl: string): Promise<void>
   clipboardReadFiles?(): Promise<string[]>
   clipboardWriteFiles?(paths: string[]): Promise<void>
+  clipboardHistory?(query: ClipboardHistoryQuery): Promise<ClipboardHistoryPage>
+  clipboardReadHistoryImage?(seq: number, thumbnail?: boolean): Promise<string | null>
   externalOpen?(url: string): Promise<void>
   choosePaths?(kind: 'file' | 'directory', multiple: boolean): Promise<string[]>
   openPath?(path: string): Promise<string>
   notify?(title: string, body: string): Promise<void>
-  pasteText?(text: string): Promise<void>
-  pasteClipboard?(): Promise<void>
+  pasteText?(text: string, mode?: import('webtools-plugin-sdk/internal/web/capability-methods.mjs').PasteCallMode): Promise<void>
+  pasteFiles?(paths: string[], mode?: import('webtools-plugin-sdk/internal/web/capability-methods.mjs').PasteCallMode): Promise<void>
+  pasteClipboard?(mode?: import('webtools-plugin-sdk/internal/web/capability-methods.mjs').PasteCallMode): Promise<void>
+  keyboardTap?(key: string, modifiers?: KeyboardModifier[]): Promise<void>
+  typeText?(text: string): Promise<void>
+  mouseMove?(x: number, y: number): Promise<void>
+  mouseClick?(button?: MouseButton, double?: boolean): Promise<void>
+  getCursorPoint?(): Promise<CursorPoint>
+  getPixelColor?(x: number, y: number): Promise<PixelColorInfo>
+  startFileDrag?(files: string[], icon?: string, webContents?: unknown): Promise<void>
+  getHostInfo?(): HostInfo
+  hideCurrentWindow?(): Promise<void>
+  returnToLauncher?(): Promise<void>
+  redirectFeature?(input: HostRedirectInput & { depth?: number }): Promise<void>
   getDisplays?(): Promise<ScreenDisplayInfo[]>
   captureScreen?(displayId?: string): Promise<string>
   getFeatureShortcut?(pluginId: string, featureId: string): string | null
 }
 interface Dependencies {
   authority: WebFeatureAuthority; store: PluginStore; effects: WebCapabilityEffects
-  isRuntimeCurrent(): boolean; context?: InvocationTextContext; now?: () => number
-  /** Node commands consume one activation gesture; the web runtime also shows a Host confirmation. */
-  requireExternalConfirmation?: boolean
+  isRuntimeCurrent(): boolean; context?: InvocationTextContext; activeWindow?: WindowContextInfo | null; redirectDepth?: number; now?: () => number
+}
+const DRAG_LOCAL_DRIVE_PATH = /^[a-z]:[\\/]/i
+const DRAG_ICON_DATA_URL = /^data:image\/png;base64,[a-z0-9+/]+=*$/iu
+const DRAG_ICON_MAX_LENGTH = 524_288
+
+/** 宿主权威校验：仅放行本地盘符绝对路径，拒绝 UNC、设备路径（\\?\ / \\.\）、.. 与盘符后的 NTFS ADS。 */
+export function isSafeLocalDragFilePath(filePath: unknown): filePath is string {
+  if (typeof filePath !== 'string' || filePath.length === 0 || filePath.length > 4096) return false
+  if (/[\u0000-\u001f\u007f]/.test(filePath)) return false
+  if (!DRAG_LOCAL_DRIVE_PATH.test(filePath)) return false
+  // 禁止盘符之后的冒号（拦截 NTFS ADS，如 C:\a.txt:hidden）
+  if (filePath.slice(2).includes(':')) return false
+  if (filePath.slice(3).split(/[\\/]+/).includes('..')) return false
+  return true
+}
+
+/** 宿主权威校验：拖拽图标仅允许 PNG DataURL，禁止本地/UNC 文件路径与非法 base64。 */
+export function isSafeDragIconDataUrl(icon: unknown): icon is string {
+  return typeof icon === 'string' && icon.length > 0 && icon.length <= DRAG_ICON_MAX_LENGTH && DRAG_ICON_DATA_URL.test(icon)
 }
 /** Reuse SharedAIService; retain only output usage internally and strip provider metadata. */
 export async function completeSharedAIForWeb(service: Pick<SharedAIService, 'complete'>, prompt: string, signal: AbortSignal) {
@@ -71,9 +101,12 @@ function abortable<T>(work: Promise<T>, signal: AbortSignal): Promise<T> {
 export class WebHostCapabilities {
   private readonly deps: Dependencies
   private readonly now: () => number
+  private readonly redirectDepth: number
   private readonly controller = new AbortController()
   private readonly rates = new Map<string, number[]>()
+  private readonly typeTextWindow: Array<{ at: number; chars: number }> = []
   private context: InvocationContext | null = null
+  private activeWindow: WindowContextInfo | null = null
   private contextCreatedAt = 0
   private contextDelivered = false
   private contextExpired = false
@@ -82,11 +115,22 @@ export class WebHostCapabilities {
   private removeRevoke: () => void = () => {}
   constructor(deps: Dependencies) {
     if (!isWebFeatureAuthority(deps.authority) || !deps.authority.isCurrent()) fail('UNAUTHORIZED')
-    this.deps = { authority: deps.authority, store: deps.store, effects: deps.effects, isRuntimeCurrent: deps.isRuntimeCurrent,
-      requireExternalConfirmation: deps.requireExternalConfirmation }
+    this.deps = { authority: deps.authority, store: deps.store, effects: deps.effects, isRuntimeCurrent: deps.isRuntimeCurrent }
     this.now = deps.now ?? (() => performance.now())
+    this.redirectDepth = deps.redirectDepth ?? 0
     this.setContext(deps.context)
+    this.setActiveWindow(deps.activeWindow)
     this.removeRevoke = deps.authority.onRevoke(() => this.dispose())
+  }
+  setActiveWindow(window?: WindowContextInfo | null): void {
+    if (!window) { this.activeWindow = null; return }
+    this.activeWindow = Object.freeze({
+      processName: window.processName,
+      className: window.className,
+      title: window.title,
+      pid: window.pid,
+      rect: Object.freeze({ ...window.rect }),
+    })
   }
   setContext(input?: InvocationTextContext): void {
     this.context = null; this.contextDelivered = false; this.contextExpired = false; clearTimeout(this.contextTimer)
@@ -122,16 +166,14 @@ export class WebHostCapabilities {
     if (times.length >= limit) fail('LIMIT_EXCEEDED')
     times.push(now); this.rates.set(name, times)
   }
-  private async consent(kind: 'ai' | 'clipboard' | 'external', text: string, signal: AbortSignal, capability: CapabilityV2): Promise<void> {
-    this.check(signal, capability)
-    if (!this.deps.effects.hasForegroundGesture()) fail('USER_CANCELLED')
-    const manifest = this.deps.authority.snapshot.manifest
-    const preview = text.length > 4096 ? `${text.slice(0, 4096)}\n…（预览已缩略，共 ${measureUtf8(text)} UTF-8 字节）` : text
-    const accepted = await abortable(this.deps.effects.confirm({ kind, pluginId: manifest.id, name: manifest.name,
-      version: manifest.version, manifestVersion: manifest.manifestVersion,
-      ...(manifest.manifestVersion === 3 ? { runtimeKind: manifest.runtime.kind } : {}), preview }, signal), signal)
-    this.check(signal, capability)
-    if (!accepted) fail('USER_CANCELLED')
+  private consumeTypeTextBudget(chars: number): void {
+    const now = this.now()
+    while (this.typeTextWindow.length > 0 && now - this.typeTextWindow[0].at >= 60_000) {
+      this.typeTextWindow.shift()
+    }
+    const used = this.typeTextWindow.reduce((sum, entry) => sum + entry.chars, 0)
+    if (used + chars > 12_000) fail('LIMIT_EXCEEDED')
+    this.typeTextWindow.push({ at: now, chars })
   }
   async dispatch(value: CapabilityRequest, inputSignal: AbortSignal): Promise<JsonValue> {
     const request = validateCapabilityRequest(value.method, value.payload)
@@ -192,7 +234,7 @@ export class WebHostCapabilities {
           this.check(signal, 'system.input.paste')
           if (!this.deps.effects.hasForegroundGesture()) return fail('USER_CANCELLED')
           if (!this.deps.effects.pasteText) return fail('NOT_AVAILABLE')
-          await abortable(this.deps.effects.pasteText(request.payload.text), signal)
+          await abortable(this.deps.effects.pasteText(request.payload.text, request.payload.mode), signal)
           this.check(signal, 'system.input.paste'); return null
         }
         case 'system.pasteImage': {
@@ -200,22 +242,26 @@ export class WebHostCapabilities {
           if (!this.deps.effects.hasForegroundGesture()) return fail('USER_CANCELLED')
           if (!this.deps.effects.clipboardWriteImage || !this.deps.effects.pasteClipboard) return fail('NOT_AVAILABLE')
           await abortable(this.deps.effects.clipboardWriteImage(request.payload.dataUrl), signal)
-          await abortable(this.deps.effects.pasteClipboard(), signal)
+          await abortable(this.deps.effects.pasteClipboard(request.payload.mode), signal)
           this.check(signal, 'system.input.paste'); return null
         }
         case 'system.pasteFiles': {
           this.check(signal, 'system.input.paste')
           if (!this.deps.effects.hasForegroundGesture()) return fail('USER_CANCELLED')
-          if (!this.deps.effects.clipboardWriteFiles || !this.deps.effects.pasteClipboard) return fail('NOT_AVAILABLE')
-          await abortable(this.deps.effects.clipboardWriteFiles(request.payload.paths), signal)
-          await abortable(this.deps.effects.pasteClipboard(), signal)
+          if (this.deps.effects.pasteFiles) {
+            await abortable(this.deps.effects.pasteFiles(request.payload.paths, request.payload.mode), signal)
+          } else {
+            if (!this.deps.effects.clipboardWriteFiles || !this.deps.effects.pasteClipboard) return fail('NOT_AVAILABLE')
+            await abortable(this.deps.effects.clipboardWriteFiles(request.payload.paths), signal)
+            await abortable(this.deps.effects.pasteClipboard(request.payload.mode), signal)
+          }
           this.check(signal, 'system.input.paste'); return null
         }
         case 'system.pasteClipboard': {
           this.check(signal, 'system.input.paste')
           if (!this.deps.effects.hasForegroundGesture()) return fail('USER_CANCELLED')
           if (!this.deps.effects.pasteClipboard) return fail('NOT_AVAILABLE')
-          await abortable(this.deps.effects.pasteClipboard(), signal)
+          await abortable(this.deps.effects.pasteClipboard(request.payload?.mode), signal)
           this.check(signal, 'system.input.paste'); return null
         }
         case 'system.notify': {
@@ -267,6 +313,29 @@ export class WebHostCapabilities {
           }
           this.check(signal, 'clipboard.write'); return null
         }
+        case 'clipboard.history': {
+          this.check(signal, 'clipboard.history.read')
+          if (!this.deps.effects.clipboardHistory) return fail('NOT_AVAILABLE')
+          const result = await abortable(this.deps.effects.clipboardHistory(request.payload), signal)
+          this.check(signal, 'clipboard.history.read')
+          validateCapabilityResult(request.method, result); return result as unknown as JsonValue
+        }
+        case 'clipboard.readHistoryImage': {
+          this.check(signal, 'clipboard.history.read')
+          if (!this.deps.effects.clipboardReadHistoryImage) return fail('NOT_AVAILABLE')
+          const result = await abortable(this.deps.effects.clipboardReadHistoryImage(request.payload.seq, request.payload.thumbnail), signal)
+          this.check(signal, 'clipboard.history.read')
+          validateCapabilityResult(request.method, result); return result
+        }
+        case 'clipboard.subscribe': case 'clipboard.unsubscribe': return fail('NOT_AVAILABLE')
+        case 'context.activeWindow': {
+          const result = this.activeWindow ? {
+            ...this.activeWindow,
+            rect: { ...this.activeWindow.rect },
+          } : null
+          validateCapabilityResult(request.method, result)
+          return result as unknown as JsonValue
+        }
         case 'files.select': {
           this.check(signal, 'system.file.select')
           if (!this.deps.effects.choosePaths) return fail('NOT_AVAILABLE')
@@ -280,6 +349,102 @@ export class WebHostCapabilities {
           if (!this.deps.effects.hasForegroundGesture()) return fail('USER_CANCELLED')
           if (await this.deps.effects.openPath(request.payload.path)) return fail('NOT_AVAILABLE')
           this.check(signal, 'system.path.open'); return null
+        }
+        case 'files.startDrag': {
+          this.check(signal, 'system.file.drag')
+          if (!this.deps.effects.startFileDrag) return fail('NOT_AVAILABLE')
+          if (!this.deps.effects.hasForegroundGesture()) return fail('USER_CANCELLED')
+          if (!request.payload.files.every(isSafeLocalDragFilePath)) return fail('INVALID_REQUEST')
+          if (request.payload.icon !== undefined && !isSafeDragIconDataUrl(request.payload.icon)) return fail('INVALID_REQUEST')
+          await abortable(this.deps.effects.startFileDrag(request.payload.files, request.payload.icon), signal)
+          this.check(signal, 'system.file.drag'); return null
+        }
+        case 'system.keyboardTap': {
+          this.check(signal, 'system.input.simulate')
+          if (!this.deps.effects.keyboardTap) return fail('NOT_AVAILABLE')
+          if (!this.deps.effects.hasForegroundGesture()) return fail('USER_CANCELLED')
+          await abortable(this.deps.effects.keyboardTap(request.payload.key, request.payload.modifiers), signal)
+          this.check(signal, 'system.input.simulate'); return null
+        }
+        case 'system.typeText': {
+          this.check(signal, 'system.input.simulate')
+          if (!this.deps.effects.typeText) return fail('NOT_AVAILABLE')
+          if (!this.deps.effects.hasForegroundGesture()) return fail('USER_CANCELLED')
+          let chars = 0
+          for (const _ch of request.payload.text) chars++
+          this.consumeTypeTextBudget(chars)
+          await abortable(this.deps.effects.typeText(request.payload.text), signal)
+          this.check(signal, 'system.input.simulate'); return null
+        }
+        case 'system.mouseMove': {
+          this.check(signal, 'system.input.simulate')
+          if (!this.deps.effects.mouseMove) return fail('NOT_AVAILABLE')
+          if (!this.deps.effects.hasForegroundGesture()) return fail('USER_CANCELLED')
+          await abortable(this.deps.effects.mouseMove(request.payload.x, request.payload.y), signal)
+          this.check(signal, 'system.input.simulate'); return null
+        }
+        case 'system.mouseClick': {
+          this.check(signal, 'system.input.simulate')
+          if (!this.deps.effects.mouseClick) return fail('NOT_AVAILABLE')
+          if (!this.deps.effects.hasForegroundGesture()) return fail('USER_CANCELLED')
+          await abortable(this.deps.effects.mouseClick(request.payload?.button, request.payload?.double), signal)
+          this.check(signal, 'system.input.simulate'); return null
+        }
+        case 'system.getCursorPoint': {
+          // 允许 system.input.simulate 或 system.screen.capture 任一授权只读读取光标坐标，方便取色插件无需申请模拟输入权限
+          if (!this.deps.authority.isCurrent('system.input.simulate') && !this.deps.authority.isCurrent('system.screen.capture')) return fail('PERMISSION_DENIED')
+          if (!this.deps.effects.getCursorPoint) return fail('NOT_AVAILABLE')
+          const point = await abortable(this.deps.effects.getCursorPoint(), signal)
+          if (!this.deps.authority.isCurrent('system.input.simulate') && !this.deps.authority.isCurrent('system.screen.capture')) return fail('PERMISSION_DENIED')
+          validateCapabilityResult(request.method, point)
+          return { x: point.x, y: point.y }
+        }
+        case 'system.getPixelColor': {
+          this.check(signal, 'system.screen.capture')
+          if (!this.deps.effects.getPixelColor) return fail('NOT_AVAILABLE')
+          const color = await abortable(this.deps.effects.getPixelColor(request.payload.x, request.payload.y), signal)
+          this.check(signal, 'system.screen.capture')
+          validateCapabilityResult(request.method, color)
+          return { hex: color.hex, r: color.r, g: color.g, b: color.b, x: color.x, y: color.y }
+        }
+        case 'host.info': {
+          if (!this.deps.effects.getHostInfo) return fail('NOT_AVAILABLE')
+          const info = this.deps.effects.getHostInfo()
+          const result = {
+            appName: info.appName,
+            appVersion: info.appVersion,
+            protocolMajor: info.protocolMajor,
+            platform: info.platform,
+            arch: info.arch,
+            supportedCapabilities: [...info.supportedCapabilities],
+          }
+          validateCapabilityResult(request.method, result)
+          return result
+        }
+        case 'host.hideWindow': {
+          this.check(signal, 'plugin.window.manage')
+          if (!this.deps.effects.hideCurrentWindow) return fail('NOT_AVAILABLE')
+          await abortable(this.deps.effects.hideCurrentWindow(), signal)
+          return null
+        }
+        case 'host.returnToLauncher': {
+          this.check(signal, 'plugin.window.manage')
+          if (!this.deps.effects.returnToLauncher) return fail('NOT_AVAILABLE')
+          if (!this.deps.effects.hasForegroundGesture()) return fail('USER_CANCELLED')
+          await abortable(this.deps.effects.returnToLauncher(), signal)
+          this.check(signal, 'plugin.window.manage')
+          return null
+        }
+        case 'host.redirect': {
+          this.check(signal, 'plugin.navigation')
+          if (!this.deps.effects.redirectFeature) return fail('NOT_AVAILABLE')
+          if (this.redirectDepth >= 1) {
+            throw Object.assign(new Error('Redirect depth exceeded'), { code: 'REDIRECT_DEPTH_EXCEEDED' })
+          }
+          if (!this.deps.effects.hasForegroundGesture()) return fail('USER_CANCELLED')
+          this.rate('redirect', 20)
+          await abortable(this.deps.effects.redirectFeature({ ...request.payload, depth: this.redirectDepth }), signal)
+          this.check(signal, 'plugin.navigation'); return null
         }
         case 'context.current': {
           if (this.contextExpired || this.context && this.now() >= this.contextCreatedAt + (this.contextDelivered ? 600000 : 30000)) {
@@ -337,11 +502,10 @@ export class WebHostCapabilities {
         case 'ai.complete': {
           this.check(signal, 'sharedAI.complete')
           if (this.aiBusy) fail('LIMIT_EXCEEDED')
-          this.rate('ai', 5); this.aiBusy = true
+          if (!this.deps.effects.hasForegroundGesture()) return fail('USER_CANCELLED')
+          this.rate('ai', 15); this.aiBusy = true
           try {
             if (!await abortable(this.deps.effects.isAIConfigured(), signal)) fail('NOT_AVAILABLE')
-            this.check(signal, 'sharedAI.complete')
-            await this.consent('ai', request.payload.prompt, signal, 'sharedAI.complete')
             this.check(signal, 'sharedAI.complete')
             const response = await abortable(this.deps.effects.completeAI(request.payload.prompt, signal), signal)
             this.check(signal, 'sharedAI.complete')
@@ -353,28 +517,30 @@ export class WebHostCapabilities {
         case 'external.open':
           this.check(signal, 'external.open')
           if (!this.deps.effects.externalOpen) return fail('NOT_AVAILABLE')
-          if (this.deps.requireExternalConfirmation === false) {
-            if (!this.deps.effects.hasForegroundGesture()) return fail('USER_CANCELLED')
-          } else {
-            await this.consent('external', request.payload.url, signal, 'external.open')
-          }
-          this.check(signal, 'external.open')
-          await this.deps.effects.externalOpen(request.payload.url)
+          // 已在 Manager 授予 external.open 权限时，仅校验真实前台手势即直接打开，与 files.openPath / system.browserOpen 保持一致
+          if (!this.deps.effects.hasForegroundGesture()) return fail('USER_CANCELLED')
+          await abortable(this.deps.effects.externalOpen(request.payload.url), signal)
           this.check(signal, 'external.open')
           return null
         case 'clipboard.write':
-          this.check(signal, 'clipboard.write'); this.rate('clipboard', 5)
-          await this.consent('clipboard', request.payload.text, signal, 'clipboard.write')
-          this.check(signal, 'clipboard.write'); await abortable(Promise.resolve(this.deps.effects.clipboardWrite(request.payload.text)), signal); return null
+          this.check(signal, 'clipboard.write')
+          // 已在 Manager 授予 clipboard.write 权限时，与 clipboard.writeImage / clipboard.writeFiles 对齐：校验前台手势直接静默写入，不再反复弹确认框与限流
+          if (!this.deps.effects.hasForegroundGesture()) return fail('USER_CANCELLED')
+          await abortable(Promise.resolve(this.deps.effects.clipboardWrite(request.payload.text)), signal)
+          this.check(signal, 'clipboard.write')
+          return null
       }
       return fail('NOT_AVAILABLE')
     } catch (error) {
       if (error instanceof BridgeWireError) throw error
       this.check(signal)
       const code = error && typeof error === 'object' && 'code' in error ? error.code : undefined
+      if (code === 'REDIRECT_DEPTH_EXCEEDED' || code === 'CONTEXT_NOT_ACCEPTED') throw error
       if (code === 'CONFIGURATION_NOT_DECLARED' || code === 'CONFIGURATION_KEY_NOT_FOUND' || code === 'CONFIG_INCOMPATIBLE') return fail(code)
-      if (code === 'SCREEN_CAPTURE_UNAVAILABLE') return fail('NOT_AVAILABLE')
-      return fail(code === 'STORAGE_LIMIT' ? 'LIMIT_EXCEEDED' : code === 'INVALID_INPUT' ? 'INVALID_REQUEST' : 'INTERNAL_ERROR')
+      if (code === 'SCREEN_CAPTURE_UNAVAILABLE' || code === 'NOT_AVAILABLE' || code === 'FEATURE_UNAVAILABLE' || code === 'UNSUPPORTED_FEATURE_KIND') return fail('NOT_AVAILABLE')
+      if (code === 'LIMIT_EXCEEDED' || code === 'STORAGE_LIMIT') return fail('LIMIT_EXCEEDED')
+      if (code === 'INVALID_INPUT' || code === 'UNSUPPORTED_COMBINATION' || code === 'INVALID_REQUEST') return fail('INVALID_REQUEST')
+      return fail('INTERNAL_ERROR')
     }
   }
 }

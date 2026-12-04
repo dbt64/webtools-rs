@@ -2,6 +2,7 @@
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { Check, ChevronDown, ChevronRight, CircleAlert, CircleCheck, Copy, ExternalLink, Keyboard, Languages, PackagePlus, Plug, Puzzle, RefreshCw, ShieldCheck, X } from '@lucide/vue'
 import type { InstalledPluginCapability as PluginCapability, PluginInstallResult, PluginSummary } from '../../shared/plugin-contracts.ts'
+import { PLUGIN_PERMISSION_GROUPS } from '../../shared/capability-labels.ts'
 import type { BuiltinEntryDTO, CatalogEntryDTO, PluginRef } from '../../shared/plugin-catalog-contracts.ts'
 import type { PluginFeatureShortcut } from '../../shared/domain.ts'
 import { catalogFeatureRows, catalogFeatureSummary, catalogKey, catalogRef, catalogPresentation, type CatalogFeatureRow } from './catalog-view-model.ts'
@@ -44,12 +45,7 @@ const detailTabs = [
 ] as const
 type DetailTab = typeof detailTabs[number]['id']
 const detailTab = ref<DetailTab>('features')
-const permissionGroups: { id: string; label: string; shortLabel: string; capabilities: PluginCapability[] }[] = [
-  { id: 'windows', label: '文件与窗口', shortLabel: '文件窗口', capabilities: ['manager.page', 'plugin.window.manage', 'system.file.select', 'system.path.open', 'external.open', 'network.domains'] },
-  { id: 'clipboard', label: '剪贴板与系统', shortLabel: '系统剪贴', capabilities: ['clipboard.read', 'clipboard.current.read', 'clipboard.write', 'system.notification', 'system.input.paste', 'system.screen.capture'] },
-  { id: 'data', label: '数据与后台', shortLabel: '数据任务', capabilities: ['plugin.storage.read', 'plugin.storage.write', 'plugin.config.read', 'plugin.config.write', 'plugin.tasks'] },
-  { id: 'ai', label: 'AI 与专用工具', shortLabel: 'AI 与工具', capabilities: ['sharedAI.complete', 'system.media.transcode', 'system.media.image', 'system.browser.automation'] },
-]
+const permissionGroups = PLUGIN_PERMISSION_GROUPS
 const permissionFilter = ref('all')
 const visiblePermissionGroups = computed(() => permissionGroups
   .map(group => ({ ...group, rows: permissionRows.value.filter(row => group.capabilities.includes(row.id)) }))

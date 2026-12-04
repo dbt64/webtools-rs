@@ -28,6 +28,7 @@ impl PanelController {
     pub fn new(
         text: String,
         context: Option<ShellContext>,
+        window_info: Option<crate::visual::WorkWindowInfo>,
         rows: &[FeatureRow],
         events: Sender<AppEvent>,
         settings: Rc<RefCell<PanelSettingsController>>,
@@ -122,7 +123,7 @@ impl PanelController {
         panel.ui.on_consent_cancelled(move || {
             let _ = tx.send(AppEvent::AIConsentDecision(false));
         });
-        panel.set_context(text, context, None, None, rows);
+        panel.set_context(text, context, None, window_info, rows);
         Ok(panel)
     }
     #[allow(dead_code)]
@@ -351,8 +352,11 @@ impl PanelController {
         }
         let is_board = self.ui.get_mode() == "board";
         let has_explorer = self.has_explorer_context();
+        let proc_name = self.window_info.as_ref().map(|w| w.process_name.as_str());
+        let class_name = self.window_info.as_ref().map(|w| w.class_name.as_str());
         if is_board {
-            let available = panel_model::pinned_rows(rows, &self.pins);
+            // 九宫格快捷板同样遵守声明式 windowFilter，限定特定应用的功能仅在目标窗口显示
+            let available = panel_model::board_rows_for_window(rows, &self.pins, proc_name, class_name);
             let pages = (available.len().div_ceil(9)).max(1);
             self.page = self.page.min(pages - 1);
             let page = available
@@ -401,7 +405,10 @@ impl PanelController {
         {
             let selection =
                 panel_model::selection_for(&self.context, &self.text, self.captured_image.as_ref());
-            let visible = panel_model::visible(rows, selection.as_ref());
+            let visible: Vec<_> = panel_model::visible(rows, selection.as_ref())
+                .into_iter()
+                .filter(|row| webtools_ipc::projection::matches_window_filter(row, proc_name, class_name))
+                .collect();
             let mut ordered = Vec::new();
             let mut seen = Vec::<(String, String)>::new();
             for row in panel_model::pinned_rows(rows, &self.pins) {

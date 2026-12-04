@@ -14,8 +14,8 @@ import type { PluginRuntimeDiagnostics } from './plugin-runtime-diagnostics.ts'
 import { pluginRuntimeSession } from './plugin-runtime-session.ts'
 import { nextRuntimeGeneration } from './runtime-generation.ts'
 import type { PluginThemeSource } from './plugin-window-theme.ts'
-import { BridgeWireError, type JsonValue } from 'webtools-plugin-sdk/internal/web/protocol.mjs'
-import type { CapabilityRequest } from 'webtools-plugin-sdk/internal/web/capability-methods.mjs'
+import { BridgeWireError, type ClipboardHistoryEntry, type JsonValue } from 'webtools-plugin-sdk/internal/web/protocol.mjs'
+import type { CapabilityRequest, WindowContextInfo } from 'webtools-plugin-sdk/internal/web/capability-methods.mjs'
 import type { PluginSearchUiAction } from './plugin-window-chrome-contract.ts'
 
 const LOAD_TIMEOUT_MS = 15_000
@@ -70,8 +70,9 @@ interface RuntimeInstance {
   ownsAuthority?: boolean
   windowId?: string
   capabilities?: WebHostCapabilities
+  clipboardSubscribed?: boolean
   removeAuthorityListener?: () => void
-  gestureAt?: number
+  gesture?: { at: number; remaining: number }
   errorCode?: string
   releaseSession?: () => Promise<void>
   themeWork?: Promise<void>
@@ -129,7 +130,11 @@ export class WebPluginRuntime {
     private readonly handlePluginMouseDown?: (window: BrowserWindow, point: { x: number; y: number }) => void,
     private readonly startupStage?: (stage: string, frame?: NativeImage) => void,
     private readonly dispatchPluginSearch?: (window: BrowserWindow, action: PluginSearchUiAction) => JsonValue | undefined | Promise<JsonValue | undefined>,
-    private readonly dispatchPluginWindow?: (window: BrowserWindow, windowId: string, request: CapabilityRequest) => Promise<JsonValue>) {
+    private readonly dispatchPluginWindow?: (window: BrowserWindow, windowId: string, request: CapabilityRequest) => Promise<JsonValue>,
+    private readonly clipboardSubscription?: {
+      subscribe(generation: number, listener: (entry: ClipboardHistoryEntry) => void): Promise<void>
+      unsubscribe(generation: number): Promise<void>
+    }) {
     this.getWindow = getWindow
     this.runtimeTestOptions = runtimeTestOptions
     this.getCapabilityDependencies = getCapabilityDependencies
@@ -186,14 +191,14 @@ export class WebPluginRuntime {
     if (runtime?.state === 'READY' && runtime.generation === this.generation) runtime.bridge?.publishEvent('search.result-selected', selection)
   }
 
-  openAuthority(authority: WebFeatureAuthority, context?: InvocationTextContext, options: { windowId?: string; ownsAuthority?: boolean; document?: string } = {}): Promise<WebRuntimeStatus> {
+  openAuthority(authority: WebFeatureAuthority, context?: InvocationTextContext, options: { windowId?: string; ownsAuthority?: boolean; document?: string; activeWindow?: WindowContextInfo | null } = {}): Promise<WebRuntimeStatus> {
     tracePluginRuntimeAcceptance('runtime-open-authority', { pluginId: authority.snapshot.manifest.id, featureId: authority.featureId })
     if (!isWebFeatureAuthority(authority) || !authority.isCurrent()) return Promise.reject(new Error('Web Feature authority unavailable'))
     return this.open(authority.snapshot, authority.featureId, { authority, context, receivedAtUnixMs: Date.now(), ...options })
   }
 
   async open(snapshot: ValidatedPluginRuntimeSnapshot, featureId: string,
-    invocation?: { authority: WebFeatureAuthority; context?: InvocationTextContext; receivedAtUnixMs: number; windowId?: string; ownsAuthority?: boolean; document?: string }): Promise<WebRuntimeStatus> {
+    invocation?: { authority: WebFeatureAuthority; context?: InvocationTextContext; activeWindow?: WindowContextInfo | null; receivedAtUnixMs: number; windowId?: string; ownsAuthority?: boolean; document?: string }): Promise<WebRuntimeStatus> {
     tracePluginRuntimeAcceptance('runtime-open-queued', { pluginId: snapshot.manifest.id, featureId })
     const requestGeneration = ++this.requestGeneration
     const diagnosticRequest: { generation?: number } = {}
@@ -222,7 +227,7 @@ export class WebPluginRuntime {
   }
 
   private async openInternal(snapshot: ValidatedPluginRuntimeSnapshot, featureId: string, requestGeneration: number,
-    invocation?: { authority: WebFeatureAuthority; context?: InvocationTextContext; receivedAtUnixMs: number; windowId?: string; ownsAuthority?: boolean; document?: string },
+    invocation?: { authority: WebFeatureAuthority; context?: InvocationTextContext; activeWindow?: WindowContextInfo | null; receivedAtUnixMs: number; windowId?: string; ownsAuthority?: boolean; document?: string },
     diagnosticRequest: { generation?: number } = {}): Promise<WebRuntimeStatus> {
     tracePluginRuntimeAcceptance('runtime-open-internal', { pluginId: snapshot.manifest.id, featureId })
     // Crash teardown starts outside operationQueue; replacement must still wait for it.
@@ -285,9 +290,9 @@ export class WebPluginRuntime {
         ...(isAcceptanceRuntime() ? ['--plugin-runtime-acceptance'] : []),
         ...(invocation ? [
           ...(invocation.authority.isCurrent('sharedAI.complete') ? ['--webtools-plugin-ai'] : []),
-          ...(invocation.authority.isCurrent('clipboard.write') || invocation.authority.isCurrent('clipboard.current.read') ? ['--webtools-plugin-clipboard'] : []),
-          ...(invocation.authority.isCurrent('system.notification') || invocation.authority.isCurrent('system.input.paste') || invocation.authority.isCurrent('system.screen.capture') || invocation.authority.isCurrent('system.browser.automation') || invocation.authority.isCurrent('system.media.image') || invocation.authority.isCurrent('system.media.transcode') ? ['--webtools-plugin-system'] : []),
-          ...(invocation.authority.isCurrent('system.file.select') || invocation.authority.isCurrent('system.path.open') ? ['--webtools-plugin-files'] : []),
+          ...(invocation.authority.isCurrent('clipboard.write') || invocation.authority.isCurrent('clipboard.current.read') || invocation.authority.isCurrent('clipboard.history.read') ? ['--webtools-plugin-clipboard'] : []),
+          ...(invocation.authority.isCurrent('system.notification') || invocation.authority.isCurrent('system.input.paste') || invocation.authority.isCurrent('system.input.simulate') || invocation.authority.isCurrent('system.screen.capture') || invocation.authority.isCurrent('system.browser.automation') || invocation.authority.isCurrent('system.media.image') || invocation.authority.isCurrent('system.media.transcode') ? ['--webtools-plugin-system'] : []),
+          ...(invocation.authority.isCurrent('system.file.select') || invocation.authority.isCurrent('system.file.drag') || invocation.authority.isCurrent('system.path.open') ? ['--webtools-plugin-files'] : []),
           ...(invocation.authority.isCurrent('plugin.window.manage') ? ['--webtools-plugin-windows', `--webtools-plugin-window-id=${invocation.windowId ?? 'main'}`] : []),
         ] : []),
         ...(nodePreload ? [`--webtools-plugin-runtime=${Buffer.from(JSON.stringify(nodePreload)).toString('base64url')}`] : []),
@@ -311,16 +316,35 @@ export class WebPluginRuntime {
       }
       return window.isFocused() && view.webContents.isFocused()
     }
+    const consumeGesture = (consume: boolean): boolean => {
+      const gesture = runtime.gesture
+      if (!gesture || gesture.remaining <= 0 || runtime.state !== 'READY' || this.active !== runtime || !windowGestureActive()) return false
+      const elapsed = performance.now() - gesture.at
+      // 首次消费允许 5s 内完成；同一手势的连续复合动作（第 2、3 次）允许在 1500ms 短窗口内放行
+      const maxWindowMs = gesture.remaining === 3 ? 5000 : 1500
+      if (elapsed < 0 || elapsed >= maxWindowMs) {
+        runtime.gesture = undefined
+        return false
+      }
+      if (consume) {
+        gesture.remaining -= 1
+        if (gesture.remaining <= 0) runtime.gesture = undefined
+      }
+      return true
+    }
     if (invocation && capabilityDependencies) {
       try {
         runtime.capabilities = new WebHostCapabilities({ authority: invocation.authority, store: capabilityDependencies.store,
           context: invocation.context ? { ...invocation.context, ageMs: invocation.context.ageMs + Math.max(0, Date.now() - invocation.receivedAtUnixMs) } : undefined,
+          activeWindow: invocation.activeWindow ?? null,
           isRuntimeCurrent: () => this.active === runtime && runtime.generation === this.generation && runtime.state === 'READY',
-          effects: { ...capabilityDependencies.effects, hasForegroundGesture: () => {
-            const gestureAt = runtime.gestureAt; runtime.gestureAt = undefined
-            return gestureAt !== undefined && performance.now() - gestureAt >= 0 && performance.now() - gestureAt < 5000 && runtime.state === 'READY'
-              && this.active === runtime && windowGestureActive()
-          } } })
+          effects: {
+            ...capabilityDependencies.effects,
+            ...(capabilityDependencies.effects.startFileDrag
+              ? { startFileDrag: (files, icon) => capabilityDependencies.effects.startFileDrag!(files, icon, view.webContents) }
+              : {}),
+            hasForegroundGesture: () => consumeGesture(true),
+          } })
         runtime.removeAuthorityListener = invocation.authority.onRevoke(() => {
           traceAcceptanceRuntime('authority-revoked', { state: runtime.state, featureId: runtime.featureId })
           void this.closeRuntime(runtime)
@@ -333,13 +357,7 @@ export class WebPluginRuntime {
         current: () => this.active === runtime && runtime.generation === this.generation
           && !['CLOSING', 'CLOSED', 'FAULTED'].includes(runtime.state) && !view.webContents.isDestroyed()
           && (!runtime.authority || runtime.authority.isCurrent()),
-        foregroundGesture: consume => {
-          const at = runtime.gestureAt
-          const allowed = at !== undefined && performance.now() - at >= 0 && performance.now() - at < 5000
-            && runtime.state === 'READY' && windowGestureActive()
-          if (allowed && consume) runtime.gestureAt = undefined
-          return allowed
-        },
+        foregroundGesture: consume => consumeGesture(consume),
       })
     } catch (error) { await this.closeRuntime(runtime); throw error }
     runtime.bridge = new WebPluginBridge({
@@ -375,6 +393,62 @@ export class WebPluginRuntime {
           if (!runtime.authority?.isCurrent('plugin.window.manage')) throw new BridgeWireError('PERMISSION_DENIED')
           if (!this.dispatchPluginWindow) throw new BridgeWireError('NOT_AVAILABLE')
           return this.dispatchPluginWindow(owner, runtime.windowId ?? 'main', request)
+        }
+        if (request.method === 'clipboard.subscribe') {
+          // 剪贴板订阅三端不变量（运行时侧）：
+          // I1. 只要本运行时处于已订阅状态，宿主订阅表必须包含本 generation；
+          // I2. 退订或关闭后本 generation 必须从宿主订阅表移除；
+          // I3. subscribe 失败或 signal 被 abort 时必须回滚退订，不残留已订阅状态。
+          if (signal.aborted) throw new BridgeWireError('CANCELLED')
+          if (this.active !== runtime || runtime.state !== 'READY') throw new BridgeWireError('RUNTIME_CLOSED')
+          if (!runtime.authority?.isCurrent('clipboard.history.read')) throw new BridgeWireError('PERMISSION_DENIED')
+          if (!this.clipboardSubscription) throw new BridgeWireError('NOT_AVAILABLE')
+          if (!runtime.clipboardSubscribed) {
+            runtime.clipboardSubscribed = true
+            let abortReject: (() => void) | undefined
+            const onAbort = () => { abortReject?.() }
+            const abortPromise = new Promise<never>((_, reject) => {
+              abortReject = () => reject(new BridgeWireError('CANCELLED'))
+            })
+            signal.addEventListener('abort', onAbort, { once: true })
+            const subPromise = this.clipboardSubscription.subscribe(runtime.generation, entry => {
+              if (this.active === runtime && runtime.generation === this.generation && runtime.state === 'READY' && runtime.clipboardSubscribed) {
+                runtime.bridge?.publishEvent('clipboard.changed', entry)
+              }
+            })
+            try {
+              await Promise.race([subPromise, abortPromise])
+            } catch (error) {
+              runtime.clipboardSubscribed = false
+              // 若因 abort 提前退出，待底层 subscribe settle 后立即回滚退订（守住 I2/I3）
+              if (signal.aborted) {
+                void subPromise.then(
+                  () => this.clipboardSubscription?.unsubscribe(runtime.generation).catch(() => {}),
+                  () => {},
+                )
+              } else {
+                void this.clipboardSubscription.unsubscribe(runtime.generation).catch(() => {})
+              }
+              throw error instanceof BridgeWireError ? error : new BridgeWireError('NOT_AVAILABLE')
+            } finally {
+              signal.removeEventListener('abort', onAbort)
+            }
+            if (signal.aborted || this.active !== runtime || runtime.state !== 'READY' || !runtime.authority?.isCurrent('clipboard.history.read')) {
+              runtime.clipboardSubscribed = false
+              await this.clipboardSubscription.unsubscribe(runtime.generation).catch(() => {})
+              throw new BridgeWireError(signal.aborted ? 'CANCELLED' : 'RUNTIME_CLOSED')
+            }
+          }
+          return null
+        }
+        if (request.method === 'clipboard.unsubscribe') {
+          if (this.active !== runtime || runtime.state !== 'READY') throw new BridgeWireError('RUNTIME_CLOSED')
+          if (!runtime.authority?.isCurrent('clipboard.history.read')) throw new BridgeWireError('PERMISSION_DENIED')
+          if (runtime.clipboardSubscribed) {
+            runtime.clipboardSubscribed = false
+            await this.clipboardSubscription?.unsubscribe(runtime.generation).catch(() => {})
+          }
+          return null
         }
         if (request.method === 'lifecycle.subscribe') {
           if (this.active !== runtime || runtime.state !== 'READY') throw new BridgeWireError('RUNTIME_CLOSED')
@@ -449,11 +523,14 @@ export class WebPluginRuntime {
       if (input.type === 'keyDown' && this.handleWindowEscape?.(window, input)) {
         event.preventDefault(); return
       }
-      if (input.type === 'keyDown' && !input.isAutoRepeat && !input.control && !input.meta && !input.alt) runtime.gestureAt = performance.now()
+      // 允许带修饰键的组合快捷键（如 Ctrl+Enter / Alt+1 / Ctrl+C）刷新手势，仅忽略纯修饰键单独按下与自动重复
+      if (input.type === 'keyDown' && !input.isAutoRepeat && !['Control', 'Shift', 'Alt', 'Meta', 'Dead', 'Unidentified'].includes(input.key)) {
+        runtime.gesture = { at: performance.now(), remaining: 3 }
+      }
     })
     view.webContents.on('before-mouse-event', (_event, input) => {
       if (input.type === 'mouseDown') {
-        runtime.gestureAt = performance.now()
+        runtime.gesture = { at: performance.now(), remaining: 3 }
         const bounds = view.getBounds()
         this.handlePluginMouseDown?.(window, { x: bounds.x + input.x, y: bounds.y + input.y })
       }
@@ -515,10 +592,11 @@ export class WebPluginRuntime {
     if (runtime.lifecycleSubscribed) runtime.bridge?.publishEvent('lifecycle.changed', { phase: visible ? 'show' : 'hide', featureId: runtime.featureId,
       generation: runtime.generation, entryCount: runtime.entryCount })
   }
-  updateContext(context?: InvocationTextContext): void {
+  updateContext(context?: InvocationTextContext, activeWindow?: WindowContextInfo | null): void {
     const runtime = this.active
     if (!runtime?.capabilities) return
     runtime.capabilities.setContext(context)
+    if (activeWindow !== undefined) runtime.capabilities.setActiveWindow(activeWindow)
     runtime.bridge?.publishEvent('context.changed', null)
   }
 
@@ -762,7 +840,11 @@ export class WebPluginRuntime {
     if (this.active === runtime) this.active = null // Revoke generation and protocol access before touching WebContents.
     runtime.removeThemeListener?.(); runtime.removeThemeListener = undefined
     void this.removeThemeStyles(runtime)
-    runtime.gestureAt = undefined
+    runtime.gesture = undefined
+    if (runtime.clipboardSubscribed) {
+      runtime.clipboardSubscribed = false
+      void this.clipboardSubscription?.unsubscribe(runtime.generation).catch(() => {})
+    }
     runtime.removeAuthorityListener?.(); runtime.removeAuthorityListener = undefined
     runtime.capabilities?.dispose(); runtime.capabilities = undefined
     if (runtime.ownsAuthority !== false) runtime.authority?.revoke()

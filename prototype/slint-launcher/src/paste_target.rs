@@ -57,6 +57,20 @@ fn window_class_name(window: isize) -> String {
     String::from_utf16_lossy(&buf[..len.max(0) as usize])
 }
 
+fn global_paste_mutex() -> &'static std::sync::Mutex<()> {
+    static PASTE_LOCK: std::sync::OnceLock<std::sync::Mutex<()>> = std::sync::OnceLock::new();
+    PASTE_LOCK.get_or_init(|| std::sync::Mutex::new(()))
+}
+
+/// 使用全局互斥锁串行化整段粘贴操作（写剪贴板 → 抢焦 → 发 Ctrl+V），
+/// 防止并发 fire-and-forget PasteUnified 交错覆盖剪贴板或焦点。
+pub fn run_serialized_paste<R>(op: impl FnOnce() -> R) -> R {
+    let _guard = global_paste_mutex()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    op()
+}
+
 impl PasteTarget {
     pub fn capture(window: isize) -> Option<Self> {
         Self::capture_excluding(window, None)
@@ -96,28 +110,46 @@ impl PasteTarget {
         })
     }
 
+    /// 校验已记录的外部目标窗口当前仍然有效、未最小化且属于原线程与进程。
+    pub fn is_valid(self) -> bool {
+        let mut process = 0;
+        self.window != 0
+            && unsafe { IsWindow(self.window as _) } != 0
+            && unsafe { IsIconic(self.window as _) } == 0
+            && unsafe { GetWindowThreadProcessId(self.window as _, &mut process) } == self.thread
+            && process == self.process
+    }
+
     pub fn paste_text(self, text: &str) -> bool {
-        self.activate_and_paste(|| crate::clipboard::set_text(text))
+        run_serialized_paste(|| self.activate_and_paste(true, || crate::clipboard::set_text(text)))
+    }
+
+    /// 原子写入文件路径列表（CF_HDROP + Preferred DropEffect）后激活原活动窗口并发送 Ctrl+V。
+    pub fn paste_files(self, paths: &[String]) -> bool {
+        run_serialized_paste(|| self.activate_and_paste(true, || crate::clipboard::set_files(paths)))
     }
 
     /// 保持当前系统剪贴板中的图像或文件列表，直接激活原活动窗口并发送 Ctrl+V。
     pub fn paste_current_clipboard(self) -> bool {
-        self.activate_and_paste(|| true)
+        run_serialized_paste(|| {
+            crate::clipboard::mute_self_write();
+            self.activate_and_paste(false, || true)
+        })
     }
 
-    fn activate_and_paste(self, prepare_clipboard: impl FnOnce() -> bool) -> bool {
+    fn activate_and_paste(
+        self,
+        writes_clipboard: bool,
+        prepare_clipboard: impl FnOnce() -> bool,
+    ) -> bool {
         use windows_sys::Win32::UI::Input::KeyboardAndMouse::*;
-        let mut process = 0;
-        if self.window == 0
-            || unsafe { IsWindow(self.window as _) } == 0
-            || unsafe { IsIconic(self.window as _) } != 0
-            || unsafe { GetWindowThreadProcessId(self.window as _, &mut process) } != self.thread
-            || process != self.process
-        {
+        if !self.is_valid() {
             return false;
         }
 
-        let _ = crate::visual::focus_window_for_capture(self.window);
+        if crate::visual::current_foreground() != self.window {
+            let _ = crate::visual::focus_window_for_capture(self.window);
+        }
         let deadline = std::time::Instant::now() + std::time::Duration::from_millis(450);
         let mut foreground_since: Option<std::time::Instant> = None;
         let mut retried_focus = false;
@@ -176,7 +208,9 @@ impl PasteTarget {
         if !prepare_clipboard() || crate::visual::current_foreground() != self.window {
             return false;
         }
-        std::thread::sleep(std::time::Duration::from_millis(30));
+        if writes_clipboard {
+            std::thread::sleep(std::time::Duration::from_millis(15));
+        }
         if crate::visual::current_foreground() != self.window {
             return false;
         }
@@ -244,5 +278,51 @@ mod tests {
         assert!(modern_foreground_fallback_ready(10, 0, 10, 0, 80));
         assert!(modern_foreground_fallback_ready(10, 11, 10, 0, 80));
         assert!(!modern_foreground_fallback_ready(10, 11, 10, 12, 120));
+    }
+
+    #[test]
+    fn serialized_paste_prevents_concurrent_paste_interleaving() {
+        use std::sync::{
+            Arc, Barrier, Mutex,
+            atomic::{AtomicUsize, Ordering},
+        };
+        use std::time::Duration;
+
+        let barrier = Arc::new(Barrier::new(2));
+        let active = Arc::new(AtomicUsize::new(0));
+        let max_active = Arc::new(AtomicUsize::new(0));
+        let events = Arc::new(Mutex::new(Vec::<(&'static str, usize)>::new()));
+
+        let handles: Vec<_> = (1..=2)
+            .map(|id| {
+                let barrier = Arc::clone(&barrier);
+                let active = Arc::clone(&active);
+                let max_active = Arc::clone(&max_active);
+                let events = Arc::clone(&events);
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    super::run_serialized_paste(|| {
+                        let now = active.fetch_add(1, Ordering::SeqCst) + 1;
+                        max_active.fetch_max(now, Ordering::SeqCst);
+                        events.lock().unwrap().push(("enter", id));
+                        std::thread::sleep(Duration::from_millis(25));
+                        events.lock().unwrap().push(("exit", id));
+                        active.fetch_sub(1, Ordering::SeqCst);
+                    });
+                })
+            })
+            .collect();
+
+        for handle in handles {
+            handle.join().unwrap();
+        }
+        assert_eq!(max_active.load(Ordering::SeqCst), 1);
+        let trace = events.lock().unwrap();
+        assert_eq!(trace.len(), 4);
+        assert_eq!(trace[0].0, "enter");
+        assert_eq!(trace[1], ("exit", trace[0].1));
+        assert_eq!(trace[2].0, "enter");
+        assert_eq!(trace[3], ("exit", trace[2].1));
+        assert_ne!(trace[0].1, trace[2].1);
     }
 }

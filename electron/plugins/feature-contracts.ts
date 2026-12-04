@@ -40,6 +40,7 @@ export interface RuntimeResolvedFeature {
   readonly iconToken: import('../../src/shared/feature-contracts.ts').FeatureProjectionIconToken
   readonly iconDataUrl?: string
   readonly presentation: 'window' | 'command'
+  readonly windowFilter?: import('../../src/shared/feature-contracts.ts').FeatureProjectionWindowFilterV2
 }
 export type MainResolvedFeature = DeclarativeCompatibilityFeature | BuiltInResolvedFeature | RuntimeResolvedFeature
 

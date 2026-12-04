@@ -327,3 +327,46 @@ test('Translation lifecycle notifications refresh the same derived registry afte
   assert.deepEqual(registry.snapshot().features, [])
   assert.equal(registry.contentRevision, emptyRevision + 2)
 })
+
+test('FeatureProjectionV2 accepts up to 32 windowFilter entries matching SDK and Rust ceilings', async () => {
+  const { parseFeatureProjectionV2 } = await import('../../src/shared/feature-contracts.ts')
+  const names32 = Array.from({ length: 32 }, (_, i) => `app${i}.exe`)
+  const valid = parseFeatureProjectionV2({
+    projectionVersion: 2,
+    hostSessionId: '0f1e2d3c-4b5a-4978-8a9b-0c1d2e3f4a5b',
+    revision: 1,
+    generatedAtUnixMs: 1700000000000,
+    features: [{
+      ref: { pluginId: 'org.example.filter', featureId: 'code-only' },
+      pluginName: 'Filter',
+      title: 'Code Only',
+      commands: ['code'],
+      acceptedContexts: [],
+      windowFilter: { processNames: names32 },
+      iconToken: 'plugin',
+      featureKind: 'runtime-v3',
+      group: 'plugin-features',
+    }],
+  })
+  assert.ok(valid)
+  assert.equal(valid.features[0].windowFilter?.processNames?.length, 32)
+
+  const names33 = Array.from({ length: 33 }, (_, i) => `app${i}.exe`)
+  assert.equal(parseFeatureProjectionV2({
+    projectionVersion: 2,
+    hostSessionId: '0f1e2d3c-4b5a-4978-8a9b-0c1d2e3f4a5b',
+    revision: 1,
+    generatedAtUnixMs: 1700000000000,
+    features: [{
+      ref: { pluginId: 'org.example.filter', featureId: 'code-only' },
+      pluginName: 'Filter',
+      title: 'Code Only',
+      commands: ['code'],
+      acceptedContexts: [],
+      windowFilter: { processNames: names33 },
+      iconToken: 'plugin',
+      featureKind: 'runtime-v3',
+      group: 'plugin-features',
+    }],
+  }), null)
+})

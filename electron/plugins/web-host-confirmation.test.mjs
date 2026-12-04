@@ -22,7 +22,8 @@ test('production Host confirmation passes the same abort signal into Electron Me
   } }
   const pluginRuntimeSession = { withHostDialog: (_window, openDialog) => openDialog() }
   const createHost = runInNewContext(`${source}\ncreateElectronPluginHost`, { PluginManager, completeSharedAIForWeb, formatPluginConsentDetail,
-    fail, LIMITS, join, extname, dialog, pluginRuntimeSession, clipboard: { writeText: () => {} }, shell: {}, nativeImage: {} })
+    fail, LIMITS, join, extname, dialog, pluginRuntimeSession, clipboard: { writeText: () => {} }, shell: {}, nativeImage: {},
+    createPluginWorkflowEffects: () => ({}), readClipboardImage: () => null, transcodeMedia: async () => null })
   const window = { isDestroyed: () => false, webContents: { isDestroyed: () => false } }
   const host = createHost({ userData: root, hostVersion: '0.1.0', sharedAI: {}, dataStore: {}, getWindow: () => window })
   t.after(() => host.manager.close())
@@ -30,4 +31,63 @@ test('production Host confirmation passes the same abort signal into Electron Me
   const pending = host.webEffects.confirm({ kind: 'ai', pluginId: 'org.example.test', name: 'Test', version: '1.0.0', manifestVersion: 2, preview: 'synthetic' }, controller.signal)
   assert.equal(captured.signal, controller.signal); assert.equal(open, true)
   controller.abort(); assert.equal(await pending, false); assert.equal(open, false)
+})
+
+test('clipboard files pipe propagates CLIPBOARD_ERROR instead of silently falling back to helper', async t => {
+  const root = await mkdtemp(join(tmpdir(), 'webtools-clip-err-')); t.after(() => rm(root, { recursive: true, force: true }))
+  const source = stripTypeScriptTypes((await readFile(new URL('./electron-plugin-host.ts', import.meta.url), 'utf8'))
+    .replace(/^import .*\r?\n/gm, '').replace('export function createElectronPluginHost', 'function createElectronPluginHost'))
+  const createHost = runInNewContext(`${source}\ncreateElectronPluginHost`, { PluginManager, completeSharedAIForWeb, formatPluginConsentDetail,
+    fail, LIMITS, join, extname, dialog: { showMessageBox: async () => ({ response: 1 }) }, pluginRuntimeSession: { withHostDialog: (_w, fn) => fn() },
+    clipboard: { writeText: () => {} }, shell: {}, nativeImage: {},
+    createPluginWorkflowEffects: () => ({}), readClipboardImage: () => null, transcodeMedia: async () => null })
+  const host = createHost({
+    userData: root, hostVersion: '0.1.0', sharedAI: {}, dataStore: {}, getWindow: () => null,
+    readClipboardFiles: async () => { throw Object.assign(new Error('clipboard locked'), { code: 'CLIPBOARD_ERROR' }) },
+  })
+  t.after(() => host.manager.close())
+  await assert.rejects(() => host.webEffects.clipboardReadFiles(), err => err.code === 'CLIPBOARD_ERROR' && err.message === 'clipboard locked')
+})
+
+test('startFileDrag rejects UNC, device paths, malformed DATA icon and guards destroyed webContents', async t => {
+  const { writeFile, lstat } = await import('node:fs/promises')
+  const root = await mkdtemp(join(tmpdir(), 'webtools-drag-guard-')); t.after(() => rm(root, { recursive: true, force: true }))
+  const localFile = join(root, 'demo.txt')
+  await writeFile(localFile, 'ok')
+  const source = stripTypeScriptTypes((await readFile(new URL('./electron-plugin-host.ts', import.meta.url), 'utf8'))
+    .replace(/^import .*\r?\n/gm, '').replace('export function createElectronPluginHost', 'function createElectronPluginHost'))
+  const dataUrlCalls = []
+  let createFromPathCalled = 0
+  let startDragCalls = 0
+  const nativeImageStub = {
+    createFromDataURL: url => { dataUrlCalls.push(url); return { isEmpty: () => false } },
+    createFromPath: () => { createFromPathCalled++; return { isEmpty: () => false } },
+  }
+  const createHost = runInNewContext(`${source}\ncreateElectronPluginHost`, { PluginManager, completeSharedAIForWeb, formatPluginConsentDetail,
+    fail, LIMITS, join, extname, lstat, dialog: { showMessageBox: async () => ({ response: 1 }) }, pluginRuntimeSession: { withHostDialog: (_w, fn) => fn() },
+    clipboard: { writeText: () => {} }, shell: {}, nativeImage: nativeImageStub,
+    createPluginWorkflowEffects: () => ({}), readClipboardImage: () => null, transcodeMedia: async () => null })
+  let destroyed = false
+  const fakeContents = { isDestroyed: () => destroyed, startDrag: () => { startDragCalls++ } }
+  const host = createHost({ userData: root, hostVersion: '0.1.0', sharedAI: {}, dataStore: {}, getWindow: () => ({ isDestroyed: () => false, webContents: fakeContents }) })
+  t.after(() => host.manager.close())
+  const effects = host.webEffectsForWindow(() => ({ isDestroyed: () => false, webContents: fakeContents }))
+
+  await assert.rejects(() => effects.startFileDrag(['\\\\attacker\\share\\a.txt'], undefined, fakeContents), e => e.code === 'INVALID_INPUT')
+  await assert.rejects(() => effects.startFileDrag(['\\\\?\\C:\\x'], undefined, fakeContents), e => e.code === 'INVALID_INPUT')
+  await assert.rejects(() => effects.startFileDrag([localFile], 'DATA:image/png;base64,...', fakeContents), e => e.code === 'INVALID_INPUT')
+  await assert.rejects(() => effects.startFileDrag([localFile], 'C:\\evil.png', fakeContents), e => e.code === 'INVALID_INPUT')
+  assert.equal(createFromPathCalled, 0)
+
+  // 合法大写前缀 DataURL 规范化为小写并只走 createFromDataURL，不触发 createFromPath
+  await effects.startFileDrag([localFile], 'DATA:image/png;base64,iVBORw0KGgo=', fakeContents)
+  assert.equal(createFromPathCalled, 0)
+  assert.equal(startDragCalls, 1)
+  assert.equal(dataUrlCalls.includes('data:image/png;base64,iVBORw0KGgo='), true)
+
+  // 异步 lstat 后 webContents 已销毁时必须拦截，不得调用 startDrag
+  let checkCount = 0
+  const raceContents = { isDestroyed: () => (++checkCount) > 1, startDrag: () => { startDragCalls++ } }
+  await assert.rejects(() => effects.startFileDrag([localFile], undefined, raceContents), e => e.code === 'NOT_AVAILABLE')
+  assert.equal(startDragCalls, 1)
 })

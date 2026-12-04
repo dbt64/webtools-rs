@@ -108,3 +108,32 @@ test('development source predicate survives normal release but rejects reload an
   await assert.rejects(env.development.authorizeFeature({ ...env.ref, featureId: 'installed-only' }, async () => { assert.fail('wrong source') }))
   assert.equal(env.development.ownsPlugin(env.ref.pluginId), true)
 })
+
+test('development nativeProjection preserves windowFilter metadata (C1)', async () => {
+  const windowFilter = { processNames: ['code.exe'], classNames: ['Chrome_WidgetWin_1'] }
+  const manifest = runtimeV3Manifest({
+    name: 'Dev Filter Demo',
+    runtime: { kind: 'node' },
+    features: [{
+      id: 'quick',
+      title: 'Quick',
+      entry: { kind: 'node-command', module: 'command.cjs' },
+      presentation: { type: 'command' },
+      requiredCapabilities: [],
+      acceptedContexts: [{ type: 'text', sources: ['selected-text'] }],
+      windowFilter,
+    }],
+    runtimeFiles: [{ path: 'command.cjs', role: 'node-command', mediaType: 'text/javascript' }],
+  })
+  const pkg = await validatePackageV3ForRuntime(runtimeV3Package(manifest, [{ name: 'command.cjs', data: 'module.exports=()=>{}' }]), '0.1.0')
+  const development = new PluginDevelopment({ runtime: {}, diagnostics: new PluginRuntimeDiagnostics([]), userData: 'D:/isolated', hostVersion: '0.1.0', confirmProject: async () => true })
+  development.enabled = true
+  development.session = {
+    marker: { pluginId: manifest.id, sessionId: '6528d127-0182-4a60-9e4b-8c89070c50f0', projectRoot: 'D:/external/project' },
+    package: pkg, revision: 1, connected: true, disposed: false, authorities: new Set(), scope: 'test',
+  }
+  const projection = development.nativeProjection(true)
+  assert.ok(projection)
+  assert.equal(projection.features.length, 1)
+  assert.deepEqual(projection.features[0].windowFilter, windowFilter)
+})

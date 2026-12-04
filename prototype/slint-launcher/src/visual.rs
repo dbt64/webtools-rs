@@ -1458,6 +1458,83 @@ pub struct WorkWindowInfo {
     pub rect: (i32, i32, i32, i32),
 }
 
+impl WorkWindowInfo {
+    /// 转换为脱敏有界的 `activeWindow` IPC 快照 JSON。
+    pub fn to_active_window_json(&self) -> serde_json::Value {
+        let clean = |raw: &str, max: usize| -> String {
+            raw.chars()
+                .filter(|c| *c >= ' ')
+                .take(max)
+                .collect()
+        };
+        let (left, top, right, bottom) = self.rect;
+        let width = right.saturating_sub(left).max(0);
+        let height = bottom.saturating_sub(top).max(0);
+        serde_json::json!({
+            "processName": clean(&self.process_name, 128),
+            "className": clean(&self.class_name, 128),
+            "title": clean(&self.title, 512),
+            "pid": self.pid,
+            "rect": {
+                "x": left.clamp(-65536, 65536),
+                "y": top.clamp(-65536, 65536),
+                "width": width.min(65536),
+                "height": height.min(65536),
+            }
+        })
+    }
+}
+
+fn last_active_window_slot() -> &'static std::sync::Mutex<Option<WorkWindowInfo>> {
+    static SLOT: std::sync::OnceLock<std::sync::Mutex<Option<WorkWindowInfo>>> =
+        std::sync::OnceLock::new();
+    SLOT.get_or_init(|| std::sync::Mutex::new(None))
+}
+
+fn is_window_handle_alive(hwnd: isize) -> bool {
+    if hwnd == 0 {
+        return false;
+    }
+    unsafe { windows_sys::Win32::UI::WindowsAndMessaging::IsWindow(hwnd as _) != 0 }
+}
+
+/// 显式清空最近外部活动窗口槽位（如切到桌面或外部窗口已销毁）。
+pub fn clear_last_active_window() {
+    if let Ok(mut slot) = last_active_window_slot().lock() {
+        *slot = None;
+    }
+}
+
+/// 记录最近一次外部活动窗口，供 Launcher / Super Panel / Hotkey 唤起插件时透传。
+/// 若传入窗口句柄无效、无法解析或属于桌面壳层，则清空槽位，避免返回过时窗口信息。
+pub fn record_last_active_window(hwnd: isize) {
+    let next = if hwnd == 0 {
+        None
+    } else {
+        window_info(hwnd).filter(|info| !is_desktop_window_class(&info.class_name))
+    };
+    if let Ok(mut slot) = last_active_window_slot().lock() {
+        *slot = next;
+    }
+}
+
+fn read_or_clear_last_active_window_with<F>(is_alive: F) -> Option<serde_json::Value>
+where
+    F: FnOnce(isize) -> bool,
+{
+    let mut slot = last_active_window_slot().lock().ok()?;
+    let info = slot.as_ref()?;
+    if !is_alive(info.hwnd) {
+        *slot = None;
+        return None;
+    }
+    Some(info.to_active_window_json())
+}
+
+pub fn last_active_window_json() -> Option<serde_json::Value> {
+    read_or_clear_last_active_window_with(is_window_handle_alive)
+}
+
 /// 模拟 Ctrl+C 捕获到的多态选区内容（文本 / 图像 / 文件列表）
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum CapturedSelection {
@@ -2027,5 +2104,34 @@ pub fn prepare_panel(panel: &SuperPanel, anchor: Option<(i32, i32)>) {
             0,
             SWP_NOSIZE | SWP_NOACTIVATE,
         );
+    }
+}
+
+#[cfg(test)]
+mod active_window_slot_tests {
+    use super::*;
+
+    #[test]
+    fn last_active_window_clears_slot_when_window_becomes_invalid() {
+        clear_last_active_window();
+        {
+            let mut slot = last_active_window_slot().lock().unwrap();
+            *slot = Some(WorkWindowInfo {
+                hwnd: 0x1234,
+                pid: 4242,
+                class_name: "Chrome_WidgetWin_1".into(),
+                title: "Editor".into(),
+                process_name: "Code.exe".into(),
+                rect: (0, 0, 1280, 720),
+            });
+        }
+        // 窗口有效时正常返回快照
+        let alive = read_or_clear_last_active_window_with(|hwnd| hwnd == 0x1234);
+        assert_eq!(alive.as_ref().and_then(|v| v["processName"].as_str()), Some("Code.exe"));
+
+        // 模拟 IsWindow 返回 false：必须返回 None 且清空槽位
+        assert!(read_or_clear_last_active_window_with(|_| false).is_none());
+        // 槽位已清空，后续即使探针返回 true 也不得复现旧快照
+        assert!(read_or_clear_last_active_window_with(|_| true).is_none());
     }
 }

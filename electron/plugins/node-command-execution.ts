@@ -1,6 +1,6 @@
 import type { UtilityProcess, ForkOptions } from 'electron'
 import { dirname, join } from 'node:path'
-import { validateCapabilityRequest } from 'webtools-plugin-sdk/internal/web/capability-methods.mjs'
+import { validateCapabilityRequest, type WindowContextInfo } from 'webtools-plugin-sdk/internal/web/capability-methods.mjs'
 import { WebHostCapabilities, type InvocationTextContext, type WebCapabilityEffects } from './web-host-capabilities.ts'
 import type { WebFeatureAuthority } from './web-feature-authority.ts'
 import type { PluginStore } from './plugin-store.ts'
@@ -16,6 +16,8 @@ export interface NodeCommandOptions {
   readonly resultTarget?: 'super-panel'
   readonly signal?: AbortSignal
   readonly effects?: Partial<Omit<WebCapabilityEffects, 'hasForegroundGesture'>>
+  readonly initiatedByRedirect?: boolean
+  readonly redirectDepth?: number
 }
 
 interface CommandExecution {
@@ -38,7 +40,7 @@ export class NodeCommandExecutionAdapter {
     onCleanupFailed(): void
   }) {}
   get hasActiveWork(): boolean { return this.active.size > 0 }
-  async execute(authority: WebFeatureAuthority, context?: InvocationTextContext, options: NodeCommandOptions = {}): Promise<NodeCommandOutcome> {
+  async execute(authority: WebFeatureAuthority, context?: InvocationTextContext, options: NodeCommandOptions = {}, activeWindow?: WindowContextInfo | null): Promise<NodeCommandOutcome> {
     const manifest = authority.snapshot.manifest
     if (manifest.manifestVersion !== 3 || manifest.runtime.kind !== 'node') throw executionError('UNSUPPORTED_FEATURE_KIND', 'No supported Node command runtime.')
     const feature = manifest.features.find(item => item.id === authority.featureId)
@@ -72,10 +74,11 @@ export class NodeCommandExecutionAdapter {
     let externalOpened = false
     try {
       const dependencies = this.deps.capabilities(authority)
-      let gesture = !options.task && options.mcpInput === undefined
+      let gesture = !options.task && options.mcpInput === undefined && !options.initiatedByRedirect
       capabilities = new WebHostCapabilities({ authority, store: dependencies.store,
         context: context ? { ...context, ageMs: context.ageMs + Date.now() - receivedAt } : undefined,
-        requireExternalConfirmation: false,
+        activeWindow: activeWindow ?? null,
+        redirectDepth: options.redirectDepth ?? (options.initiatedByRedirect ? 1 : 0),
         isRuntimeCurrent: () => this.active.has(execution) && !abort.signal.aborted && authority.isCurrent(),
         effects: { ...dependencies.effects, ...options.effects, hasForegroundGesture: () => { const available = gesture; gesture = false; return available } },
       })

@@ -351,6 +351,7 @@ export class PluginManager {
           acceptedContexts: structuredClone(feature.acceptedContexts),
           presentation: feature.presentation?.type ?? 'window', iconToken: feature.icon?.kind === 'host' ? feature.icon.key : 'plugin',
           ...(iconDataUrl ? { iconDataUrl } : {}),
+          ...(feature.windowFilter ? { windowFilter: structuredClone(feature.windowFilter) } : {}),
         } })
       }
     }

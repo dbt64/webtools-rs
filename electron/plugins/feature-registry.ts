@@ -46,6 +46,7 @@ function toProjectionRow(candidate: ResolvedFeatureCandidate): FeatureProjection
       featureKind: 'runtime-v3', group: 'plugin-features', presentation: feature.presentation,
       ...(description ? { description } : {}),
       ...(feature.iconDataUrl ? { iconDataUrl: feature.iconDataUrl } : {}),
+      ...(feature.windowFilter ? { windowFilter: structuredClone(feature.windowFilter) } : {}),
     }
   }
   if (feature.sourceKind === 'declarative') {
@@ -108,14 +109,20 @@ export class FeatureRegistry {
   get hostSessionId(): string { return this.sessionId }
   get contentRevision(): number { return this.revision }
 
-  snapshot(launcherSurfaces = true, superPanel = true, selectedTextMatching = true): FeatureProjectionV2 {
+  snapshot(launcherSurfaces = true, superPanel = true, selectedTextMatching = true, activeWindowContext = true): FeatureProjectionV2 {
     const supported = selectedTextMatching ? this.currentProjection : { ...this.currentProjection,
       features: this.currentProjection.features.filter(row => !row.acceptedContexts.some(rule => rule.textMatch !== undefined)) }
     const value = launcherSurfaces ? supported : { ...supported,
-      features: supported.features.filter(row => row.featureKind !== 'runtime-v3').map(({ description: _description, presentation: _presentation, iconDataUrl: _icon, ...row }) => row) }
-    const compatible = superPanel ? value : { ...value, features: value.features.map(row => ({ ...row,
+      features: supported.features.filter(row => row.featureKind !== 'runtime-v3').map(({ description: _description, presentation: _presentation, iconDataUrl: _icon, windowFilter: _windowFilter, ...row }) => row) }
+    const compatibleSuperPanel = superPanel ? value : { ...value, features: value.features.map(row => ({ ...row,
       acceptedContexts: row.acceptedContexts.filter(item => item.type === 'text').map(item => ({ type: 'text' as const,
         sources: item.sources.filter(source => source === 'launcher-input' || source === 'clipboard') })).filter(item => item.sources.length > 0).slice(0, 1) })) }
+    // 未协商 active-window-context-v1 的旧宿主不识别 windowFilter 字段，按需剥离以保整份投影兼容
+    const compatible = activeWindowContext ? compatibleSuperPanel : { ...compatibleSuperPanel,
+      features: compatibleSuperPanel.features.map(row => {
+        const { windowFilter: _windowFilter, ...rest } = row as FeatureProjectionRowV2
+        return rest
+      }) }
     const copy = parseFeatureProjectionV2(compatible)
     if (!copy) throw new Error('Current Feature Projection is invalid.')
     return copy

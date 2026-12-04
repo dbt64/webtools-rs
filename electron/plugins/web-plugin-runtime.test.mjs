@@ -14,7 +14,7 @@ import { WebHostCapabilities } from './web-host-capabilities.ts'
 import { buildRuntimeCsp, buildRuntimeResourceUrl, createRuntimeOrigin, parseRuntimePackageUrl, selectValidatedWebFeature } from './web-runtime-policy.ts'
 import { resolvePluginWindowTheme } from './plugin-window-theme.ts'
 import { createBridgeConnection } from 'webtools-plugin-sdk/internal/web/bridge-client.mjs'
-import { encodeMessage } from 'webtools-plugin-sdk/internal/web/protocol.mjs'
+import { BridgeWireError, encodeMessage } from 'webtools-plugin-sdk/internal/web/protocol.mjs'
 
 const source = stripTypeScriptTypes(
   (await readFile(new URL('./web-plugin-runtime.ts', import.meta.url), 'utf8'))
@@ -31,7 +31,7 @@ async function runtimeSnapshot(value = runtimeV3Manifest()) {
   return (await validatePackageV3ForRuntime(runtimeV3Package(value), '0.1.0')).snapshot
 }
 
-function harness(preloadHello = true, autoFinish = true, runtimeOptions = undefined, capabilityDependencies = undefined, resolveNodePreload = undefined, frameUrlMode = 'normal', theme = undefined, handleEscape = undefined) {
+function harness(preloadHello = true, autoFinish = true, runtimeOptions = undefined, capabilityDependencies = undefined, resolveNodePreload = undefined, frameUrlMode = 'normal', theme = undefined, handleEscape = undefined, clipboardSubscription = undefined) {
   const ipcMain = new EventEmitter()
   const views = []
   const partitions = []
@@ -132,10 +132,10 @@ function harness(preloadHello = true, autoFinish = true, runtimeOptions = undefi
     }, PLUGIN_BRIDGE_CLIENT_ROUTE, PLUGIN_BRIDGE_HOST_ROUTE, join, __dirname: '.',
     PLUGIN_RUNTIME_PRELOAD_ERROR_ROUTE, isAbsolute, Buffer, tracePluginRuntimeAcceptance: () => undefined,
     buildRuntimeCsp, buildRuntimeResourceUrl, createRuntimeOrigin, parseRuntimePackageUrl, selectValidatedWebFeature,
-    isValidatedPluginRuntimeSnapshot, isWebFeatureAuthority, WebHostCapabilities, nextRuntimeGeneration: (() => { let generation = 0; return () => ++generation })(),
+    isValidatedPluginRuntimeSnapshot, isWebFeatureAuthority, WebHostCapabilities, BridgeWireError, nextRuntimeGeneration: (() => { let generation = 0; return () => ++generation })(),
     Date, performance, setTimeout, clearTimeout, process: { argv: [], env: {} }, Headers, Response,
   })
-  return { runtime: new Runtime(() => window, runtimeOptions, capabilityDependencies, resolveNodePreload, undefined, theme?.source, handleEscape), currentSession, views, ipcMain, partitions, window, get clearStorageCalls() { return clearStorageCalls } }
+  return { runtime: new Runtime(() => window, runtimeOptions, capabilityDependencies, resolveNodePreload, undefined, theme?.source, handleEscape, undefined, undefined, undefined, undefined, clipboardSubscription), currentSession, views, ipcMain, partitions, window, get clearStorageCalls() { return clearStorageCalls } }
 }
 
 test('runtime view can be hidden behind the Host loading shell and restored without replacing it', async () => {
@@ -540,11 +540,11 @@ test('actual runtime authentication drops a foreign sender without consuming tok
     assert.equal(h.runtime.status.state, 'READY')
     assert.equal(contents.sent.at(-1).message.ok, true)
     assert.equal(contents.sent.filter(x => x.message.type === 'response').length, 1)
-    for (let i = 2; i <= 20; i++) {
+    for (let i = 2; i <= 60; i++) {
       h.ipcMain.emit(PLUGIN_BRIDGE_CLIENT_ROUTE, current, ping(String(i))); await flush()
       assert.equal(contents.sent.at(-1).message.ok, true)
     }
-    h.ipcMain.emit(PLUGIN_BRIDGE_CLIENT_ROUTE, current, ping('21'))
+    h.ipcMain.emit(PLUGIN_BRIDGE_CLIENT_ROUTE, current, ping('61'))
     assert.equal(contents.sent.at(-1).message.error.code, 'LIMIT_EXCEEDED')
   } finally { await h.runtime.close() }
 })
@@ -727,4 +727,116 @@ test('unfocusable floating window satisfies foreground gesture when visible with
   const resp = replies.find(m => m.type === 'response' && m.requestId === '1')
   assert.equal(resp.ok, true, JSON.stringify(resp))
   assert.equal(clipboardWriteCount, 1)
+})
+
+test('clipboard.subscribe delivers clipboard.changed events and auto-unsubscribes on runtime close', async t => {
+  const { PluginManager } = await import('./plugin-manager.ts')
+  const { mkdtemp, rm } = await import('node:fs/promises'); const { tmpdir } = await import('node:os')
+  const root = await mkdtemp(join(tmpdir(), 'webtools-clip-sub-')); t.after(() => rm(root, { recursive: true, force: true }))
+  const manager = new PluginManager({ userData: root, hostVersion: '0.1.0', confirm: async () => true, externalOpen: async () => {}, clipboardWrite() {},
+    ai: { complete: async () => ({ text: '' }), getDefaultProviderInfo: async () => ({ providerName: 'test', model: 'test' }) } })
+  await manager.initialize(); t.after(() => manager.close())
+  const base = runtimeV3Manifest(); const grants = ['clipboard.history.read']
+  const manifest = runtimeV3Manifest({ requestedCapabilities: grants, features: [{ ...base.features[0], requiredCapabilities: grants }] })
+  await manager.install(runtimeV3Package(manifest), manager.session)
+  await manager.setEnabled(manifest.id, true, manager.session)
+
+  const subs = new Map()
+  const trace = []
+  const h = harness(true, true, undefined, () => ({
+    store: manager.store,
+    effects: {
+      confirm: async () => true,
+      hasForegroundGesture: () => false,
+      isAIConfigured: async () => false,
+      completeAI: async () => ({ text: '' }),
+      clipboardWrite() {},
+    },
+  }), undefined, 'normal', undefined, undefined, {
+    async subscribe(gen, cb) { trace.push(['sub', gen]); subs.set(gen, cb) },
+    async unsubscribe(gen) { trace.push(['unsub', gen]); subs.delete(gen) },
+  })
+  t.after(() => h.runtime.close())
+  const ticket = await manager.authorizeWebFeature({ pluginId: manifest.id, featureId: 'hello' }, null, a => h.runtime.openAuthority(a).then(() => {}))
+  await ticket.completion
+  const view = h.views[0]
+  assert.equal(view.options.webPreferences.additionalArguments.includes('--webtools-plugin-clipboard'), true)
+  const contents = view.webContents
+  const replies = []
+  const origSend = contents.send.bind(contents)
+  contents.send = (route, raw) => { origSend(route, raw); replies.push(JSON.parse(raw)) }
+
+  h.ipcMain.emit(PLUGIN_BRIDGE_CLIENT_ROUTE, { sender: contents, senderFrame: contents.mainFrame }, encodeMessage({ type: 'request', protocolMajor: 1, requestId: '1', method: 'clipboard.subscribe', payload: null }, 'client'))
+  await waitUntil(() => replies.some(m => m.type === 'response' && m.requestId === '1'))
+  assert.equal(replies.find(m => m.type === 'response' && m.requestId === '1').ok, true)
+  assert.equal(subs.size, 1)
+
+  const [[gen, emitEntry]] = [...subs.entries()]
+  emitEntry({ seq: 9, kind: 'text', capturedAt: 1700000000999, text: 'live-item' })
+  await waitUntil(() => replies.some(m => m.type === 'event' && m.event === 'clipboard.changed'))
+  assert.equal(replies.find(m => m.type === 'event' && m.event === 'clipboard.changed').payload.seq, 9)
+
+  // 关闭运行时必须自动回收订阅，避免泄漏
+  await h.runtime.close()
+  assert.equal(subs.size, 0)
+  assert.deepEqual(trace, [['sub', gen], ['unsub', gen]])
+})
+
+test('clipboard.subscribe rolls back subscription when aborted mid-flight (A4/I3)', async t => {
+  const { PluginManager } = await import('./plugin-manager.ts')
+  const { mkdtemp, rm } = await import('node:fs/promises'); const { tmpdir } = await import('node:os')
+  const root = await mkdtemp(join(tmpdir(), 'webtools-clip-abort-')); t.after(() => rm(root, { recursive: true, force: true }))
+  const manager = new PluginManager({ userData: root, hostVersion: '0.1.0', confirm: async () => true, externalOpen: async () => {}, clipboardWrite() {},
+    ai: { complete: async () => ({ text: '' }), getDefaultProviderInfo: async () => ({ providerName: 'test', model: 'test' }) } })
+  await manager.initialize(); t.after(() => manager.close())
+  const base = runtimeV3Manifest(); const grants = ['clipboard.history.read']
+  const manifest = runtimeV3Manifest({ requestedCapabilities: grants, features: [{ ...base.features[0], requiredCapabilities: grants }] })
+  await manager.install(runtimeV3Package(manifest), manager.session)
+  await manager.setEnabled(manifest.id, true, manager.session)
+
+  const subs = new Map()
+  const trace = []
+  const gate = deferred()
+  const h = harness(true, true, undefined, () => ({
+    store: manager.store,
+    effects: {
+      confirm: async () => true,
+      hasForegroundGesture: () => false,
+      isAIConfigured: async () => false,
+      completeAI: async () => ({ text: '' }),
+      clipboardWrite() {},
+    },
+  }), undefined, 'normal', undefined, undefined, {
+    async subscribe(gen, cb) {
+      trace.push(['sub-start', gen])
+      await gate.promise
+      subs.set(gen, cb)
+      trace.push(['sub-done', gen])
+    },
+    async unsubscribe(gen) {
+      trace.push(['unsub', gen])
+      subs.delete(gen)
+    },
+  })
+  t.after(() => h.runtime.close())
+  const ticket = await manager.authorizeWebFeature({ pluginId: manifest.id, featureId: 'hello' }, null, a => h.runtime.openAuthority(a).then(() => {}))
+  await ticket.completion
+  const contents = h.views[0].webContents
+  const replies = []
+  const origSend = contents.send.bind(contents)
+  contents.send = (route, raw) => { origSend(route, raw); replies.push(JSON.parse(raw)) }
+
+  // 发起 clipboard.subscribe 后在其挂起期间发送 cancel 帧触发 signal abort
+  h.ipcMain.emit(PLUGIN_BRIDGE_CLIENT_ROUTE, { sender: contents, senderFrame: contents.mainFrame }, encodeMessage({ type: 'request', protocolMajor: 1, requestId: '1', method: 'clipboard.subscribe', payload: null }, 'client'))
+  await waitUntil(() => trace.length === 1)
+  h.ipcMain.emit(PLUGIN_BRIDGE_CLIENT_ROUTE, { sender: contents, senderFrame: contents.mainFrame }, encodeMessage({ type: 'cancel', protocolMajor: 1, requestId: '1' }, 'client'))
+  await waitUntil(() => replies.some(m => m.type === 'response' && m.requestId === '1'))
+  const resp = replies.find(m => m.type === 'response' && m.requestId === '1')
+  assert.equal(resp.ok, false)
+  assert.equal(resp.error.code, 'CANCELLED')
+
+  // 底层 subscribe 随后落定，运行时必须自动补偿退订，最终不残留已订阅状态
+  gate.resolve()
+  await waitUntil(() => trace.some(item => item[0] === 'unsub'))
+  assert.equal(subs.size, 0)
 })

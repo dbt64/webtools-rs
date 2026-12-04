@@ -34,7 +34,7 @@ export class WebPluginBridge {
   private readyTimer?: ReturnType<typeof setTimeout>
   private readyDeadline = Infinity
   private closePromise?: Promise<void>
-  private tokens = 20
+  private tokens = 60
   private refilledAt: number
 
   constructor(options: BridgeOptions) {
@@ -106,7 +106,7 @@ export class WebPluginBridge {
       catch (error) { this.reply(id, error instanceof BridgeWireError ? error.code : 'INVALID_REQUEST'); return }
       if (!this.options.dispatchCapability) { this.reply(id, 'NOT_AVAILABLE'); return }
     }
-    if (this.pending.size >= 4) { this.reply(id, 'LIMIT_EXCEEDED'); return }
+    if (this.pending.size >= 16) { this.reply(id, 'LIMIT_EXCEEDED'); return }
     const controller = new AbortController()
     const timeout = capability?.method === 'files.select' || capability?.method === 'tasks.request' ? Infinity : capability?.method === 'ai.complete' ? 60_000 : 30_000
     const entry: Pending = { event, controller, deadline: this.now() + timeout,
@@ -121,8 +121,20 @@ export class WebPluginBridge {
         if (capability) validateCapabilityResult(capability.method, result)
         else if (result !== null) throw new Error('Invalid ping result')
         this.finish(id, entry, this.now() > entry.deadline ? 'TIMEOUT' : undefined, result)
-      } catch (error) { this.finish(id, entry, error instanceof BridgeWireError ? error.code : 'INTERNAL_ERROR') }
-    }, error => this.finish(id, entry, error instanceof BridgeWireError ? error.code : 'INTERNAL_ERROR'))
+      } catch (error) {
+        const code = error && typeof error === 'object' && 'code' in error ? error.code : undefined
+        const mapped = error instanceof BridgeWireError
+          ? error.code
+          : (code === 'REDIRECT_DEPTH_EXCEEDED' ? 'LIMIT_EXCEEDED' : (code === 'CONTEXT_NOT_ACCEPTED' ? 'INVALID_REQUEST' : 'INTERNAL_ERROR'))
+        this.finish(id, entry, mapped)
+      }
+    }, error => {
+      const code = error && typeof error === 'object' && 'code' in error ? error.code : undefined
+      const mapped = error instanceof BridgeWireError
+        ? error.code
+        : (code === 'REDIRECT_DEPTH_EXCEEDED' ? 'LIMIT_EXCEEDED' : (code === 'CONTEXT_NOT_ACCEPTED' ? 'INVALID_REQUEST' : 'INTERNAL_ERROR'))
+      this.finish(id, entry, mapped)
+    })
   }
 
   revoke(): Promise<void> {
@@ -157,7 +169,7 @@ export class WebPluginBridge {
   }
   private takeToken(): boolean {
     const now = this.now()
-    this.tokens = Math.min(20, this.tokens + Math.max(0, now - this.refilledAt) * 10 / 1000)
+    this.tokens = Math.min(60, this.tokens + Math.max(0, now - this.refilledAt) * 30 / 1000)
     this.refilledAt = now
     if (this.tokens < 1) return false
     this.tokens--; return true
@@ -186,8 +198,10 @@ export class WebPluginBridge {
   publishEvent(event: 'search.result-selected', payload: { id: string; query: string; revision: number; item: { id: string; title: string; description: string; icon: string } }): void
   publishEvent(event: 'window.message', payload: { from: string; data: import('webtools-plugin-sdk/internal/web/protocol.mjs').JsonValue }): void
   publishEvent(event: 'window.closed', payload: { id: string }): void
-  publishEvent(event: 'tasks.trigger' | 'subInput.change' | 'search.result-selected' | 'context.changed' | 'lifecycle.changed' | 'window.message' | 'window.closed', payload: import('webtools-plugin-sdk/internal/web/protocol.mjs').ScheduledTrigger | import('webtools-plugin-sdk/internal/web/protocol.mjs').PluginLifecycleEvent | { value: string; revision: number } | { id: string; query: string; revision: number; item: { id: string; title: string; description: string; icon: string } } | { from: string; data: import('webtools-plugin-sdk/internal/web/protocol.mjs').JsonValue } | { id: string } | null): void {
+  publishEvent(event: 'clipboard.changed', payload: import('webtools-plugin-sdk/internal/web/protocol.mjs').ClipboardHistoryEntry): void
+  publishEvent(event: 'tasks.trigger' | 'subInput.change' | 'search.result-selected' | 'context.changed' | 'lifecycle.changed' | 'window.message' | 'window.closed' | 'clipboard.changed', payload: import('webtools-plugin-sdk/internal/web/protocol.mjs').ScheduledTrigger | import('webtools-plugin-sdk/internal/web/protocol.mjs').PluginLifecycleEvent | import('webtools-plugin-sdk/internal/web/protocol.mjs').ClipboardHistoryEntry | { value: string; revision: number } | { id: string; query: string; revision: number; item: { id: string; title: string; description: string; icon: string } } | { from: string; data: import('webtools-plugin-sdk/internal/web/protocol.mjs').JsonValue } | { id: string } | null): void {
     if (event === 'tasks.trigger') { this.send({ type: 'event', protocolMajor: BRIDGE_MAJOR, event, payload: payload as import('webtools-plugin-sdk/internal/web/protocol.mjs').ScheduledTrigger }); return }
+    if (event === 'clipboard.changed') { this.send({ type: 'event', protocolMajor: BRIDGE_MAJOR, event, payload: payload as import('webtools-plugin-sdk/internal/web/protocol.mjs').ClipboardHistoryEntry }); return }
     if (event === 'window.message') { this.send({ type: 'event', protocolMajor: BRIDGE_MAJOR, event, payload: payload as { from: string; data: import('webtools-plugin-sdk/internal/web/protocol.mjs').JsonValue } }); return }
     if (event === 'window.closed') { this.send({ type: 'event', protocolMajor: BRIDGE_MAJOR, event, payload: payload as { id: string } }); return }
     if (event === 'lifecycle.changed') { this.send({ type: 'event', protocolMajor: BRIDGE_MAJOR, event, payload: payload as import('webtools-plugin-sdk/internal/web/protocol.mjs').PluginLifecycleEvent }); return }

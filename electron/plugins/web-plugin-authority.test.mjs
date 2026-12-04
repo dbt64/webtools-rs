@@ -46,7 +46,7 @@ test('replacement revokes authority before confirmation settles; denial never re
   const old = await ticket(env.manager, m); const effectConfirmation = deferred(); const effectEntered = deferred(); const writes = []
   const host = new WebHostCapabilities({ authority: old, store: env.manager.store, isRuntimeCurrent: () => old.isCurrent(),
     effects: { hasForegroundGesture: () => true, isAIConfigured: async () => true, completeAI: async () => ({ text: 'isolated', outputTokens: 1 }),
-      confirm: () => { effectEntered.resolve(); return effectConfirmation.promise }, clipboardWrite: text => writes.push(text) } })
+      confirm: async () => true, clipboardWrite: text => { effectEntered.resolve(); return effectConfirmation.promise } } })
   t.after(() => host.dispose())
   const pendingEffect = host.dispatch({ method: 'clipboard.write', payload: { text: 'must not commit' } }, new AbortController().signal)
   pendingEffect.catch(() => {}); await effectEntered.promise

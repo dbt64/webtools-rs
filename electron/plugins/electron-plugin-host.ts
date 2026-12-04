@@ -1,5 +1,5 @@
-import { clipboard, ClipboardItem, desktopCapturer, dialog, nativeImage, Notification, screen, shell, type BrowserWindow } from 'electron'
-import { open } from 'node:fs/promises'
+import { clipboard, ClipboardItem, desktopCapturer, dialog, nativeImage, Notification, screen, shell, type BrowserWindow, type WebContents } from 'electron'
+import { lstat, open } from 'node:fs/promises'
 import { spawn } from 'node:child_process'
 import { extname } from 'node:path'
 import type { DataStore } from '../services/data-store.ts'
@@ -33,7 +33,7 @@ interface PluginRuntimeAcceptanceOverrides {
   webEffects?: Partial<Omit<WebCapabilityEffects, 'hasForegroundGesture' | 'confirm'>>
 }
 
-export function createElectronPluginHost(deps: { userData: string; hostVersion: string; sharedAI: SharedAIService; dataStore: DataStore; getWindow(): BrowserWindow | null; nativeHostExecutable?: string; pasteText?(text: string): Promise<void>; pasteClipboard?(): Promise<void>; deleteRuntimeData?(pluginId: string): Promise<void>; closeFeatureWindows?(pluginId: string): Promise<void>; clearTemporaryWindowTarget?(pluginId: string): void; getFeatureShortcut?(pluginId: string, featureId: string): string | null }, acceptance?: PluginRuntimeAcceptanceOverrides) {
+export function createElectronPluginHost(deps: { userData: string; hostVersion: string; sharedAI: SharedAIService; dataStore: DataStore; getWindow(): BrowserWindow | null; nativeHostExecutable?: string; pasteText?(text: string, mode?: import('webtools-plugin-sdk/internal/web/capability-methods.mjs').PasteCallMode): Promise<void>; pasteFiles?(paths: string[], mode?: import('webtools-plugin-sdk/internal/web/capability-methods.mjs').PasteCallMode): Promise<void>; pasteClipboard?(mode?: import('webtools-plugin-sdk/internal/web/capability-methods.mjs').PasteCallMode): Promise<void>; keyboardTap?(key: string, modifiers?: import('webtools-plugin-sdk/internal/web/capability-methods.mjs').KeyboardModifier[]): Promise<void>; typeText?(text: string): Promise<void>; mouseMove?(x: number, y: number): Promise<void>; mouseClick?(button?: import('webtools-plugin-sdk/internal/web/capability-methods.mjs').MouseButton, double?: boolean): Promise<void>; getCursorPoint?(): Promise<import('webtools-plugin-sdk/internal/web/capability-methods.mjs').CursorPoint>; getPixelColor?(x: number, y: number): Promise<import('webtools-plugin-sdk/internal/web/capability-methods.mjs').PixelColorInfo>; getHostInfo?(): import('webtools-plugin-sdk/internal/web/capability-methods.mjs').HostInfo; hideWindow?(window: BrowserWindow | null): Promise<void>; returnToLauncher?(window: BrowserWindow | null): Promise<void>; redirectFeature?(input: import('webtools-plugin-sdk/internal/web/capability-methods.mjs').HostRedirectInput & { depth?: number }): Promise<void>; readClipboardFiles?(): Promise<string[]>; writeClipboardFiles?(paths: string[]): Promise<void>; queryClipboardHistory?(query: import('webtools-plugin-sdk/internal/web/capability-methods.mjs').ClipboardHistoryQuery): Promise<import('webtools-plugin-sdk/internal/web/capability-methods.mjs').ClipboardHistoryPage>; readClipboardHistoryImage?(seq: number, thumbnail?: boolean): Promise<string | null>; deleteRuntimeData?(pluginId: string): Promise<void>; closeFeatureWindows?(pluginId: string): Promise<void>; clearTemporaryWindowTarget?(pluginId: string): void; getFeatureShortcut?(pluginId: string, featureId: string): string | null }, acceptance?: PluginRuntimeAcceptanceOverrides) {
   const window = () => { const w = deps.getWindow(); if (!w || w.isDestroyed() || w.webContents.isDestroyed()) fail('SESSION_EXPIRED'); return w }
   const confirmForWindow = async (getWindow: () => BrowserWindow | null, request: PluginConsent, signal?: AbortSignal, allowNoWindow = false): Promise<boolean> => {
     if (acceptance) return acceptance.confirm(request)
@@ -141,15 +141,52 @@ export function createElectronPluginHost(deps: { userData: string; hostVersion: 
     if (!source || source.thumbnail.isEmpty()) throw Object.assign(new Error('Screen capture source unavailable'), { code: 'SCREEN_CAPTURE_UNAVAILABLE' })
     return source.thumbnail.toDataURL()
   }
+  const isPipeUnavailable = (error: unknown): boolean => {
+    const code = error && typeof error === 'object' && 'code' in error ? String((error as { code?: unknown }).code) : ''
+    if (['NOT_AVAILABLE', 'UNKNOWN_MESSAGE', 'CAPABILITY_REQUIRED'].includes(code)) return true
+    return error instanceof Error && /not connected/i.test(error.message)
+  }
+  const readFilesViaHost = async (): Promise<string[]> => {
+    if (deps.readClipboardFiles) {
+      try { return await deps.readClipboardFiles() }
+      catch (error) { if (!isPipeUnavailable(error)) throw error }
+    }
+    return await clipboardFiles(deps.nativeHostExecutable, { operation: 'read' }) as string[]
+  }
+  const writeFilesViaHost = async (paths: string[]): Promise<void> => {
+    if (deps.writeClipboardFiles) {
+      try { await deps.writeClipboardFiles(paths); return }
+      catch (error) { if (!isPipeUnavailable(error)) throw error }
+    }
+    await clipboardFiles(deps.nativeHostExecutable, { operation: 'write', paths })
+  }
+  const pasteFilesViaHost = deps.pasteFiles ? async (paths: string[], mode?: import('webtools-plugin-sdk/internal/web/capability-methods.mjs').PasteCallMode): Promise<void> => {
+    try { await deps.pasteFiles!(paths, mode); return }
+    catch (error) { if (!isPipeUnavailable(error)) throw error }
+    await writeFilesViaHost(paths)
+    if (!deps.pasteClipboard) throw new Error('Native paste unavailable')
+    await deps.pasteClipboard(mode)
+  } : undefined
   const webEffects: Omit<WebCapabilityEffects, 'hasForegroundGesture'> = {
     confirm, clipboardWrite: text => clipboard.writeText(text), clipboardReadText: () => clipboard.readText(), externalOpen: url => shell.openExternal(url),
-    clipboardReadImage: () => readClipboardImage({ readItems: () => clipboard.read(), readFiles: async () => await clipboardFiles(deps.nativeHostExecutable, { operation: 'read' }) as string[], imageFromPath: path => { const image = nativeImage.createFromPath(path); return image.isEmpty() ? null : image.toDataURL() } }),
+    clipboardReadImage: () => readClipboardImage({ readItems: () => clipboard.read(), readFiles: readFilesViaHost, imageFromPath: path => { const image = nativeImage.createFromPath(path); return image.isEmpty() ? null : image.toDataURL() } }),
     clipboardWriteImage: async dataUrl => { const image = nativeImage.createFromDataURL(dataUrl); if (image.isEmpty()) throw new Error('invalid image'); const bytes = Uint8Array.from(image.toPNG()); await clipboard.write([new ClipboardItem({ 'image/png': new Blob([bytes], { type: 'image/png' }) })]) },
-    clipboardReadFiles: async () => await clipboardFiles(deps.nativeHostExecutable, { operation: 'read' }) as string[],
-    clipboardWriteFiles: async paths => { await clipboardFiles(deps.nativeHostExecutable, { operation: 'write', paths }) },
+    clipboardReadFiles: readFilesViaHost,
+    clipboardWriteFiles: writeFilesViaHost,
+    clipboardHistory: deps.queryClipboardHistory,
+    clipboardReadHistoryImage: deps.readClipboardHistoryImage,
     openPath: path => shell.openPath(path),
     pasteText: deps.pasteText,
+    pasteFiles: pasteFilesViaHost,
     pasteClipboard: deps.pasteClipboard,
+    keyboardTap: deps.keyboardTap,
+    typeText: deps.typeText,
+    mouseMove: deps.mouseMove,
+    mouseClick: deps.mouseClick,
+    getCursorPoint: deps.getCursorPoint,
+    getPixelColor: deps.getPixelColor,
+    getHostInfo: deps.getHostInfo,
+    redirectFeature: deps.redirectFeature,
     notify: async (title, body) => { if (!Notification.isSupported()) throw new Error('Notifications unavailable'); const notification = new Notification({ title, body }); notifications.add(notification); notification.once('close', () => notifications.delete(notification)); notification.show() },
     getDisplays,
     captureScreen,
@@ -159,9 +196,61 @@ export function createElectronPluginHost(deps: { userData: string; hostVersion: 
     completeAI: (prompt, signal) => completeSharedAIForWeb(deps.sharedAI, prompt, signal),
     ...acceptance?.webEffects,
   }
+  let dragFallbackIcon: Electron.NativeImage | null = null
+  const getDragFallbackIcon = () => {
+    dragFallbackIcon ??= nativeImage.createFromDataURL('data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==')
+    return dragFallbackIcon
+  }
   const mediaBusy = new WeakSet<BrowserWindow>()
   const webEffectsForWindow = (getWindow: () => BrowserWindow | null): Omit<WebCapabilityEffects, 'hasForegroundGesture'> => ({
     ...webEffects, confirm: (request, signal) => confirmForWindow(getWindow, request, signal),
+    hideCurrentWindow: async () => {
+      if (deps.hideWindow) { await deps.hideWindow(getWindow()); return }
+      const w = getWindow()
+      if (w && !w.isDestroyed()) w.hide()
+    },
+    returnToLauncher: async () => {
+      if (deps.returnToLauncher) { await deps.returnToLauncher(getWindow()); return }
+      const w = getWindow()
+      if (w && !w.isDestroyed()) w.hide()
+    },
+    startFileDrag: async (files, icon, rawContents) => {
+      const targetContents = (rawContents as WebContents | undefined) ?? getWindow()?.webContents
+      if (!targetContents || targetContents.isDestroyed()) throw Object.assign(new Error('Plugin view closed'), { code: 'NOT_AVAILABLE' })
+      // 严守安全约束：仅允许本地盘符绝对路径（拒绝 UNC、\\?\、\\.\、..、盘符后 ADS 与符号链接）
+      for (const filePath of files) {
+        if (typeof filePath !== 'string' || filePath.length === 0 || filePath.length > 4096
+          || /[\u0000-\u001f\u007f]/.test(filePath)
+          || !/^[a-z]:[\\/]/i.test(filePath)
+          || filePath.slice(2).includes(':')
+          || filePath.slice(3).split(/[\\/]+/).includes('..')) {
+          throw Object.assign(new Error('Invalid drag file path'), { code: 'INVALID_INPUT' })
+        }
+        try {
+          const info = await lstat(filePath)
+          if (info.isSymbolicLink() || (!info.isFile() && !info.isDirectory())) {
+            throw Object.assign(new Error('Drag file is not a regular local entry'), { code: 'INVALID_INPUT' })
+          }
+        } catch (error) {
+          if (error && typeof error === 'object' && 'code' in error && error.code === 'INVALID_INPUT') throw error
+          throw Object.assign(new Error('Drag file does not exist'), { code: 'INVALID_INPUT' })
+        }
+      }
+      let dragIcon = getDragFallbackIcon()
+      if (icon !== undefined) {
+        // 图标仅允许 PNG DataURL（删除本地路径 createFromPath 分支，大小写不敏感校验后规范为小写前缀）
+        if (typeof icon !== 'string' || icon.length === 0 || icon.length > 524_288
+          || !icon.toLowerCase().startsWith('data:image/png;base64,')
+          || !/^data:image\/png;base64,[a-z0-9+/]+=*$/iu.test(icon)) {
+          throw Object.assign(new Error('Invalid drag icon'), { code: 'INVALID_INPUT' })
+        }
+        const normalizedIcon = `data:image/png;base64,${icon.slice('data:image/png;base64,'.length)}`
+        const loaded = nativeImage.createFromDataURL(normalizedIcon)
+        if (!loaded.isEmpty()) dragIcon = loaded
+      }
+      if (targetContents.isDestroyed()) throw Object.assign(new Error('Plugin view closed'), { code: 'NOT_AVAILABLE' })
+      targetContents.startDrag({ file: files[0], files, icon: dragIcon })
+    },
     mediaTranscode: async (input, signal) => {
       const w = getWindow()
       if (!w || w.isDestroyed()) throw new Error('Window closed')

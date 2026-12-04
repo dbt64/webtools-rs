@@ -78,10 +78,10 @@ test('malformed fake cancel is charged while unknown valid cancel remains token-
   const h = harness(); await h.handshake()
   h.receive('{"type":"cancel","protocolMajor":1,"requestId":"1","fake":true}')
   for (let i = 1; i <= 20; i++) h.receive('{"type":"cancel","protocolMajor":1,"requestId":"99"}')
-  for (let i = 1; i <= 19; i++) { h.receive(request(String(i))); await new Promise(resolve => setImmediate(resolve)) }
-  h.receive(request('20'))
+  for (let i = 1; i <= 59; i++) { h.receive(request(String(i))); await new Promise(resolve => setImmediate(resolve)) }
+  h.receive(request('60'))
   assert.deepEqual(h.sent.at(-1).error, { code: 'LIMIT_EXCEEDED', retryable: false })
-  h.receive('{"type":"request","protocolMajor":1,"requestId":"21","method":"bad-method","payload":null}')
+  h.receive('{"type":"request","protocolMajor":1,"requestId":"61","method":"bad-method","payload":null}')
   assert.ok(h.sent.every(message => !JSON.stringify(message).includes('stack')))
   await h.bridge.revoke()
 })
@@ -138,41 +138,41 @@ test('unexpected authentication failure revokes synchronously without escaping t
   await h.bridge.revoke()
 })
 
-test('four calls acquire slots, fifth has no queue, and cancellation frees exactly one slot', async () => {
+test('sixteen calls acquire slots, seventeenth has no queue, and cancellation frees exactly one slot', async () => {
   const work = []; const signals = []
   const h = harness(signal => { const item = held(); work.push(item); signals.push(signal); return item.promise })
   await h.handshake()
   try {
-    for (let i = 1; i <= 4; i++) h.receive(request(String(i)))
-    await flush(); assert.equal(work.length, 4)
-    h.receive(request('5')); await flush()
-    assert.equal(work.length, 4)
+    for (let i = 1; i <= 16; i++) h.receive(request(String(i)))
+    await flush(); assert.equal(work.length, 16)
+    h.receive(request('17')); await flush()
+    assert.equal(work.length, 16)
     assert.deepEqual(h.sent.at(-1).error, { code: 'LIMIT_EXCEEDED', retryable: false })
     h.receive('{"type":"cancel","protocolMajor":1,"requestId":"1"}')
     h.receive('{"type":"cancel","protocolMajor":1,"requestId":"1"}')
     assert.equal(signals[0].aborted, true)
     assert.equal(h.sent.filter(x => x.requestId === '1').length, 1)
     assert.equal(h.sent.at(-1).error.code, 'CANCELLED')
-    h.receive(request('6')); await flush(); assert.equal(work.length, 5)
-    h.receive(request('7')); assert.equal(h.sent.at(-1).error.code, 'LIMIT_EXCEEDED')
+    h.receive(request('18')); await flush(); assert.equal(work.length, 17)
+    h.receive(request('19')); assert.equal(h.sent.at(-1).error.code, 'LIMIT_EXCEEDED')
     work[0].resolve(null); await flush()
     assert.equal(h.sent.filter(x => x.requestId === '1').length, 1)
-    // Seven charged attempts including both concurrency rejections; cancel is free.
-    for (let i = 8; i <= 20; i++) h.receive(request(String(i)).replace('bridge.ping', 'unknown.call'))
+    // Nineteen charged attempts including both concurrency rejections; cancel is free.
+    for (let i = 20; i <= 60; i++) h.receive(request(String(i)).replace('bridge.ping', 'unknown.call'))
     assert.equal(h.sent.at(-1).error.code, 'NOT_AVAILABLE')
-    h.receive(request('21').replace('bridge.ping', 'unknown.call'))
+    h.receive(request('61').replace('bridge.ping', 'unknown.call'))
     assert.equal(h.sent.at(-1).error.code, 'LIMIT_EXCEEDED')
   } finally { for (const item of work) item.resolve(null); await flush(); await h.bridge.revoke() }
 })
 
-test('twenty requests pass the rate gate, the twenty-first fails, and 100 ms refills one token', async () => {
+test('sixty requests pass the rate gate, the sixty-first fails, and 34 ms refills one token', async () => {
   let now = 0
   const h = harness(undefined, { now: () => now }); await h.handshake()
   try {
-    for (let i = 1; i <= 20; i++) { h.receive(request(String(i))); await flush(); assert.equal(h.sent.at(-1).ok, true) }
-    h.receive(request('21')); assert.equal(h.sent.at(-1).error.code, 'LIMIT_EXCEEDED')
-    now = 100; h.receive(request('22')); await flush(); assert.equal(h.sent.at(-1).ok, true)
-    h.receive(request('23')); assert.equal(h.sent.at(-1).error.code, 'LIMIT_EXCEEDED')
+    for (let i = 1; i <= 60; i++) { h.receive(request(String(i))); await flush(); assert.equal(h.sent.at(-1).ok, true) }
+    h.receive(request('61')); assert.equal(h.sent.at(-1).error.code, 'LIMIT_EXCEEDED')
+    now = 34; h.receive(request('62')); await flush(); assert.equal(h.sent.at(-1).ok, true)
+    h.receive(request('63')); assert.equal(h.sent.at(-1).error.code, 'LIMIT_EXCEEDED')
   } finally { await h.bridge.revoke() }
 })
 
@@ -181,8 +181,8 @@ test('unknown, invalid JSON and oversized authenticated attempts share ordinary 
     const h = harness(); await h.handshake()
     try {
       h.receive(raw)
-      for (let i = 1; i <= 19; i++) { h.receive(request(String(i))); await flush(); assert.equal(h.sent.at(-1).ok, true) }
-      h.receive(request('20')); assert.equal(h.sent.at(-1).error.code, 'LIMIT_EXCEEDED')
+      for (let i = 1; i <= 59; i++) { h.receive(request(String(i))); await flush(); assert.equal(h.sent.at(-1).ok, true) }
+      h.receive(request('60')); assert.equal(h.sent.at(-1).error.code, 'LIMIT_EXCEEDED')
     } finally { await h.bridge.revoke() }
   }
 })
@@ -290,9 +290,9 @@ test('revoked generation A cannot request, cancel or settle generation B with th
     assert.equal(a.sent.filter(x => x.type === 'response').length, 0)
     assert.equal(b.sent.filter(x => x.type === 'response').length, 0)
     newWork.resolve(null); await flush(); assert.equal(b.sent.at(-1).ok, true)
-    // Replacement has a fresh twenty-token bucket and no inherited pending slots.
-    for (let i = 2; i <= 20; i++) { b.receive(request(String(i))); await flush(); assert.equal(b.sent.at(-1).ok, true) }
-    b.receive(request('21')); assert.equal(b.sent.at(-1).error.code, 'LIMIT_EXCEEDED')
+    // Replacement has a fresh sixty-token bucket and no inherited pending slots.
+    for (let i = 2; i <= 60; i++) { b.receive(request(String(i))); await flush(); assert.equal(b.sent.at(-1).ok, true) }
+    b.receive(request('61')); assert.equal(b.sent.at(-1).error.code, 'LIMIT_EXCEEDED')
   } finally { oldWork.resolve(null); newWork.resolve(null); await closing; await b.bridge.revoke() }
 })
 

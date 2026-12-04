@@ -3,10 +3,14 @@ import { McpToolExecution } from './plugins/mcp-tool-execution.ts'
 import { NativeMcpGateway } from './services/native-mcp-gateway.ts'
 import { registerPluginMcpIpc } from './ipc/plugin-mcp-handlers.ts'
 import { McpAgentConfig } from './plugins/mcp-agent-config.ts'
-import { app, BrowserWindow, dialog, ipcMain, nativeTheme, protocol, session, utilityProcess, WebContentsView, type WebContents } from 'electron'
+import { app, BrowserWindow, dialog, ipcMain, nativeImage, nativeTheme, protocol, session, utilityProcess, WebContentsView, type WebContents } from 'electron'
 import { randomUUID } from 'node:crypto'
-import type { JsonValue } from 'webtools-plugin-sdk/internal/web/protocol.mjs'
+import type { ClipboardHistoryEntry, JsonValue } from 'webtools-plugin-sdk/internal/web/protocol.mjs'
+import type { ClipboardHistoryPage, CursorPoint, PixelColorInfo } from 'webtools-plugin-sdk/internal/web/capability-methods.mjs'
+import { V3_CAPABILITIES } from './plugins/plugin-registry.ts'
+import type { InvocationTextContext } from './plugins/web-host-capabilities.ts'
 import { ScheduledTaskExecution } from './plugins/scheduled-task-execution.ts'
+import { ClipboardSubscriptionManager } from './services/clipboard-subscription-manager.ts'
 import { registerScheduledTasksIpc } from './ipc/scheduled-tasks-handlers.ts'
 import type { ManagedScheduledTask } from '../src/shared/ipc.ts'
 import { grantNativeHostForegroundPermission } from './services/native-focus-permission.ts'
@@ -49,7 +53,7 @@ import { NativeManagerClient, nativeManagerReply, parseNativeLauncherState, type
 import { NativeManagerRequestError, type NativeManagerEnvelope } from './services/native-manager-protocol'
 import { ElectronHostOwnership, type HostOwnershipSnapshot } from './services/electron-host-ownership.ts'
 import { IdleQuitController, parseIdleGraceMs } from './services/idle-quit-controller.ts'
-import { parseNativeManagerCommand } from './services/native-manager-commands'
+import { parseNativeManagerCommand, readSafeClipboardHistoryImageBytes } from './services/native-manager-commands'
 import { FeatureInvocationService } from './services/feature-invocation-service'
 import { overlayNativeLauncherSettings, projectWebsitesForNative } from './services/native-launcher-settings'
 import { resolveManagerTestProfile } from './services/manager-test-options'
@@ -81,7 +85,7 @@ import { Translation2WebsiteHost, isAllowedTranslationWebsiteUrl } from './plugi
 import { TRANSLATION2_IPC_CHANNELS } from '../src/shared/translation2-ipc.ts'
 import type { Translation2WebsiteProviderId } from '../src/shared/translation2-contracts.ts'
 import { PluginThemeController } from './plugins/plugin-theme-controller.ts'
-import { FeatureActivationService, FeaturePresentationRouter } from './services/feature-activation.ts'
+import { FeatureActivationService, FeaturePresentationRouter, resolveRedirectTextContext } from './services/feature-activation.ts'
 import { NodeCommandExecutionAdapter } from './plugins/node-command-execution.ts'
 import { registerTranslation2Handlers } from './ipc/translation2-handlers.ts'
 import { parseSuperPanelSettingsStatus, type SuperPanelSettings } from '../src/shared/super-panel-settings.ts'
@@ -178,6 +182,24 @@ const scheduledTaskExecution = new ScheduledTaskExecution()
 let nativeMcpGateway: NativeMcpGateway | null = null
 let mcpGatewayClient: NativeManagerClient | null = null
 let mcpDisabledPlugins = new Set<string>()
+async function syncNativeClipboardSubscription(enabled: boolean): Promise<void> {
+  const client = nativeManagerClient
+  if (!client?.supportsClipboardHistoryV1) {
+    if (enabled) throw Object.assign(new Error('Native clipboard history service unavailable'), { code: 'NOT_AVAILABLE' })
+    return
+  }
+  await client.request('plugin-clipboard-subscribe-v1', { enabled }, 5000)
+}
+
+const clipboardSubscriptions = new ClipboardSubscriptionManager(syncNativeClipboardSubscription)
+
+async function subscribeClipboardHistory(generation: number, listener: (entry: ClipboardHistoryEntry) => void): Promise<void> {
+  await clipboardSubscriptions.subscribe(generation, listener)
+}
+
+async function unsubscribeClipboardHistory(generation: number): Promise<void> {
+  await clipboardSubscriptions.unsubscribe(generation)
+}
 async function readMcpPreferences(): Promise<void> {
   if (!nativeManagerClient?.supportsMcpGateway) throw new Error('无法连接本地 MCP 服务，请确认 WebTools 托盘仍在运行。')
   const preferences = await nativeManagerClient.request<{ disabledPlugins: string[] }>('mcp-admin-preferences-v1', {})
@@ -460,6 +482,10 @@ async function executeNativeManagerCommand(message: NativeManagerEnvelope): Prom
     return
   }
   const command = parseNativeManagerCommand(message)
+  if (command.kind === 'native-clipboard-changed') {
+    clipboardSubscriptions.dispatch(command.entry)
+    return
+  }
   if (command.kind === 'feature-result-cancel') {
     if (!nativeManagerClient?.supportsQuickResult) throw new NativeManagerRequestError('CAPABILITY_REQUIRED', 'Quick Result is unavailable.')
     featureInvocationService?.cancel(command.binding.requestId, command.binding.ref)
@@ -639,6 +665,10 @@ async function reconnectNativeHost(): Promise<void> {
       await syncNativePluginProjection()
       await syncNativeFeatureProjection()
       await syncNativeMcpTools().catch(() => console.warn('[mcp] Tool catalog synchronization unavailable.'))
+      if (clipboardSubscriptions.size > 0) {
+        const resubscribed = await clipboardSubscriptions.resubscribeAfterReconnect(2)
+        if (!resubscribed) console.warn('[clipboard-history] Re-subscribe failed after reconnect; marked degraded.')
+      }
       lastDevelopmentProjectionKey = ''
       await syncNativeDevelopmentProjection()
       deliverPendingNativeIntent()
@@ -821,7 +851,8 @@ app.whenReady().then(async () => {
     runtimeDiagnostics, pluginTheme ?? undefined, (window, input) => pluginWindows?.handleInput(window, input) ?? false,
     (window, point) => pluginWindows?.handlePluginMouseDown(window, point), bindWindowStartupTrace(),
     (window, action) => pluginWindows?.applySearchUi(window, action),
-    (window, id, request) => pluginWindows ? pluginWindows.dispatchPluginWindow(window, id, request) : Promise.reject(new Error('Window manager unavailable')))
+    (window, id, request) => pluginWindows ? pluginWindows.dispatchPluginWindow(window, id, request) : Promise.reject(new Error('Window manager unavailable')),
+    { subscribe: subscribeClipboardHistory, unsubscribe: unsubscribeClipboardHistory })
   executeScheduledPluginTask = async payload => {
     if (!payload || typeof payload !== 'object' || Array.isArray(payload)) throw new Error('Invalid scheduled execution')
     const task = payload as Record<string, unknown>
@@ -1094,21 +1125,195 @@ app.whenReady().then(async () => {
     ? createPluginRuntimeAcceptanceHostOverrides(pluginRuntimeAcceptanceOptions) : undefined
   const pluginHost = createElectronPluginHost({ userData: app.getPath('userData'), hostVersion: app.getVersion(), sharedAI: sharedAIService, dataStore, nativeHostExecutable, getWindow: () => managerWindow,
     getFeatureShortcut: (pluginId, featureId) => currentSettings().pluginFeatureShortcuts.find(item => item.pluginId === pluginId && item.featureId === featureId)?.shortcut ?? null,
-    pasteText: async text => {
+    pasteText: async (text, mode) => {
       if (!nativeManagerClient?.isConnected) throw new Error('Native focus handoff unavailable')
       const hidPluginWindow = pluginWindows?.hideFocusedWindowForPaste() ?? false
+      if (nativeManagerClient.supportsPasteV1) {
+        const result = await nativeManagerClient.request<{ pasted: boolean }>('plugin-paste-v1', {
+          kind: 'text',
+          text,
+          ...(mode === 'fire-and-forget' ? { fireAndForget: true } : {}),
+        }, 5000)
+        if (!result.pasted) throw new Error('Original application unavailable')
+        return
+      }
+      // 旧宿主回退路径：沿用 @deprecated plugin-paste-text-v1
       if (!await prepareNativeLauncherFocus()) throw new Error('Native focus handoff unavailable')
       if (hidPluginWindow) await new Promise(resolve => setTimeout(resolve, 25))
       const result = await nativeManagerClient.request<{ pasted: boolean }>('plugin-paste-text-v1', { text }, 5000)
       if (!result.pasted) throw new Error('Original application unavailable')
     },
-    pasteClipboard: async () => {
+    pasteFiles: async (paths, mode) => {
+      if (!nativeManagerClient?.isConnected) throw new Error('Native focus handoff unavailable')
+      if (nativeManagerClient.supportsPasteV1) {
+        pluginWindows?.hideFocusedWindowForPaste()
+        const result = await nativeManagerClient.request<{ pasted: boolean }>('plugin-paste-v1', {
+          kind: 'files',
+          paths,
+          ...(mode === 'fire-and-forget' ? { fireAndForget: true } : {}),
+        }, 5000)
+        if (!result.pasted) throw new Error('Original application unavailable')
+        return
+      }
+      // 未协商 plugin-paste-v1 时交由调用方回退到 writeFiles + pasteClipboard
+      throw Object.assign(new Error('Unified paste unavailable'), { code: 'NOT_AVAILABLE' })
+    },
+    pasteClipboard: async mode => {
       if (!nativeManagerClient?.isConnected) throw new Error('Native focus handoff unavailable')
       const hidPluginWindow = pluginWindows?.hideFocusedWindowForPaste() ?? false
+      if (nativeManagerClient.supportsPasteV1) {
+        const result = await nativeManagerClient.request<{ pasted: boolean }>('plugin-paste-v1', {
+          kind: 'clipboard',
+          ...(mode === 'fire-and-forget' ? { fireAndForget: true } : {}),
+        }, 5000)
+        if (!result.pasted) throw new Error('Original application unavailable')
+        return
+      }
+      // 旧宿主回退路径：沿用 @deprecated plugin-paste-clipboard-v1
       if (!await prepareNativeLauncherFocus()) throw new Error('Native focus handoff unavailable')
       if (hidPluginWindow) await new Promise(resolve => setTimeout(resolve, 40))
       const result = await nativeManagerClient.request<{ pasted: boolean }>('plugin-paste-clipboard-v1', {}, 5000)
       if (!result.pasted) throw new Error('Original application unavailable')
+    },
+    keyboardTap: async (key, modifiers) => {
+      if (!nativeManagerClient?.supportsInputSimV1) {
+        throw Object.assign(new Error('Native input simulation unavailable'), { code: 'NOT_AVAILABLE' })
+      }
+      await nativeManagerClient.request('plugin-input-keyboard-tap-v1', {
+        key,
+        ...(modifiers ? { modifiers } : {}),
+      }, 5000)
+    },
+    typeText: async text => {
+      if (!nativeManagerClient?.supportsInputSimV1) {
+        throw Object.assign(new Error('Native input simulation unavailable'), { code: 'NOT_AVAILABLE' })
+      }
+      await nativeManagerClient.request('plugin-input-type-text-v1', { text }, 10_000)
+    },
+    mouseMove: async (x, y) => {
+      if (!nativeManagerClient?.supportsInputSimV1) {
+        throw Object.assign(new Error('Native input simulation unavailable'), { code: 'NOT_AVAILABLE' })
+      }
+      await nativeManagerClient.request('plugin-input-mouse-move-v1', { x, y }, 5000)
+    },
+    mouseClick: async (button, double) => {
+      if (!nativeManagerClient?.supportsInputSimV1) {
+        throw Object.assign(new Error('Native input simulation unavailable'), { code: 'NOT_AVAILABLE' })
+      }
+      await nativeManagerClient.request('plugin-input-mouse-click-v1', {
+        ...(button !== undefined ? { button } : {}),
+        ...(double !== undefined ? { double } : {}),
+      }, 5000)
+    },
+    getCursorPoint: async () => {
+      if (!nativeManagerClient?.supportsInputSimV1) {
+        throw Object.assign(new Error('Native input simulation unavailable'), { code: 'NOT_AVAILABLE' })
+      }
+      return await nativeManagerClient.request<CursorPoint>('plugin-input-cursor-point-v1', {}, 5000)
+    },
+    getPixelColor: async (x, y) => {
+      if (!nativeManagerClient?.supportsScreenPixelV1) {
+        throw Object.assign(new Error('Native screen pixel color unavailable'), { code: 'NOT_AVAILABLE' })
+      }
+      return await nativeManagerClient.request<PixelColorInfo>('plugin-screen-pixel-color-v1', { x, y }, 5000)
+    },
+    getHostInfo: () => ({
+      appName: 'WebTools',
+      appVersion: app.getVersion(),
+      protocolMajor: 1,
+      platform: process.platform,
+      arch: process.arch,
+      supportedCapabilities: [...V3_CAPABILITIES],
+    }),
+    hideWindow: async target => {
+      if (target && !target.isDestroyed()) target.hide()
+    },
+    returnToLauncher: async target => {
+      // 走 PluginWindowManager 受管退出路径，不直接绕过管理器调用 target.hide()
+      if (pluginWindows) {
+        await pluginWindows.returnWindowToLauncher(target)
+        return
+      }
+      await returnToNativeLauncher()
+    },
+    redirectFeature: async input => {
+      const currentDepth = input.depth ?? 0
+      if (currentDepth >= 1) {
+        throw Object.assign(new Error('Redirect depth exceeded'), { code: 'REDIRECT_DEPTH_EXCEEDED' })
+      }
+      if (!featureActivation) {
+        throw Object.assign(new Error('Feature activation unavailable'), { code: 'NOT_AVAILABLE' })
+      }
+      let context: InvocationTextContext | undefined
+      if (input.context?.type === 'text') {
+        const resolved = featureRegistry?.resolve({ pluginId: input.pluginId, featureId: input.featureId })
+        const acceptedContexts = resolved?.feature.sourceKind === 'runtime-v3'
+          ? resolved.feature.acceptedContexts
+          : resolved?.feature.sourceKind === 'built-in'
+            ? [{ type: 'text' as const, sources: ['selected-text' as const] }, { type: 'none' as const, sources: [] as const }]
+            : []
+        context = resolveRedirectTextContext(acceptedContexts, input.context.text)
+      } else if (input.context?.type === 'files' || input.context?.type === 'directories') {
+        const itemKind = input.context.type === 'files' ? 'file' : 'directory'
+        context = {
+          type: input.context.type,
+          source: 'explorer-selection',
+          items: input.context.paths.map(path => ({ kind: itemKind, path })),
+          ageMs: 0,
+        }
+      }
+      await featureActivation.activate({
+        ref: { pluginId: input.pluginId, featureId: input.featureId },
+        surface: 'manager',
+        redirectDepth: currentDepth + 1,
+        ...(context ? { context } : {}),
+      })
+    },
+    readClipboardFiles: async () => {
+      if (!nativeManagerClient?.supportsClipboardFilesV1) {
+        throw Object.assign(new Error('Native clipboard files pipe unavailable'), { code: 'NOT_AVAILABLE' })
+      }
+      const result = await nativeManagerClient.request<{ paths: string[] }>('plugin-clipboard-files-read-v1', {}, 5000)
+      return Array.isArray(result.paths) ? result.paths : []
+    },
+    writeClipboardFiles: async paths => {
+      if (!nativeManagerClient?.supportsClipboardFilesV1) {
+        throw Object.assign(new Error('Native clipboard files pipe unavailable'), { code: 'NOT_AVAILABLE' })
+      }
+      const result = await nativeManagerClient.request<{ written: boolean }>('plugin-clipboard-files-write-v1', { paths }, 5000)
+      if (!result.written) throw Object.assign(new Error('Clipboard write failed'), { code: 'CLIPBOARD_ERROR' })
+    },
+    queryClipboardHistory: async query => {
+      if (!nativeManagerClient?.supportsClipboardHistoryV1) {
+        throw Object.assign(new Error('Native clipboard history service unavailable'), { code: 'NOT_AVAILABLE' })
+      }
+      return await nativeManagerClient.request<ClipboardHistoryPage>('plugin-clipboard-history-v1', {
+        ...(query.limit !== undefined ? { limit: query.limit } : {}),
+        ...(query.sinceSeq !== undefined ? { sinceSeq: query.sinceSeq } : {}),
+        ...(query.types ? { types: query.types } : {}),
+      }, 5000)
+    },
+    readClipboardHistoryImage: async (seq, thumbnail) => {
+      if (!nativeManagerClient?.supportsClipboardHistoryV1) {
+        throw Object.assign(new Error('Native clipboard history service unavailable'), { code: 'NOT_AVAILABLE' })
+      }
+      const meta = await nativeManagerClient.request<{ fileName: string | null; imagesDir?: string | null }>('plugin-clipboard-history-image-file-v1', { seq }, 5000)
+      // 严守纯数字 PNG 文件名、lstat 非符号链接、realpath 目录归属、12MB 体积上限与 PNG 8 字节魔数校验
+      const bytes = await readSafeClipboardHistoryImageBytes(meta, app.getPath('userData'))
+      if (!bytes) return null
+      if (thumbnail) {
+        const image = nativeImage.createFromBuffer(bytes)
+        if (image.isEmpty()) return null
+        const { width, height } = image.getSize()
+        const maxSide = 280
+        const resized = width > maxSide || height > maxSide
+          ? (width >= height ? image.resize({ width: maxSide }) : image.resize({ height: maxSide }))
+          : image
+        return resized.toDataURL()
+      }
+      const dataUrl = `data:image/png;base64,${bytes.toString('base64')}`
+      if (dataUrl.length > 14_500_000) throw Object.assign(new Error('Clipboard history image exceeds bridge limit'), { code: 'LIMIT_EXCEEDED' })
+      return dataUrl
     },
     deleteRuntimeData: async pluginId => { await webPluginRuntime?.clearPluginData(pluginId); await clearPluginBrowserData(pluginId) },
     clearTemporaryWindowTarget: pluginId => pluginWindows?.clearInstalledTemporaryTarget(pluginId),
@@ -1220,18 +1425,18 @@ app.whenReady().then(async () => {
     openTranslation: (requestId, text) => openTranslation2Window(requestId, text ?? null),
     translatePreview: (requestId, text, signal) => translationPreview!.run(requestId, text, signal),
     isWebFeature: ref => pluginDevelopment?.ownsPlugin(ref.pluginId) || (pluginManager?.isWebPackage(ref.pluginId) ?? false),
-    activateWebFeature: async (ref, context, surface = 'launcher', quickResult) => {
+    activateWebFeature: async (ref, context, surface = 'launcher', quickResult, activeWindow) => {
       if (!featureActivation) throw new Error('Feature activation unavailable')
       if (quickResult && pluginDevelopment?.ownsPlugin(ref.pluginId)) {
         let outcome: FeatureActivationOutcome | undefined
         const ticket = await pluginDevelopment.authorizeFeature(ref, async (authority, current) => {
-          outcome = await featureActivation!.activateAuthorized(authority, surface, context, quickResult, current)
+          outcome = await featureActivation!.activateAuthorized(authority, surface, context, quickResult, current, activeWindow)
         })
         await ticket.completion
         if (!outcome) throw new Error('Development Feature did not complete.')
         return outcome
       }
-      return featureActivation.activate({ ref, surface, context, quickResult })
+      return featureActivation.activate({ ref, surface, context, quickResult, activeWindow })
     },
     supportsQuickResult: () => nativeManagerClient?.supportsQuickResult ?? false,
     publishQuickResult: async payload => { await nativeManagerClient!.request('feature-result-v1', payload, 5000) },
@@ -1257,7 +1462,7 @@ app.whenReady().then(async () => {
         const registry = featureRegistry
         if (!registry) throw new Error('Feature registry is unavailable.')
         return registry.snapshot(nativeManagerClient?.supportsLauncherFeatures ?? false, nativeManagerClient?.supportsSuperPanel ?? false,
-          nativeManagerClient?.supportsSelectedTextMatching ?? false)
+          nativeManagerClient?.supportsSelectedTextMatching ?? false, nativeManagerClient?.supportsActiveWindowContext ?? false)
       },
       async (_projection, serialized) => {
         const client = nativeManagerClient

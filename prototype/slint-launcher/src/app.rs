@@ -1363,6 +1363,13 @@ impl NativeApp {
         let origin = crate::paste_target::PasteTarget::capture_excluding(hwnd, electron_pid);
         if let Some(target) = origin {
             self.external.set(target);
+            visual::record_last_active_window(target.window);
+        } else if hwnd == 0
+            || visual::window_info(hwnd)
+                .is_none_or(|info| visual::is_desktop_window_class(&info.class_name))
+        {
+            // 从桌面唤起或前台窗口已销毁时显式清空过时的外部窗口快照（不误清切自自身宿主窗口的场景）
+            visual::clear_last_active_window();
         }
         origin
     }
@@ -1548,6 +1555,7 @@ impl NativeApp {
         let mut panel = match PanelController::new(
             String::new(),
             None,
+            window_info.clone(),
             &self.rows.borrow(),
             self.events.clone(),
             self.panel_settings.clone(),
@@ -2628,6 +2636,52 @@ impl NativeApp {
                                 self.workers.borrow_mut().push(std::thread::spawn(move || {
                                     let _ = reply.send(target.paste_current_clipboard());
                                 }));
+                            }
+                            webtools_ipc::session::SurfaceRequest::PasteUnified {
+                                payload,
+                                fire_and_forget,
+                            } => {
+                                let target = self.external.get();
+                                if fire_and_forget {
+                                    let valid = target.is_valid();
+                                    let _ = reply.send(valid);
+                                    if valid {
+                                        self.workers.borrow_mut().push(std::thread::spawn(move || {
+                                            let pasted = match payload {
+                                                webtools_ipc::session::PastePayload::Text(text) => {
+                                                    target.paste_text(&text)
+                                                }
+                                                webtools_ipc::session::PastePayload::Files(paths) => {
+                                                    target.paste_files(&paths)
+                                                }
+                                                webtools_ipc::session::PastePayload::Clipboard => {
+                                                    target.paste_current_clipboard()
+                                                }
+                                            };
+                                            if !pasted {
+                                                eprintln!(
+                                                    "[paste] warning: fire-and-forget paste failed for target hwnd={}",
+                                                    target.window
+                                                );
+                                            }
+                                        }));
+                                    }
+                                } else {
+                                    self.workers.borrow_mut().push(std::thread::spawn(move || {
+                                        let pasted = match payload {
+                                            webtools_ipc::session::PastePayload::Text(text) => {
+                                                target.paste_text(&text)
+                                            }
+                                            webtools_ipc::session::PastePayload::Files(paths) => {
+                                                target.paste_files(&paths)
+                                            }
+                                            webtools_ipc::session::PastePayload::Clipboard => {
+                                                target.paste_current_clipboard()
+                                            }
+                                        };
+                                        let _ = reply.send(pasted);
+                                    }));
+                                }
                             }
                             webtools_ipc::session::SurfaceRequest::WindowPresented {
                                 request_id,

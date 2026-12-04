@@ -6,6 +6,8 @@ mod native_input;
 mod panel_controller;
 
 mod clipboard;
+mod clipboard_history;
+mod input_sim;
 mod paste_target;
 mod config;
 mod file_search;
@@ -968,6 +970,7 @@ fn run_main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     if !bench || std::env::args().any(|arg| arg == "--baseline") {
+        cleanup_legacy_clipboard_spool(&config::profile_root());
         return app::run(false);
     }
 
@@ -1210,4 +1213,134 @@ fn apply_board_rich(
     panel.set_board(ModelRc::new(VecModel::from(items)));
     panel.set_page_label(format!("{} / {}", page + 1, pages).into());
     panel.set_pages(pages as i32);
+}
+
+/// Phase 3.5 启动期一次性清理：移除历史遗留的 `profile_root/clipboard-spool` 目录。
+/// 绝不触碰 `clipboard-history`、`packages`、`runtime`、`local-data`，且删除失败仅记录警告，不阻断启动。
+fn cleanup_legacy_clipboard_spool(profile_root: &std::path::Path) -> bool {
+    let target = profile_root.join("clipboard-spool");
+    cleanup_legacy_clipboard_spool_at(profile_root, &target)
+}
+
+fn cleanup_legacy_clipboard_spool_at(
+    profile_root: &std::path::Path,
+    target: &std::path::Path,
+) -> bool {
+    let meta = match std::fs::symlink_metadata(target) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return false,
+        Err(err) => {
+            eprintln!(
+                "[startup] warning: failed to inspect legacy clipboard-spool ({}): {err}",
+                target.display()
+            );
+            return false;
+        }
+    };
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        eprintln!(
+            "[startup] warning: refused to remove non-directory or symlink path ({})",
+            target.display()
+        );
+        return false;
+    }
+    let Ok(canonical_root) = std::fs::canonicalize(profile_root) else {
+        eprintln!(
+            "[startup] warning: failed to canonicalize profile_root ({})",
+            profile_root.display()
+        );
+        return false;
+    };
+    let Ok(canonical_target) = std::fs::canonicalize(target) else {
+        eprintln!(
+            "[startup] warning: failed to canonicalize legacy clipboard-spool ({})",
+            target.display()
+        );
+        return false;
+    };
+    let expected = canonical_root.join("clipboard-spool");
+    if canonical_target != expected || canonical_target.parent() != Some(canonical_root.as_path()) {
+        eprintln!(
+            "[startup] warning: refused to remove legacy clipboard-spool outside profile_root (target={}, expected={})",
+            canonical_target.display(),
+            expected.display()
+        );
+        return false;
+    }
+    match std::fs::remove_dir_all(&canonical_target) {
+        Ok(()) => true,
+        Err(err) => {
+            eprintln!(
+                "[startup] warning: failed to remove legacy clipboard-spool ({}): {err}",
+                canonical_target.display()
+            );
+            false
+        }
+    }
+}
+
+#[cfg(test)]
+mod legacy_spool_cleanup_tests {
+    use super::{cleanup_legacy_clipboard_spool, cleanup_legacy_clipboard_spool_at};
+    use std::path::PathBuf;
+
+    fn temp_profile(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "wt-legacy-spool-cleanup-{tag}-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn cleanup_legacy_clipboard_spool_removes_existing_dir_and_preserves_siblings() {
+        let root = temp_profile("exists");
+        let spool = root.join("clipboard-spool");
+        let history = root.join("clipboard-history");
+        std::fs::create_dir_all(&spool).unwrap();
+        std::fs::write(spool.join("legacy.json"), b"{}").unwrap();
+        std::fs::create_dir_all(&history).unwrap();
+        std::fs::write(history.join("index.json"), b"{\"entries\":[]}").unwrap();
+
+        assert!(cleanup_legacy_clipboard_spool(&root));
+        assert!(!spool.exists());
+        assert!(history.join("index.json").exists());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn cleanup_legacy_clipboard_spool_is_idempotent_when_missing() {
+        let root = temp_profile("missing");
+        assert!(!cleanup_legacy_clipboard_spool(&root));
+        assert!(!cleanup_legacy_clipboard_spool(&root));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn cleanup_legacy_clipboard_spool_rejects_target_outside_profile_root() {
+        let root = temp_profile("root");
+        let outside_parent = temp_profile("outside");
+        let outside_spool = outside_parent.join("clipboard-spool");
+        std::fs::create_dir_all(&outside_spool).unwrap();
+        std::fs::write(outside_spool.join("keep.txt"), b"keep").unwrap();
+
+        let history = root.join("clipboard-history");
+        std::fs::create_dir_all(&history).unwrap();
+
+        // 目标不在 profile_root 下 → 拒绝删除
+        assert!(!cleanup_legacy_clipboard_spool_at(&root, &outside_spool));
+        assert!(outside_spool.join("keep.txt").exists());
+        // profile_root 下但名称不是 clipboard-spool → 拒绝删除
+        assert!(!cleanup_legacy_clipboard_spool_at(&root, &history));
+        assert!(history.exists());
+
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&outside_parent);
+    }
 }

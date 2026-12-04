@@ -30,6 +30,11 @@ export interface FeatureProjectionAcceptedContextV2 {
   readonly textMatch?: 'http-url'
 }
 
+export interface FeatureProjectionWindowFilterV2 {
+  readonly processNames?: readonly string[]
+  readonly classNames?: readonly string[]
+}
+
 export interface FeatureProjectionRowV2 {
   readonly ref: FeatureRef
   readonly pluginName: string
@@ -42,6 +47,7 @@ export interface FeatureProjectionRowV2 {
   readonly description?: string
   readonly presentation?: 'window' | 'command'
   readonly iconDataUrl?: string
+  readonly windowFilter?: FeatureProjectionWindowFilterV2
 }
 
 export interface FeatureProjectionV2 {
@@ -177,9 +183,38 @@ function readProjectionContext(value: unknown): FeatureProjectionAcceptedContext
     ...(optional.includes('minItems') ? { minItems: value.minItems as number } : {}) }
 }
 
+function readProjectionWindowFilter(value: unknown): FeatureProjectionWindowFilterV2 | null {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) return null
+  const fields = ['processNames', 'classNames'].filter(key => Object.hasOwn(value, key))
+  if (fields.length === 0 || !hasExactDataFields(value, fields)) return null
+  const parseList = (list: unknown): string[] | null => {
+    if (!hasOnlyArrayValues(list) || list.length === 0 || list.length > 32) return null
+    const out: string[] = []
+    const seen = new Set<string>()
+    for (const item of list) {
+      if (typeof item !== 'string' || item.length === 0 || item.length > 128 || /[\u0000-\u001f\u007f]/.test(item)) return null
+      const trimmed = item.trim()
+      if (!trimmed) return null
+      const key = trimmed.toLocaleLowerCase('en-US')
+      if (seen.has(key)) return null
+      seen.add(key)
+      out.push(trimmed)
+    }
+    return out
+  }
+  const processNames = fields.includes('processNames') ? parseList(value.processNames) : undefined
+  if (fields.includes('processNames') && !processNames) return null
+  const classNames = fields.includes('classNames') ? parseList(value.classNames) : undefined
+  if (fields.includes('classNames') && !classNames) return null
+  return {
+    ...(processNames ? { processNames } : {}),
+    ...(classNames ? { classNames } : {}),
+  }
+}
+
 function readProjectionRow(value: unknown): FeatureProjectionRowV2 | null {
   if (typeof value !== 'object' || value === null) return null
-  const extra = ['description', 'presentation', 'iconDataUrl'].filter(key => Object.hasOwn(value, key))
+  const extra = ['description', 'presentation', 'iconDataUrl', 'windowFilter'].filter(key => Object.hasOwn(value, key))
   if (!hasExactDataFields(value, ['ref', 'pluginName', 'title', 'commands', 'acceptedContexts', 'iconToken', 'featureKind', 'group', ...extra])) return null
   if (!isFeatureRef(value.ref)) return null
   const pluginName = normalizeFeatureText(value.pluginName, FEATURE_TITLE_MAX_SCALARS)
@@ -191,6 +226,8 @@ function readProjectionRow(value: unknown): FeatureProjectionRowV2 | null {
   if (extra.includes('presentation') && value.presentation !== 'window' && value.presentation !== 'command') return null
   if (extra.includes('iconDataUrl') && (typeof value.iconDataUrl !== 'string' || value.iconDataUrl.length > 5500
     || !/^data:image\/png;base64,iVBORw0KGgo[A-Za-z0-9+/]*={0,2}$/.test(value.iconDataUrl))) return null
+  const windowFilter = extra.includes('windowFilter') ? readProjectionWindowFilter(value.windowFilter) : undefined
+  if (extra.includes('windowFilter') && !windowFilter) return null
   if (!hasOnlyArrayValues(value.commands) || value.commands.length > FEATURE_COMMANDS_MAX_COUNT) return null
   const commands: string[] = []
   const commandKeys = new Set<string>()
@@ -222,6 +259,7 @@ function readProjectionRow(value: unknown): FeatureProjectionRowV2 | null {
     ...(description ? { description } : {}),
     ...(extra.includes('presentation') ? { presentation: value.presentation as 'window' | 'command' } : {}),
     ...(extra.includes('iconDataUrl') ? { iconDataUrl: value.iconDataUrl as string } : {}),
+    ...(windowFilter ? { windowFilter } : {}),
   }
 }
 

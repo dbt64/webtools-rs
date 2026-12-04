@@ -84,7 +84,17 @@ pub fn is_valid_feature_invoke(payload: &Value) -> bool {
     }
 
     let context = object.get("context").filter(|value| !value.is_null());
+    let active_window = object.get("activeWindow").filter(|value| !value.is_null());
     let quick = object.get("quickResult").filter(|value| !value.is_null());
+
+    if object.keys().any(|key| {
+        !matches!(
+            key.as_str(),
+            "requestId" | "ref" | "source" | "context" | "activeWindow" | "quickResult"
+        )
+    }) {
+        return false;
+    }
 
     if let Some(quick) = quick {
         let version = quick.get("version").and_then(Value::as_u64);
@@ -102,7 +112,13 @@ pub fn is_valid_feature_invoke(payload: &Value) -> bool {
         }
     }
 
-    let limit = if context.is_some() {
+    if let Some(window) = active_window {
+        if !is_valid_active_window(window) {
+            return false;
+        }
+    }
+
+    let limit = if context.is_some() || active_window.is_some() {
         MAX_INVOKE_BYTES_WITH_CONTEXT
     } else {
         MAX_INVOKE_BYTES_WITHOUT_CONTEXT
@@ -110,6 +126,56 @@ pub fn is_valid_feature_invoke(payload: &Value) -> bool {
     serde_json::to_vec(payload)
         .map(|bytes| bytes.len() <= limit)
         .unwrap_or(false)
+}
+
+/// 校验外部活动窗口上下文快照的闭集字段与长度边界。
+pub fn is_valid_active_window(value: &Value) -> bool {
+    let Some(object) = value.as_object() else {
+        return false;
+    };
+    if object.len() != 5 {
+        return false;
+    }
+    let Some(process_name) = object.get("processName").and_then(Value::as_str) else {
+        return false;
+    };
+    let Some(class_name) = object.get("className").and_then(Value::as_str) else {
+        return false;
+    };
+    let Some(title) = object.get("title").and_then(Value::as_str) else {
+        return false;
+    };
+    let Some(pid) = object.get("pid").and_then(Value::as_u64) else {
+        return false;
+    };
+    let Some(rect) = object.get("rect").and_then(Value::as_object) else {
+        return false;
+    };
+    if process_name.chars().count() > 128
+        || class_name.chars().count() > 128
+        || title.chars().count() > 512
+        || pid > u32::MAX as u64
+    {
+        return false;
+    }
+    if [process_name, class_name, title]
+        .iter()
+        .any(|s| s.chars().any(|c| c < ' '))
+    {
+        return false;
+    }
+    if rect.len() != 4 {
+        return false;
+    }
+    let (Some(x), Some(y), Some(w), Some(h)) = (
+        rect.get("x").and_then(Value::as_i64),
+        rect.get("y").and_then(Value::as_i64),
+        rect.get("width").and_then(Value::as_i64),
+        rect.get("height").and_then(Value::as_i64),
+    ) else {
+        return false;
+    };
+    x >= -65536 && x <= 65536 && y >= -65536 && y <= 65536 && w >= 0 && w <= 65536 && h >= 0 && h <= 65536
 }
 
 /// Parses the result member of a successful ack, mirroring the host's strict reader.

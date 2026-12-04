@@ -114,6 +114,7 @@ export class PluginDevelopment {
           title: f.title, commands: f.commands, acceptedContexts: f.acceptedContexts.filter(c => c.type === 'text' && c.sources.includes('selected-text'))
             .map(c => ({ type: 'text' as const, sources: ['selected-text' as const], ...('textMatch' in c && c.textMatch ? { textMatch: c.textMatch } : {}) })),
           iconToken: 'plugin', featureKind: 'runtime-v3', group: 'plugin-features', presentation: 'command',
+          ...(f.windowFilter ? { windowFilter: f.windowFilter } : {}),
         })) })
   }
   async setEnabled(enabled: boolean): Promise<void> {

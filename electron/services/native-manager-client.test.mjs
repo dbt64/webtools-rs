@@ -157,6 +157,48 @@ test('Native Manager client handshakes, sends requests, and acknowledges a typed
   }
 })
 
+test('readSafeClipboardHistoryImageBytes rejects external symlinks, files over 12MB, and non-PNG payloads', async t => {
+  const { mkdir, mkdtemp, rm, symlink, truncate, writeFile } = await import('node:fs/promises')
+  const { tmpdir } = await import('node:os')
+  const { join } = await import('node:path')
+  const { CLIPBOARD_HISTORY_IMAGE_MAX_BYTES, readSafeClipboardHistoryImageBytes } = await import('./native-manager-commands.ts')
+
+  const root = await mkdtemp(join(tmpdir(), 'webtools-hist-img-'))
+  t.after(() => rm(root, { recursive: true, force: true }))
+  const imagesDir = join(root, 'profile', 'clipboard-history', 'images')
+  const outsideDir = join(root, 'outside')
+  await mkdir(imagesDir, { recursive: true })
+  await mkdir(outsideDir, { recursive: true })
+
+  const pngMagic = Buffer.from([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A])
+  const validPng = Buffer.concat([pngMagic, Buffer.from('synthetic-png-body')])
+  await writeFile(join(imagesDir, '0000000001.png'), validPng)
+  await writeFile(join(imagesDir, '0000000002.png'), Buffer.from('not-a-png-file-header'))
+
+  // 超 12MB 文件（12MB + 1 字节）必须直接返回 null
+  const hugePath = join(imagesDir, '0000000003.png')
+  await writeFile(hugePath, pngMagic)
+  await truncate(hugePath, CLIPBOARD_HISTORY_IMAGE_MAX_BYTES + 1)
+
+  // 外部 PNG 文件 + symlink 指向外部（Windows 无文件 symlink 权限时使用目录 junction 覆盖 lstat 非普通文件/符号链接分支）
+  const outsidePng = join(outsideDir, 'secret.png')
+  await writeFile(outsidePng, validPng)
+  const linkPath = join(imagesDir, '0000000004.png')
+  try {
+    await symlink(outsidePng, linkPath, 'file')
+  } catch {
+    await symlink(outsideDir, linkPath, 'junction')
+  }
+
+  const readValid = await readSafeClipboardHistoryImageBytes({ fileName: '0000000001.png', imagesDir }, root)
+  assert.deepEqual(readValid, validPng)
+
+  // 非 PNG 魔数、超 12MB 文件、指向外部的 symlink 均返回 null
+  assert.equal(await readSafeClipboardHistoryImageBytes({ fileName: '0000000002.png', imagesDir }, root), null)
+  assert.equal(await readSafeClipboardHistoryImageBytes({ fileName: '0000000003.png', imagesDir }, root), null)
+  assert.equal(await readSafeClipboardHistoryImageBytes({ fileName: '0000000004.png', imagesDir }, root), null)
+})
+
 test('Native Manager client fails closed when an old or malformed host omits exact Projection v2 negotiation', { skip: process.platform !== 'win32' }, async () => {
   for (const supportedFeatures of [undefined, ['feature-projection-v2', 'unknown']]) {
     const pipeName = `\\\\.\\pipe\\webtools-native-negotiation-test-${process.pid}-${Date.now()}-${Math.random().toString(16).slice(2)}`

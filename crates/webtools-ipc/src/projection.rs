@@ -41,6 +41,15 @@ pub struct AcceptedContext {
     pub text_match: Option<String>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WindowFilter {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub process_names: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub class_names: Option<Vec<String>>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FeatureRow {
     pub plugin_id: String,
@@ -49,6 +58,7 @@ pub struct FeatureRow {
     pub title: String,
     pub commands: Vec<String>,
     pub accepted_contexts: Vec<AcceptedContext>,
+    pub window_filter: Option<WindowFilter>,
     pub icon_token: String,
     pub feature_kind: String,
     pub presentation: Option<String>,
@@ -165,20 +175,84 @@ pub fn projection_cache_value(projection: &Projection) -> Value {
         "projectionVersion": 2,
         "hostSessionId": projection.host_session_id,
         "revision": projection.revision,
-        "features": projection.features.iter().map(|feature| serde_json::json!({
-            "ref": {
-                "pluginId": feature.plugin_id,
-                "featureId": feature.feature_id,
-            },
-            "pluginName": feature.plugin_name,
-            "title": feature.title,
-            "commands": feature.commands,
-            "acceptedContexts": feature.accepted_contexts,
-            "iconToken": feature.icon_token,
-            "featureKind": feature.feature_kind,
-            "presentation": feature.presentation,
-            "iconDataUrl": feature.icon_data_url,
-        })).collect::<Vec<_>>(),
+        "features": projection.features.iter().map(|feature| {
+            let mut obj = serde_json::json!({
+                "ref": {
+                    "pluginId": feature.plugin_id,
+                    "featureId": feature.feature_id,
+                },
+                "pluginName": feature.plugin_name,
+                "title": feature.title,
+                "commands": feature.commands,
+                "acceptedContexts": feature.accepted_contexts,
+                "iconToken": feature.icon_token,
+                "featureKind": feature.feature_kind,
+                "presentation": feature.presentation,
+                "iconDataUrl": feature.icon_data_url,
+            });
+            if let Some(filter) = &feature.window_filter {
+                obj["windowFilter"] = serde_json::to_value(filter).unwrap_or(Value::Null);
+            }
+            obj
+        }).collect::<Vec<_>>(),
+    })
+}
+
+fn has_ascii_control_char(value: &str) -> bool {
+    value.chars().any(|c| c <= '\u{1f}' || c == '\u{7f}')
+}
+
+fn normalize_process_name(name: &str) -> &str {
+    let trimmed = name.trim();
+    let bytes = trimmed.as_bytes();
+    if bytes.len() > 4 && bytes[bytes.len() - 4..].eq_ignore_ascii_case(b".exe") {
+        &trimmed[..trimmed.len() - 4]
+    } else {
+        trimmed
+    }
+}
+
+fn parse_window_filter(value: &Value) -> Option<WindowFilter> {
+    let obj = value.as_object()?;
+    if obj.is_empty() || obj.keys().any(|k| k != "processNames" && k != "classNames") {
+        return None;
+    }
+    let process_names = match obj.get("processNames") {
+        None => None,
+        Some(v) => {
+            let list = string_list(Some(v))?;
+            if list.is_empty()
+                || list.len() > 32
+                || list.iter().any(|s| {
+                    s.trim().is_empty() || s.chars().count() > 128 || has_ascii_control_char(s)
+                })
+            {
+                return None;
+            }
+            Some(list)
+        }
+    };
+    let class_names = match obj.get("classNames") {
+        None => None,
+        Some(v) => {
+            let list = string_list(Some(v))?;
+            if list.is_empty()
+                || list.len() > 32
+                || list.iter().any(|s| {
+                    s.trim().is_empty() || s.chars().count() > 128 || has_ascii_control_char(s)
+                })
+            {
+                return None;
+            }
+            Some(list)
+        }
+    };
+    if process_names.is_none() && class_names.is_none() {
+        return None;
+    }
+    Some(WindowFilter {
+        process_names,
+        class_names,
     })
 }
 
@@ -195,6 +269,10 @@ fn parse_row(value: &Value) -> Option<FeatureRow> {
     for rule in value.get("acceptedContexts")?.as_array()? {
         contexts.push(parse_context(rule)?);
     }
+    let window_filter = match value.get("windowFilter") {
+        None | Some(Value::Null) => None,
+        Some(raw) => Some(parse_window_filter(raw)?),
+    };
     Some(FeatureRow {
         plugin_id,
         feature_id,
@@ -202,6 +280,7 @@ fn parse_row(value: &Value) -> Option<FeatureRow> {
         title: value.get("title")?.as_str()?.to_string(),
         commands: string_list(value.get("commands"))?,
         accepted_contexts: contexts,
+        window_filter,
         icon_token: value.get("iconToken")?.as_str()?.to_string(),
         feature_kind: value.get("featureKind")?.as_str()?.to_string(),
         presentation: value
@@ -213,6 +292,30 @@ fn parse_row(value: &Value) -> Option<FeatureRow> {
             .and_then(Value::as_str)
             .map(str::to_string),
     })
+}
+
+/// 声明式窗口匹配：未声明 windowFilter 的功能在任意窗口可用；声明后按进程名（双向兼容有无 .exe 后缀）/类名大小写不敏感匹配。
+pub fn matches_window_filter(row: &FeatureRow, process_name: Option<&str>, class_name: Option<&str>) -> bool {
+    let Some(filter) = row.window_filter.as_ref() else {
+        return true;
+    };
+    if let Some(names) = filter.process_names.as_ref() {
+        let Some(actual) = process_name.map(normalize_process_name).filter(|s| !s.is_empty()) else {
+            return false;
+        };
+        if !names.iter().any(|n| normalize_process_name(n).eq_ignore_ascii_case(actual)) {
+            return false;
+        }
+    }
+    if let Some(classes) = filter.class_names.as_ref() {
+        let Some(actual) = class_name.filter(|s| !s.is_empty()) else {
+            return false;
+        };
+        if !classes.iter().any(|c| c.eq_ignore_ascii_case(actual)) {
+            return false;
+        }
+    }
+    true
 }
 
 fn parse_context(value: &Value) -> Option<AcceptedContext> {
@@ -502,5 +605,52 @@ mod tests {
         let visible = visible_features(&rows, None);
         assert_eq!(visible.len(), 1);
         assert_eq!(visible[0].feature_id, "translate-text");
+    }
+
+    #[test]
+    fn window_filter_rejects_control_chars_and_matches_with_or_without_exe_suffix() {
+        // 含控制字符（\n / \t / \x7f）必须拒收
+        assert!(parse_window_filter(&json!({ "processNames": ["bad\n.exe"] })).is_none());
+        assert!(parse_window_filter(&json!({ "processNames": ["bad\t.exe"] })).is_none());
+        assert!(parse_window_filter(&json!({ "classNames": ["Cls\x7fName"] })).is_none());
+
+        // 解析合法 32 项列表并双向兼容有无 .exe 后缀
+        let names_32: Vec<String> = (0..32).map(|i| format!("app{i}.exe")).collect();
+        let parsed = parse_window_filter(&json!({ "processNames": names_32 })).unwrap();
+        assert_eq!(parsed.process_names.as_ref().unwrap().len(), 32);
+
+        let mut feature = row("code-action", json!([]));
+        feature.window_filter = Some(
+            parse_window_filter(&json!({
+                "processNames": ["Code.exe", "notepad"],
+                "classNames": ["Chrome_WidgetWin_1"],
+            }))
+            .unwrap(),
+        );
+        // Rust visual::window_info() 的 file_stem() 返回不含 .exe 的 "Code"
+        assert!(matches_window_filter(&feature, Some("Code"), Some("Chrome_WidgetWin_1")));
+        assert!(matches_window_filter(&feature, Some("CODE.EXE"), Some("chrome_widgetwin_1")));
+        assert!(matches_window_filter(&feature, Some("notepad.exe"), Some("Chrome_WidgetWin_1")));
+        assert!(!matches_window_filter(&feature, Some("explorer"), Some("Chrome_WidgetWin_1")));
+        assert!(!matches_window_filter(&feature, Some("Code"), Some("OtherClass")));
+    }
+
+    #[test]
+    fn normalize_process_name_handles_unicode_and_exe_suffix() {
+        assert_eq!(normalize_process_name("微信"), "微信");
+        assert_eq!(normalize_process_name("Code.exe"), "Code");
+        assert_eq!(normalize_process_name("微信.exe"), "微信");
+        assert_eq!(normalize_process_name("微信.EXE"), "微信");
+
+        let mut feature = row("wechat-only", json!([]));
+        feature.window_filter = Some(
+            parse_window_filter(&json!({
+                "processNames": ["微信.exe"],
+            }))
+            .unwrap(),
+        );
+        assert!(matches_window_filter(&feature, Some("微信"), None));
+        assert!(matches_window_filter(&feature, Some("微信.exe"), None));
+        assert!(!matches_window_filter(&feature, Some("钉钉"), None));
     }
 }

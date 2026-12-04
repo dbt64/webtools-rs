@@ -81,7 +81,7 @@ function focusHarness({ deferRuntimeOpen = false, shellSetsOpacity = false } = {
         },
         async close() { this.closes++; await Promise.resolve(); this.status = { state: 'CLOSED' }; for (const fn of listeners) fn(this.status) },
         setBounds(bounds) { runtimeBounds.push(bounds) }, setVisible(visible) { runtimeVisibility.push(visible) },
-        focus() {}, authorityForWindow() { return { isCurrent: () => true, snapshot: { inventory: [{ canonicalPath: 'web/child.html', mimeType: 'text/html' }] } } }, publishWindowClosed() {}, publishWindowMessage() {}, updateContext(value) { lifecycle.push(['context', value]) }, notifyEnter() { lifecycle.push(['enter']) }, notifyVisibility(value) { lifecycle.push([value ? 'show' : 'hide']) } }
+        focus() {}, authorityForWindow() { return { isCurrent: () => true, snapshot: { inventory: [{ canonicalPath: 'web/child.html', mimeType: 'text/html' }] } } }, publishWindowClosed() {}, publishWindowMessage() {}, updateContext(value, activeWindow) { lifecycle.push(['context', value, activeWindow]) }, notifyEnter() { lifecycle.push(['enter']) }, notifyVisibility(value) { lifecycle.push([value ? 'show' : 'hide']) } }
     } })
   const open = (blurBehavior = 'temporary-hide', sessionId, featureId = 'home', context) => owner.open({ snapshot: {
     packageHash: 'hash', manifest: { manifestVersion: 3, id: 'org.example.focus', name: 'Focus', features: [{ id: featureId, title: featureId, presentation: { type: 'window', blurBehavior } }] } },
@@ -529,5 +529,201 @@ test('retained window receives refreshed context before enter, while summon only
   assert.equal(h.lifecycle[0][1].text, 'new selection')
   assert.deepEqual(h.lifecycle.slice(1), [['enter'], ['show']])
   assert.equal(h.windows.length, 1)
+  await h.owner.closeAll()
+})
+
+test('frameless chrome stays centered and focusable without triggering floating mode', async () => {
+  const h = focusHarness()
+  await h.owner.open({
+    snapshot: {
+      packageHash: 'hash',
+      manifest: {
+        manifestVersion: 3,
+        id: 'org.example.custom',
+        name: 'Custom',
+        features: [{ id: 'pad', title: 'Pad', presentation: { type: 'window', chrome: 'frameless', defaultWidth: 640, defaultHeight: 480 } }],
+      },
+    },
+    featureId: 'pad',
+    isCurrent: () => true,
+    revoke() {},
+  })
+  const win = h.windows[0]
+  assert.equal(win.options.focusable, true)
+  assert.equal(win.options.alwaysOnTop, false)
+  // 居中位置：(1440 - 640)/2 = 400, (900 - 480)/2 = 210
+  assert.equal(win.options.x, 400)
+  assert.equal(win.options.y, 210)
+  assert.equal(h.runtimeBounds.at(-1).y, 0, 'frameless window content starts at y=0 without host titlebar')
+  await h.owner.closeAll()
+})
+
+test('plugins without windowStyle use standard windows and declarative windowStyle floating is id-agnostic', async () => {
+  const h = focusHarness()
+  // 未声明 windowStyle 的插件即使 featureId === pinscreen + blurBehavior === background，也走标准窗口
+  await h.owner.open({
+    snapshot: {
+      packageHash: 'hash-standard',
+      manifest: {
+        manifestVersion: 3,
+        id: 'org.example.standard-pin',
+        name: 'Standard Pin',
+        features: [{ id: 'pinscreen', title: 'Standard Pin', presentation: { type: 'window', blurBehavior: 'background' } }],
+      },
+    },
+    featureId: 'pinscreen',
+    isCurrent: () => true,
+    revoke() {},
+  })
+  const standardWin = h.windows[0]
+  assert.equal(standardWin.options.focusable, true)
+  assert.equal(standardWin.options.alwaysOnTop, false)
+  assert.equal(standardWin.options.x, Math.round((1440 - standardWin.options.width) / 2))
+  assert.notEqual(standardWin.options.x, 1440 - standardWin.options.width - 20)
+  assert.equal(h.runtimeBounds.at(-1).y, 42, 'standard window keeps host titlebar')
+
+  // 声明 windowStyle: 'floating' 的两个不同插件 ID 产生完全一致的悬浮窗口行为
+  for (const [idx, id] of ['org.example.float-alpha', 'org.example.float-beta'].entries()) {
+    await h.owner.open({
+      snapshot: {
+        packageHash: `hash-float-${idx}`,
+        manifest: {
+          manifestVersion: 3,
+          id,
+          name: `Float ${idx}`,
+          features: [{ id: 'hud', title: 'HUD', presentation: { type: 'window', windowStyle: 'floating', defaultWidth: 360, defaultHeight: 300 } }],
+        },
+      },
+      featureId: 'hud',
+      isCurrent: () => true,
+      revoke() {},
+    })
+    const floatWin = h.windows[idx + 1]
+    assert.equal(floatWin.options.focusable, false)
+    assert.equal(floatWin.options.alwaysOnTop, true)
+    assert.equal(floatWin.options.x, Math.round((1440 - 360) / 2))
+    assert.equal(h.runtimeBounds.at(-1).y, 0, 'floating window renders frameless without host titlebar')
+    // 未显式写 blurBehavior 的 windowStyle: 'floating' 默认应为 background，失焦不隐藏
+    floatWin.blur()
+    await settleBlur()
+    assert.equal(floatWin.isVisible(), true)
+  }
+
+  // 仅当显式声明 dock: 'right' 时才靠右停靠
+  await h.owner.open({
+    snapshot: {
+      packageHash: 'hash-float-right',
+      manifest: {
+        manifestVersion: 3,
+        id: 'org.example.float-docked',
+        name: 'Float Docked',
+        features: [{ id: 'hud', title: 'HUD', presentation: { type: 'window', windowStyle: 'floating', dock: 'right', defaultWidth: 360, defaultHeight: 300 } }],
+      },
+    },
+    featureId: 'hud',
+    isCurrent: () => true,
+    revoke() {},
+  })
+  const dockedWin = h.windows[3]
+  assert.equal(dockedWin.options.focusable, false)
+  assert.equal(dockedWin.options.alwaysOnTop, true)
+  assert.equal(dockedWin.options.x, 1440 - 360 - 20)
+  await h.owner.closeAll()
+})
+
+test('re-opening an existing feature window without activeWindow preserves previous activeWindow snapshot', async () => {
+  const h = focusHarness()
+  const activeWin = { processName: 'Code', className: 'Chrome_WidgetWin_1', title: 'main.ts', pid: 4242, rect: { x: 0, y: 0, width: 1200, height: 800 } }
+  const auth = () => ({
+    snapshot: {
+      packageHash: 'hash-aw',
+      manifest: {
+        manifestVersion: 3,
+        id: 'org.example.aw',
+        name: 'AW',
+        features: [{ id: 'home', title: 'Home', presentation: { type: 'window', blurBehavior: 'background' } }],
+      },
+    },
+    featureId: 'home',
+    isCurrent: () => true,
+    revoke() {},
+  })
+  await h.owner.open(auth(), undefined, activeWin)
+  h.lifecycle.length = 0
+  // 从 Manager 再次点击（activeWindow === undefined）不应清空已有快照
+  await h.owner.open(auth(), undefined, undefined)
+  const ctxEvent = h.lifecycle.find(item => item[0] === 'context')
+  assert.ok(ctxEvent)
+  assert.deepEqual(ctxEvent[2], activeWin)
+  await h.owner.closeAll()
+})
+
+test('re-activating main feature shows main window instead of detached child when main window is hidden (C3)', async () => {
+  const h = focusHarness()
+  const auth = () => ({
+    snapshot: {
+      packageHash: 'hash-c3',
+      manifest: {
+        manifestVersion: 3,
+        id: 'org.example.c3',
+        name: 'C3 Plugin',
+        features: [{ id: 'home', title: 'Home', presentation: { type: 'window', blurBehavior: 'background' } }],
+      },
+    },
+    featureId: 'home',
+    isCurrent: () => true,
+    revoke() {},
+  })
+  await h.owner.open(auth())
+  const mainWin = h.windows[0]
+  assert.equal(mainWin.isVisible(), true)
+
+  // 创建独立 detached 子窗，然后隐藏主窗
+  const created = await h.owner.dispatchPluginWindow(mainWin, 'main', {
+    method: 'window.create',
+    payload: { title: 'Floating Child', width: 320, height: 240, detached: true, focusable: false, alwaysOnTop: true },
+  })
+  const childWin = h.windows[1]
+  assert.ok(childWin)
+  mainWin.hide()
+  childWin.hide()
+  assert.equal(mainWin.isVisible(), false)
+  assert.equal(childWin.isVisible(), false)
+
+  // 从搜索框重新激活主 feature（未指定 targetWindowId）必须先显示并聚焦主窗，而非弹出子窗
+  await h.owner.open(auth())
+  assert.equal(mainWin.isVisible(), true)
+  assert.equal(childWin.isVisible(), false)
+
+  // 仅当明确指定 targetWindowId 为该子窗且主窗隐藏时，才优先显示该子窗
+  mainWin.hide()
+  await h.owner.open(auth(), undefined, undefined, { targetWindowId: created.id })
+  assert.equal(mainWin.isVisible(), false)
+  assert.equal(childWin.isVisible(), true)
+  await h.owner.closeAll()
+})
+
+test('returnWindowToLauncher routes through PluginWindowManager exitToBackground path (B2)', async () => {
+  const h = focusHarness()
+  await h.owner.open({
+    snapshot: {
+      packageHash: 'hash-b2',
+      manifest: {
+        manifestVersion: 3,
+        id: 'org.example.b2',
+        name: 'B2 Plugin',
+        features: [{ id: 'home', title: 'Home', presentation: { type: 'window', blurBehavior: 'background' } }],
+      },
+    },
+    featureId: 'home',
+    isCurrent: () => true,
+    revoke() {},
+  })
+  const mainWin = h.windows[0]
+  assert.equal(mainWin.isVisible(), true)
+  const returned = await h.owner.returnWindowToLauncher(mainWin)
+  assert.equal(returned, true)
+  assert.equal(mainWin.isVisible(), false)
+  assert.ok(h.handoffOrder.includes('launcher-shown'))
   await h.owner.closeAll()
 })

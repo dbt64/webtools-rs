@@ -150,16 +150,17 @@ impl ClipboardFreshnessTracker {
         }
     }
 
-    /// 收到原生 WM_CLIPBOARDUPDATE 时记录用户复制时间（静默期内忽略）。
-    fn on_clipboard_update(&mut self, seq: u32, now: std::time::Instant) {
+    /// 收到原生 WM_CLIPBOARDUPDATE 时记录用户复制时间（静默期内忽略），返回是否为真实用户复制。
+    fn on_clipboard_update(&mut self, seq: u32, now: std::time::Instant) -> bool {
         if seq == 0 || seq == self.last_seq {
-            return;
+            return false;
         }
         self.last_seq = seq;
         if self.is_muted(now) {
-            return;
+            return false;
         }
         self.last_copy_at = Some(now);
+        true
     }
 
     /// 内部写剪贴板前清零新鲜度并开启 300ms 静默窗。
@@ -232,11 +233,13 @@ fn freshness_tracker() -> &'static std::sync::Mutex<ClipboardFreshnessTracker> {
     TRACKER.get_or_init(|| std::sync::Mutex::new(ClipboardFreshnessTracker::new(sequence_number())))
 }
 
-/// 标记原生 WM_CLIPBOARDUPDATE 监听器已成功挂载，并同步启动基线序列号。
+/// 标记原生 WM_CLIPBOARDUPDATE 监听器已成功挂载，并同步启动基线序列号与常驻后台采集线程。
 pub fn register_watcher() {
+    let seq = sequence_number();
     if let Ok(mut tracker) = freshness_tracker().lock() {
-        tracker.set_watcher_registered(sequence_number());
+        tracker.set_watcher_registered(seq);
     }
+    ensure_capture_worker(seq);
 }
 
 /// 反注册原生剪贴板监听器。
@@ -246,10 +249,22 @@ pub fn unregister_watcher() {
     }
 }
 
-/// 供托盘 WndProc 在收到 WM_CLIPBOARDUPDATE 时调用，实时记录用户复制时间戳。
+/// 判断当前是否处于内部写剪贴板或选区捕获静默期。
+fn is_capture_muted() -> bool {
+    freshness_tracker()
+        .lock()
+        .map(|tracker| tracker.is_muted(std::time::Instant::now()))
+        .unwrap_or(false)
+}
+
+/// 供托盘 WndProc 在收到 WM_CLIPBOARDUPDATE 时调用，实时记录用户复制时间戳并异步投递至常驻剪贴板历史采集线程。
 pub fn record_clipboard_update(seq: u32) {
-    if let Ok(mut tracker) = freshness_tracker().lock() {
-        tracker.on_clipboard_update(seq, std::time::Instant::now());
+    let accepted = freshness_tracker()
+        .lock()
+        .map(|mut tracker| tracker.on_clipboard_update(seq, std::time::Instant::now()))
+        .unwrap_or(false);
+    if accepted {
+        notify_capture_worker(seq);
     }
 }
 
@@ -1064,6 +1079,193 @@ pub fn save_captured_image_to_desktop(png_path: &str) -> Option<std::path::PathB
     Some(target)
 }
 
+const CAPTURE_DEBOUNCE: std::time::Duration = std::time::Duration::from_millis(45);
+const CAPTURE_MAX_TEXT_CHARS: usize = 200_000;
+const CAPTURE_MAX_TEXT_UTF8_BYTES: usize = 800_000;
+
+/// 按三端契约裁剪剪贴板文件列表（最多 256 条，单路径 UTF-8 <= 4096 字节且无控制字符）。
+pub(crate) fn sanitize_captured_file_paths(paths: Vec<String>) -> Vec<String> {
+    crate::clipboard_history::sanitize_file_paths(paths)
+}
+
+/// 同时按字符数与 UTF-8 字节预算截断采集文本，与 Electron/SDK 三端上限对齐。
+pub(crate) fn truncate_captured_text(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len().min(CAPTURE_MAX_TEXT_UTF8_BYTES));
+    let mut chars = 0usize;
+    let mut bytes = 0usize;
+    for ch in raw.chars() {
+        let len = ch.len_utf8();
+        if chars >= CAPTURE_MAX_TEXT_CHARS || bytes + len > CAPTURE_MAX_TEXT_UTF8_BYTES {
+            break;
+        }
+        out.push(ch);
+        chars += 1;
+        bytes += len;
+    }
+    out
+}
+
+fn capture_sender() -> &'static std::sync::OnceLock<std::sync::mpsc::Sender<u32>> {
+    static SENDER: std::sync::OnceLock<std::sync::mpsc::Sender<u32>> = std::sync::OnceLock::new();
+    &SENDER
+}
+
+/// 启动常驻后台剪贴板历史采集线程（事件驱动，空闲 0% CPU），并采集开机初始剪贴板快照。
+fn ensure_capture_worker(initial_seq: u32) {
+    let tx = capture_sender().get_or_init(|| {
+        let (tx, rx) = std::sync::mpsc::channel::<u32>();
+        let _ = std::thread::Builder::new()
+            .name("wt-clipboard-history".into())
+            .spawn(move || run_capture_worker(rx));
+        tx
+    });
+    if initial_seq != 0 {
+        let _ = tx.send(initial_seq);
+    }
+}
+
+fn notify_capture_worker(seq: u32) {
+    if seq == 0 {
+        return;
+    }
+    if let Some(tx) = capture_sender().get() {
+        let _ = tx.send(seq);
+    }
+}
+
+fn read_clipboard_image_raw() -> Option<(Vec<u8>, bool)> {
+    let png_name: Vec<u16> = "PNG".encode_utf16().chain(std::iter::once(0)).collect();
+    unsafe {
+        let png_fmt = RegisterClipboardFormatW(png_name.as_ptr());
+        if !open_clipboard_with_retry() {
+            return None;
+        }
+        let extracted = if png_fmt != 0 && IsClipboardFormatAvailable(png_fmt) != 0 {
+            copy_clipboard_hglobal_bytes(png_fmt).map(|bytes| (bytes, true))
+        } else if IsClipboardFormatAvailable(CF_DIB) != 0 {
+            copy_clipboard_hglobal_bytes(CF_DIB)
+                .and_then(|dib| dib_bytes_to_bmp_stream(&dib))
+                .map(|bmp| (bmp, false))
+        } else if IsClipboardFormatAvailable(CF_DIBV5) != 0 {
+            copy_clipboard_hglobal_bytes(CF_DIBV5)
+                .and_then(|dib| dib_bytes_to_bmp_stream(&dib))
+                .map(|bmp| (bmp, false))
+        } else if IsClipboardFormatAvailable(CF_BITMAP) != 0 {
+            let hbmp = GetClipboardData(CF_BITMAP);
+            hbitmap_to_dib_bytes(hbmp)
+                .and_then(|dib| dib_bytes_to_bmp_stream(&dib))
+                .map(|bmp| (bmp, false))
+        } else {
+            None
+        };
+        CloseClipboard();
+        extracted
+    }
+}
+
+fn quick_bytes_signature(tag: &str, data: &[u8]) -> u64 {
+    let mut hash = 0xcbf2_9ce4_8422_2325u64;
+    for b in tag.as_bytes() {
+        hash ^= *b as u64;
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+    // 大图按步长抽样加长度，保证毫秒级完成
+    let step = (data.len() / 2048).max(1);
+    let mut idx = 0usize;
+    while idx < data.len() {
+        hash ^= data[idx] as u64;
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+        idx += step;
+    }
+    hash ^ (data.len() as u64)
+}
+
+fn capture_current_clipboard_into_history(seq: u32, last_signature: &mut Option<u64>) {
+    let unix_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+    let stem = format!("{unix_ms:016}-{seq:010}");
+
+    // 优先级 1：文件列表（CF_HDROP），统一按三端契约裁剪（<=256 条、单路径 UTF-8 <=4096B 且无控制字符）
+    if let Some(raw_paths) = read_files() {
+        let paths = sanitize_captured_file_paths(raw_paths);
+        if !paths.is_empty() {
+            let joined = paths.join("\n");
+            let sig = quick_bytes_signature("files:", joined.as_bytes());
+            if *last_signature == Some(sig) {
+                return;
+            }
+            crate::clipboard_history::record_captured_files(paths, unix_ms, sig);
+            *last_signature = Some(sig);
+            return;
+        }
+    }
+
+    // 优先级 2：剪贴板图像（PNG / CF_DIB / CF_DIBV5 / CF_BITMAP）
+    if let Some((raw_bytes, already_png)) = read_clipboard_image_raw() {
+        let sig = quick_bytes_signature("image:", &raw_bytes);
+        if *last_signature == Some(sig) {
+            return;
+        }
+        let tmp_png = std::env::temp_dir().join(format!(
+            "wt-clip-cap-{}-{stem}.png.tmp",
+            std::process::id()
+        ));
+        if let Some(captured) = decode_and_save_png(&raw_bytes, already_png, &tmp_png) {
+            let stored_png = crate::clipboard_history::record_captured_image(
+                &tmp_png,
+                captured.width,
+                captured.height,
+                unix_ms,
+                sig,
+            );
+            let _ = std::fs::remove_file(&tmp_png);
+            if stored_png.is_some() {
+                *last_signature = Some(sig);
+            }
+        } else {
+            let _ = std::fs::remove_file(&tmp_png);
+        }
+        return;
+    }
+
+    // 优先级 3：纯文本（CF_UNICODETEXT）
+    if let Some(raw_text) = read_raw_text() {
+        if raw_text.trim().is_empty() {
+            return;
+        }
+        let text = truncate_captured_text(&raw_text);
+        let sig = quick_bytes_signature("text:", text.as_bytes());
+        if *last_signature == Some(sig) {
+            return;
+        }
+        crate::clipboard_history::record_captured_text(text, unix_ms, sig);
+        *last_signature = Some(sig);
+    }
+}
+
+fn run_capture_worker(rx: std::sync::mpsc::Receiver<u32>) {
+    let mut last_seq = 0u32;
+    let mut last_signature: Option<u64> = None;
+    while let Ok(mut seq) = rx.recv() {
+        // 防抖合并短时间内连续触发的剪贴板更新
+        std::thread::sleep(CAPTURE_DEBOUNCE);
+        while let Ok(newer) = rx.try_recv() {
+            seq = newer;
+        }
+        if seq == 0 || seq == last_seq {
+            continue;
+        }
+        if is_capture_muted() {
+            last_seq = sequence_number();
+            continue;
+        }
+        last_seq = seq;
+        capture_current_clipboard_into_history(seq, &mut last_signature);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
@@ -1229,5 +1431,37 @@ mod tests {
         assert!(tracker.consume_fresh(20, ttl, t_race));
         tracker.on_clipboard_update(20, t_race + Duration::from_millis(15));
         assert!(!tracker.consume_fresh(20, ttl, t_race + Duration::from_millis(30)));
+    }
+
+    #[test]
+    fn truncate_captured_text_enforces_char_and_utf8_byte_ceilings() {
+        let ascii = "a".repeat(super::CAPTURE_MAX_TEXT_CHARS + 50);
+        let truncated_ascii = super::truncate_captured_text(&ascii);
+        assert_eq!(truncated_ascii.chars().count(), super::CAPTURE_MAX_TEXT_CHARS);
+
+        // 4 字节表情符号 200_000 个会占 800_000 字节；多出字符必须按 UTF-8 字节上限截断
+        let emoji = "😀".repeat(200_010);
+        let truncated_emoji = super::truncate_captured_text(&emoji);
+        assert!(truncated_emoji.len() <= super::CAPTURE_MAX_TEXT_UTF8_BYTES);
+        assert_eq!(truncated_emoji.chars().count(), 200_000);
+
+        let mixed = format!("a{}", "😀".repeat(200_005));
+        let truncated_mixed = super::truncate_captured_text(&mixed);
+        assert!(truncated_mixed.len() <= super::CAPTURE_MAX_TEXT_UTF8_BYTES);
+        assert!(truncated_mixed.chars().count() <= super::CAPTURE_MAX_TEXT_CHARS);
+    }
+
+    #[test]
+    fn sanitize_captured_file_paths_truncates_to_256_and_drops_oversized_or_control_paths() {
+        let mut raw: Vec<String> = (0..300).map(|i| format!(r"C:\files\item-{i}.txt")).collect();
+        raw.insert(0, format!(r"C:\huge\{}.txt", "x".repeat(5000)));
+        raw.insert(1, "C:\\bad\npath.txt".into());
+        raw.insert(2, "C:\\bad\x7fpath.txt".into());
+
+        let cleaned = super::sanitize_captured_file_paths(raw);
+        assert_eq!(cleaned.len(), 256);
+        assert_eq!(cleaned[0], r"C:\files\item-0.txt");
+        assert_eq!(cleaned[255], r"C:\files\item-255.txt");
+        assert!(cleaned.iter().all(|p| p.len() <= 4096));
     }
 }

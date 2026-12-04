@@ -115,6 +115,12 @@ export class NativeManagerClient {
   private mcpGatewaySupported = false
   private quickResultSupported = false
   private selectedTextMatchingSupported = false
+  private pasteV1Supported = false
+  private clipboardFilesV1Supported = false
+  private clipboardHistoryV1Supported = false
+  private activeWindowContextSupported = false
+  private inputSimV1Supported = false
+  private screenPixelV1Supported = false
   private closed = false
   private readonly pipeName: string
   private developmentAuthenticationToken: string | null
@@ -133,6 +139,12 @@ export class NativeManagerClient {
   get supportsQuickResult(): boolean { return this.isConnected && this.quickResultSupported }
   get supportsSelectedTextMatching(): boolean { return this.isConnected && this.selectedTextMatchingSupported }
   get supportsMcpGateway(): boolean { return this.isConnected && this.mcpGatewaySupported }
+  get supportsPasteV1(): boolean { return this.isConnected && this.pasteV1Supported }
+  get supportsClipboardFilesV1(): boolean { return this.isConnected && this.clipboardFilesV1Supported }
+  get supportsClipboardHistoryV1(): boolean { return this.isConnected && this.clipboardHistoryV1Supported }
+  get supportsActiveWindowContext(): boolean { return this.isConnected && this.activeWindowContextSupported }
+  get supportsInputSimV1(): boolean { return this.isConnected && this.inputSimV1Supported }
+  get supportsScreenPixelV1(): boolean { return this.isConnected && this.screenPixelV1Supported }
   async clearAcceptedQuickResultForSource(pluginId: string): Promise<void> {
     if (!this.supportsQuickResult) return
     // Idempotent capability reply exposes correlation metadata only. This does
@@ -204,6 +216,26 @@ export class NativeManagerClient {
         } catch (error) {
           if (!(error instanceof NativeManagerRequestError) || !['UNKNOWN_MESSAGE', 'CAPABILITY_REQUIRED'].includes(error.code)) throw error
         }
+      }
+      this.pasteV1Supported = false
+      this.clipboardFilesV1Supported = false
+      this.clipboardHistoryV1Supported = false
+      this.activeWindowContextSupported = false
+      this.inputSimV1Supported = false
+      this.screenPixelV1Supported = false
+      try {
+        const extension = await this.request<{ capabilities?: unknown }>('plugin-host-capabilities-negotiate-v1', {
+          capabilities: ['plugin-paste-v1', 'plugin-clipboard-files-v1', 'plugin-clipboard-history-v1', 'active-window-context-v1', 'plugin-input-sim-v1', 'plugin-screen-pixel-v1'],
+        }, 3000)
+        const list = Array.isArray(extension?.capabilities) ? extension.capabilities : []
+        this.pasteV1Supported = list.includes('plugin-paste-v1')
+        this.clipboardFilesV1Supported = list.includes('plugin-clipboard-files-v1')
+        this.clipboardHistoryV1Supported = list.includes('plugin-clipboard-history-v1')
+        this.activeWindowContextSupported = list.includes('active-window-context-v1')
+        this.inputSimV1Supported = list.includes('plugin-input-sim-v1')
+        this.screenPixelV1Supported = list.includes('plugin-screen-pixel-v1')
+      } catch (error) {
+        if (!(error instanceof NativeManagerRequestError) || !['UNKNOWN_MESSAGE', 'CAPABILITY_REQUIRED'].includes(error.code)) throw error
       }
       return hello?.state
     } catch (error) {
@@ -296,6 +328,8 @@ export class NativeManagerClient {
   }
 
   private async handleCommand(message: NativeManagerEnvelope): Promise<void> {
+    // Rust 端以单向 send() 推送的通知事件不等待 ack，跳过多余空 ack 写回
+    const isOneWayEvent = message.type === 'native-clipboard-changed-v1'
     try {
       const afterAcknowledgement: (() => void)[] = []
       let result: unknown
@@ -310,9 +344,13 @@ export class NativeManagerClient {
           if (callback.afterAcknowledgement) afterAcknowledgement.push(callback.afterAcknowledgement)
         }
       }
-      await this.writeAcknowledgement(message, true, result)
+      if (!isOneWayEvent) await this.writeAcknowledgement(message, true, result)
       for (const callback of afterAcknowledgement) callback()
     } catch (error) {
+      if (isOneWayEvent) {
+        console.warn('[native-manager-client] Failed to process one-way native event:', message.type, error)
+        return
+      }
       const requestError = error instanceof NativeManagerRequestError ? error : new NativeManagerRequestError('MANAGER_COMMAND_FAILED', asError(error).message)
       try { await this.writeAcknowledgement(message, false, undefined, requestError) }
       catch { /* writeAcknowledgement has already disconnected the failed pipe. */ }

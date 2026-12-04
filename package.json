@@ -10,7 +10,7 @@
   "description": "A native-first Windows launcher and productivity toolkit with an on-demand Electron manager",
   "main": "./out/main/index.js",
   "scripts": {
-    "toolchain:check": "node scripts/sync-plugin-toolchain.mjs",
+    "toolchain:check": "node --experimental-transform-types scripts/sync-plugin-toolchain.mjs",
     "dev": "electron-vite dev",
     "electron:dev": "electron-vite dev",
     "build": "electron-vite build && node scripts/build-sandbox-preload.mjs",

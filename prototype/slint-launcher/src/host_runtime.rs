@@ -892,6 +892,7 @@ fn supervise(
             mcp_handler.clone(),
         ) else {
             connected.store(false, Ordering::SeqCst);
+        crate::clipboard_history::set_subscription_enabled(false);
             if !ownership.has_owners() {
                 attempt = 0;
                 continue;
@@ -955,6 +956,7 @@ fn supervise(
         if !lost.is_empty() {
             electron_pid.store(0, Ordering::SeqCst);
             connected.store(false, Ordering::SeqCst);
+        crate::clipboard_history::set_subscription_enabled(false);
             link.host.kill();
             process.lock().unwrap().take();
             mcp_dispatch.lock().unwrap().disconnect();
@@ -1004,6 +1006,13 @@ fn supervise(
                 break;
             }
             forward_confirmations(&mut link.session, &events);
+            // 非阻塞排空常驻剪贴板变更推送（仅在存在 Electron 订阅者时有数据）
+            for entry in crate::clipboard_history::drain_pending_events() {
+                if let Err(error) = link.session.send_clipboard_changed(entry) {
+                    lost = error.to_string();
+                    break 'connected;
+                }
+            }
             if link.session.closing {
                 break;
             }
@@ -1058,6 +1067,7 @@ fn supervise(
             }
         }
         connected.store(false, Ordering::SeqCst);
+        crate::clipboard_history::set_subscription_enabled(false);
         let manager_requested_exit = link.session.closing;
         if manager_requested_exit {
             // An ownership-sync acknowledgement may announce exiting before
@@ -1195,6 +1205,76 @@ fn open_link(
     if let Some(schedules) = schedules { session.set_scheduled_tasks(schedules); }
     session.set_settings_handler(settings_handler(events.clone(), cancelled.clone()));
     session.set_panel_handler(panel_handler(events.clone(), cancelled.clone()));
+    session.set_clipboard_files_handler(Box::new(|write_paths| match write_paths {
+        None => Ok(crate::clipboard::read_files().unwrap_or_default()),
+        Some(paths) => {
+            if crate::clipboard::set_files(&paths) {
+                Ok(Vec::new())
+            } else {
+                Err("Failed to write clipboard file paths.".into())
+            }
+        }
+    }));
+    session.set_clipboard_history_handler(Box::new(|request| match request {
+        webtools_ipc::session::ClipboardHistoryRequest::SetSubscribed(enabled) => {
+            crate::clipboard_history::set_subscription_enabled(enabled);
+            Ok(serde_json::json!({ "subscribed": enabled }))
+        }
+        webtools_ipc::session::ClipboardHistoryRequest::Query {
+            since_seq,
+            limit,
+            types,
+        } => {
+            let page = crate::clipboard_history::query_global_history(
+                since_seq,
+                limit,
+                types.as_deref(),
+            );
+            Ok(serde_json::json!({
+                "entries": page.entries,
+                "hasMore": page.has_more,
+                "latestSeq": page.latest_seq,
+            }))
+        }
+        webtools_ipc::session::ClipboardHistoryRequest::ResolveImageFile { seq } => {
+            let file_name = crate::clipboard_history::resolve_global_image_file(seq);
+            let images_dir = file_name
+                .as_ref()
+                .map(|_| crate::clipboard_history::images_dir_path().to_string_lossy().into_owned());
+            Ok(serde_json::json!({ "fileName": file_name, "imagesDir": images_dir }))
+        }
+    }));
+    session.set_input_sim_handler(Box::new(|request| match request {
+        webtools_ipc::session::InputSimRequest::KeyboardTap { key, modifiers } => {
+            crate::input_sim::keyboard_tap(&key, &modifiers)
+                .map(|()| serde_json::json!({ "ok": true }))
+                .map_err(|(code, msg)| (code.to_string(), msg))
+        }
+        webtools_ipc::session::InputSimRequest::TypeText { text } => {
+            crate::input_sim::type_text(&text)
+                .map(|()| serde_json::json!({ "ok": true }))
+                .map_err(|(code, msg)| (code.to_string(), msg))
+        }
+        webtools_ipc::session::InputSimRequest::MouseMove { x, y } => {
+            crate::input_sim::mouse_move(x, y)
+                .map(|()| serde_json::json!({ "ok": true }))
+                .map_err(|(code, msg)| (code.to_string(), msg))
+        }
+        webtools_ipc::session::InputSimRequest::MouseClick { button, double } => {
+            crate::input_sim::mouse_click(&button, double)
+                .map(|()| serde_json::json!({ "ok": true }))
+                .map_err(|(code, msg)| (code.to_string(), msg))
+        }
+        webtools_ipc::session::InputSimRequest::GetCursorPoint => {
+            crate::input_sim::get_cursor_point()
+                .map(|(x, y)| serde_json::json!({ "x": x, "y": y }))
+                .map_err(|msg| ("INPUT_ERROR".to_string(), msg))
+        }
+    }));
+    session.set_screen_pixel_handler(Box::new(|x, y| {
+        crate::input_sim::get_pixel_color(x, y)
+            .map(|(r, g, b, hex)| serde_json::json!({ "hex": hex, "r": r, "g": g, "b": b, "x": x, "y": y }))
+    }));
     session.set_surface_request_handler(Box::new({
         let events = events.clone();
         move |request| {
@@ -1455,6 +1535,7 @@ fn run(
                     crate::visual::allow_foreground_process(process_id);
                 }
             }
+            session.set_next_active_window(crate::visual::last_active_window_json());
             let result = match selection.as_ref() {
                 Some(selection)
                     if selection.kind == webtools_ipc::projection::ContextKind::Text =>

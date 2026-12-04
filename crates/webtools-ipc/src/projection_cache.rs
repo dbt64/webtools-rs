@@ -137,6 +137,7 @@ mod tests {
                 feature_kind: "runtime-v3".into(),
                 presentation: Some("window".into()),
                 icon_data_url: Some("data:image/png;base64,AA==".into()),
+                window_filter: None,
             }],
         }
     }
