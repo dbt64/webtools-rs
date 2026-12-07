@@ -8,8 +8,8 @@ test('foreground handoff starts the native helper with the host PID and waits fo
   let launch: unknown[] | undefined
   const start = ((...args: unknown[]) => { launch = args; return child }) as never
 
-  const result = grantNativeHostForegroundPermission('WebTools.NativeHost.Rust.exe', 25800, start)
-  assert.equal(launch?.[0], 'WebTools.NativeHost.Rust.exe')
+  const result = grantNativeHostForegroundPermission('WebTools.NativeHost.exe', 25800, start)
+  assert.equal(launch?.[0], 'WebTools.NativeHost.exe')
   assert.deepEqual(launch?.[1], ['--allow-foreground', '25800'])
   assert.deepEqual(launch?.[2], { windowsHide: true, stdio: 'ignore' })
 
@@ -20,7 +20,7 @@ test('foreground handoff starts the native helper with the host PID and waits fo
 test('foreground handoff reports launch failure without claiming permission', async () => {
   const child = new EventEmitter()
   const start = (() => child) as never
-  const result = grantNativeHostForegroundPermission('WebTools.NativeHost.Rust.exe', 25800, start)
+  const result = grantNativeHostForegroundPermission('WebTools.NativeHost.exe', 25800, start)
   child.emit('exit', 1)
   assert.equal(await result, false)
 })

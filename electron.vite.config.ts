@@ -5,7 +5,11 @@ import { defineConfig, externalizeDepsPlugin } from 'electron-vite'
 export default defineConfig({
   main: {
     plugins: [externalizeDepsPlugin()],
-    build: { rollupOptions: { input: { index: resolve(__dirname, 'electron/main.ts'), 'plugin-command': resolve(__dirname, 'electron/plugins/plugin-command-entry.ts') } } },
+    build: { rollupOptions: {
+      input: { index: resolve(__dirname, 'electron/bootstrap.ts'), 'plugin-command': resolve(__dirname, 'electron/plugins/plugin-command-entry.ts') },
+      // 保持所有主进程 chunk 与 index.js 同级（out/main/），避免 __dirname 相对 ../preload 与 ../renderer 偏移一层。
+      output: { chunkFileNames: '[name]-[hash].js' },
+    } },
   },
   preload: {
     plugins: [externalizeDepsPlugin()],

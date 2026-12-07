@@ -18,6 +18,29 @@ function setResolvedPalette(palette: ThemePalette): void {
   }
 }
 
+function isThemePreference(value: string | null): value is ThemePreference {
+  return value === 'light' || value === 'dark' || value === 'system'
+}
+
+function isThemePalette(value: string | null): value is ThemePalette {
+  return value === 'minimal' || value === 'fluenzy'
+}
+
+/** 从窗口 URL query 参数中同步解析主进程预注入的初始主题与调色板。 */
+export function resolveInitialThemeFromSearch(search: string): { theme?: ThemePreference; palette?: ThemePalette } {
+  try {
+    const params = new URLSearchParams(search)
+    const rawTheme = params.get('initialTheme')
+    const rawPalette = params.get('initialPalette')
+    return {
+      ...(isThemePreference(rawTheme) ? { theme: rawTheme } : {}),
+      ...(isThemePalette(rawPalette) ? { palette: rawPalette } : {}),
+    }
+  } catch {
+    return {}
+  }
+}
+
 /** Apply a saved theme preference and palette, tracking system changes only in system mode. */
 export function applyTheme(theme: ThemePreference, palette?: ThemePalette): void {
   if (palette !== undefined) {

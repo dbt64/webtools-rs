@@ -208,6 +208,8 @@ async function readMcpPreferences(): Promise<void> {
 async function syncNativeMcpTools(): Promise<void> {
   const client = nativeManagerClient
   if (!client?.supportsMcpGateway || !pluginManager || !pluginCommands) return
+  await pluginManager.ensureHydrated()
+  if (client !== nativeManagerClient || quitting) return
   if (mcpGatewayClient !== client) {
     nativeMcpGateway?.close()
     nativeMcpGateway = new NativeMcpGateway(client, new McpToolExecution(pluginManager, pluginCommands, id => !mcpDisabledPlugins.has(id)))
@@ -712,6 +714,7 @@ function createWindow(): void {
     },
   })
   managerWindow = window
+  traceWindowStartup('manager-window-created')
   const sendMaximizedState = () => {
     if (!window.webContents.isDestroyed()) window.webContents.send(IPC_CHANNELS.managerWindowMaximized, window.isMaximized())
   }
@@ -756,10 +759,15 @@ function createWindow(): void {
 
   window.once('ready-to-show', () => { if (!pendingNativeIntent) { window.setOpacity(1); window.show() } })
 
+  const initialVisual = currentSettings()
+  const initialQuery = { initialTheme: initialVisual.theme, initialPalette: initialVisual.palette ?? 'minimal' }
   if (isDevelopment && process.env.ELECTRON_RENDERER_URL) {
-    void window.loadURL(process.env.ELECTRON_RENDERER_URL)
+    const url = new URL(process.env.ELECTRON_RENDERER_URL)
+    url.searchParams.set('initialTheme', initialQuery.initialTheme)
+    url.searchParams.set('initialPalette', initialQuery.initialPalette)
+    void window.loadURL(url.toString())
   } else {
-    void window.loadFile(join(__dirname, '../renderer/index.html'))
+    void window.loadFile(join(__dirname, '../renderer/index.html'), { query: initialQuery })
   }
 }
 
@@ -783,6 +791,7 @@ function markManagerRendererReady(sender: WebContents): void {
   const window = managerWindow
   if (!window || window.isDestroyed() || window.webContents.isDestroyed() || sender !== window.webContents) return
   managerRendererReady = true
+  traceWindowStartup('manager-renderer-mounted')
   if (!nativeManaged || !nativeManagerClient?.isConnected) { deliverPendingNativeIntent(); return }
   void nativeManagerClient.request('manager-renderer-ready', {}).then(() => deliverPendingNativeIntent()).catch((error) => {
     console.error('[native-manager] renderer-ready acknowledgement failed', error)
@@ -814,6 +823,7 @@ app.whenReady().then(async () => {
   const nativeConnectTask = nativeManaged ? connectNativeHost().catch(error => ({ error })) : Promise.resolve(null)
   try {
     await dataStoreLoad
+    traceWindowStartup('data-store-loaded')
   } catch (error) {
     dialog.showErrorBox('WebTools 本地数据无法读取', error instanceof Error ? error.message : '请检查本机数据文件和权限。')
     app.quit()
@@ -1380,8 +1390,10 @@ app.whenReady().then(async () => {
       return result.filePaths[0] ?? null
     },
   })
-  try { await pluginHost.manager.initialize(); pluginManager = pluginHost.manager }
+  traceWindowStartup('plugin-manager-init-start')
+  try { await pluginHost.manager.initialize({ deferPackageValidation: true }); pluginManager = pluginHost.manager }
   catch { pluginHost.manager.close() } // Fail closed without preventing existing Manager pages from opening.
+  traceWindowStartup('plugin-manager-init-done')
   const mcpAgents = new McpAgentConfig()
   featureRegistry = new FeatureRegistry({
     listDeclarativeFeatures: () => pluginManager?.listFeatureCandidates() ?? Promise.resolve([]),
@@ -1500,7 +1512,10 @@ app.whenReady().then(async () => {
   })
   registerPluginMcpIpc(ipcMain, {
     isManagerMainFrame: context => isCurrentWindowMainFrame(context, managerWindow),
-    listTools: () => (pluginManager?.listMcpTools() ?? []).map(({ pluginId, featureId, title, description }) => ({ pluginId, featureId, title, description })),
+    listTools: async () => {
+      await pluginManager?.ensureHydrated()
+      return (pluginManager?.listMcpTools() ?? []).map(({ pluginId, featureId, title, description }) => ({ pluginId, featureId, title, description }))
+    },
     agents: mcpAgents,
     request: async (type, payload) => {
       if (!nativeManagerClient?.supportsMcpGateway) throw new Error('无法连接本地 MCP 服务，请确认 WebTools 托盘仍在运行。')
@@ -1611,12 +1626,16 @@ app.whenReady().then(async () => {
     if (!quitting) {
       setTimeout(() => {
         if (quitting) return
-        void Promise.all([
-          syncNativeWebsiteProjection().catch(() => console.warn('[native-websites] Startup projection sync unavailable.')),
-          syncNativeMcpTools().catch(() => console.warn('[mcp] Tool catalog synchronization unavailable.')),
-          syncNativePluginProjection(),
-          refreshFeatureRegistry().catch(() => console.warn('[native-features] Startup feature refresh unavailable.')),
-        ])
+        void syncNativeWebsiteProjection().catch(() => console.warn('[native-websites] Startup projection sync unavailable.'))
+        void (async () => {
+          await pluginManager?.hydrateInstalledPackages().catch(() => console.warn('[plugins] Background package hydration failed.'))
+          if (quitting) return
+          await Promise.all([
+            syncNativeMcpTools().catch(() => console.warn('[mcp] Tool catalog synchronization unavailable.')),
+            syncNativePluginProjection(),
+            refreshFeatureRegistry().catch(() => console.warn('[native-features] Startup feature refresh unavailable.')),
+          ])
+        })()
       }, 0)
     }
   } else {

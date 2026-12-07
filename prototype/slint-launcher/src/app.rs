@@ -3051,6 +3051,19 @@ pub fn run(panel_first: bool) -> Result<(), Box<dyn std::error::Error>> {
     } else if !std::env::args().any(|arg| arg == "--startup") {
         app.show_launcher();
     }
+    let prefetch_cancelled = Arc::new(AtomicBool::new(false));
+    let prefetch_handle = if !cfg!(test) && app.config.prefetch_manager_cache() {
+        app.config.manager_exe().and_then(|exe| {
+            crate::prefetch::schedule(
+                Some(std::path::PathBuf::from(exe)),
+                profile_root.clone(),
+                Duration::from_secs(8),
+                prefetch_cancelled.clone(),
+            )
+        })
+    } else {
+        None
+    };
     let weak = Rc::downgrade(&app);
     let timer = slint::Timer::default();
     let mut was_active = false;
@@ -3083,6 +3096,10 @@ pub fn run(panel_first: bool) -> Result<(), Box<dyn std::error::Error>> {
     let panel_driver =
         std::env::var_os("WT_PANEL_SETTINGS_TEST_CHILD").map(|_| panel_tests::drive(app.clone()));
     slint::run_event_loop_until_quit()?;
+    prefetch_cancelled.store(true, Ordering::Relaxed);
+    if let Some(handle) = prefetch_handle {
+        let _ = handle.join();
+    }
     #[cfg(test)]
     if let Some(driver) = settings_driver {
         driver.finish();

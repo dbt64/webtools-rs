@@ -63,6 +63,9 @@ pub struct Config {
     /// 搜索框自动带入剪贴板的有效期（秒），默认 3 秒；设为 0 表示关闭自动带入。
     #[serde(rename = "clipboardAutoPasteSeconds", default)]
     pub clipboard_auto_paste_seconds: Option<u64>,
+    /// 启动后是否执行后台低优先级页缓存顺序预读；默认开启。
+    #[serde(rename = "prefetchManagerCache", default)]
+    pub prefetch_manager_cache: Option<bool>,
     /// Extra arguments passed to the manager (defaults keep it isolated).
     #[serde(rename = "managerArgs", default)]
     pub manager_args: Option<Vec<String>>,
@@ -107,6 +110,20 @@ impl Config {
             }
         }
         std::time::Duration::from_secs(self.clipboard_auto_paste_seconds.unwrap_or(3))
+    }
+
+    /// 返回是否启用后台低优先级 OS 页缓存顺序预读；环境变量 `WT_PREFETCH_MANAGER_CACHE` 优先，默认开启。
+    pub fn prefetch_manager_cache(&self) -> bool {
+        if let Ok(raw) = std::env::var("WT_PREFETCH_MANAGER_CACHE") {
+            let trimmed = raw.trim().to_ascii_lowercase();
+            if matches!(trimmed.as_str(), "0" | "false" | "off" | "no") {
+                return false;
+            }
+            if matches!(trimmed.as_str(), "1" | "true" | "on" | "yes") {
+                return true;
+            }
+        }
+        self.prefetch_manager_cache.unwrap_or(true)
     }
 }
 

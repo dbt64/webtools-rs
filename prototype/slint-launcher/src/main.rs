@@ -26,6 +26,7 @@ mod launcher_shortcuts;
 
 mod index;
 mod catalog_watch;
+mod prefetch;
 
 mod tray;
 

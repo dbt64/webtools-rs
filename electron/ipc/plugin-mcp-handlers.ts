@@ -6,7 +6,7 @@ interface Tool { pluginId: string; featureId: string; title: string; description
 interface Dependencies {
   isManagerMainFrame(event: IpcSenderContext): boolean
   request(type: string, payload: unknown): Promise<unknown>
-  listTools(): Tool[]
+  listTools(): Tool[] | Promise<Tool[]>
   agents: Pick<McpAgentConfig, 'list' | 'install'>
 }
 export function registerPluginMcpIpc(ipc: ManagerInvokeRegistry, deps: Dependencies): void {
@@ -21,7 +21,7 @@ export function registerPluginMcpIpc(ipc: ManagerInvokeRegistry, deps: Dependenc
     return result
   }
   manager.handle(IPC_CHANNELS.pluginMcpGet, () => protect(status))
-  manager.handle(IPC_CHANNELS.pluginMcpTools, () => protect(async () => deps.listTools()))
+  manager.handle(IPC_CHANNELS.pluginMcpTools, () => protect(async () => await deps.listTools()))
   manager.handle(IPC_CHANNELS.pluginMcpPreferences, () => protect(async () => {
     const result = await deps.request('mcp-admin-preferences-v1', {})
     if (!result || typeof result !== 'object' || !('disabledPlugins' in result) || !Array.isArray(result.disabledPlugins) || !result.disabledPlugins.every(id => typeof id === 'string')) throw Error('无法读取 MCP 插件开关。')
@@ -34,7 +34,7 @@ export function registerPluginMcpIpc(ipc: ManagerInvokeRegistry, deps: Dependenc
     return result
   }))
   manager.handle(IPC_CHANNELS.pluginMcpPluginEnabled, (_event, id, enabled) => protect(async () => {
-    if (typeof id !== 'string' || typeof enabled !== 'boolean' || !deps.listTools().some(tool => tool.pluginId === id)) throw Error('未知的插件工具。')
+    if (typeof id !== 'string' || typeof enabled !== 'boolean' || !(await deps.listTools()).some(tool => tool.pluginId === id)) throw Error('未知的插件工具。')
     await deps.request('mcp-admin-set-plugin-enabled-v1', { pluginId: id, enabled }); return null
   }))
   manager.handle(IPC_CHANNELS.pluginMcpAgents, () => protect(async () => {
