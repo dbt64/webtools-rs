@@ -7,7 +7,6 @@
 //! If the manager dies while there are owners, the supervisor retries with a new
 //! pipe name and linear backoff. When no owner remains it waits for the next use.
 
-use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::sync::{
     atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
     mpsc::{self, Receiver, RecvTimeoutError, Sender},
@@ -628,7 +627,6 @@ pub struct HostRuntime {
     cancelled: Arc<AtomicBool>,
     connected: Arc<AtomicBool>,
     connection_generation: Arc<AtomicU64>,
-    process: Arc<Mutex<Option<OwnedHandle>>>,
     electron_pid: Arc<AtomicU32>,
 }
 
@@ -670,7 +668,6 @@ impl HostRuntime {
         let cancelled = Arc::new(AtomicBool::new(false));
         let connected = Arc::new(AtomicBool::new(false));
         let connection_generation = Arc::new(AtomicU64::new(0));
-        let process = Arc::new(Mutex::new(None));
         let electron_pid = Arc::new(AtomicU32::new(0));
         let test_cooldown=std::env::var("WT_MCP_ACCEPTANCE_COOLDOWN_MS").ok();
         let cooldown=crate::mcp_dispatch::acceptance_cooldown(std::env::var_os("WT_PROFILE_ROOT").is_some(),std::env::var("WT_MCP_GATEWAY_ACCEPTANCE").as_deref()==Ok("1"),test_cooldown.as_deref());
@@ -680,7 +677,6 @@ impl HostRuntime {
         let stop = cancelled.clone();
         let connected_thread = connected.clone();
         let connection_generation_thread = connection_generation.clone();
-        let process_thread = process.clone();
         let electron_pid_thread = electron_pid.clone();
         let schedule_path = crate::config::profile_root().join("plugin-scheduled-tasks.json");
         let schedules = match webtools_ipc::scheduled_tasks::ScheduledTasks::load(&schedule_path, webtools_ipc::scheduled_tasks::now_ms()) {
@@ -717,7 +713,6 @@ impl HostRuntime {
                 stop,
                 connected_thread.clone(),
                 connection_generation_thread,
-                process_thread,
                 electron_pid_thread.clone(),
                 ownership,
                 launcher_state,
@@ -737,7 +732,6 @@ impl HostRuntime {
             cancelled,
             connected,
             connection_generation,
-            process,
             electron_pid,
         }
     }
@@ -779,7 +773,7 @@ impl HostRuntime {
             .is_ok()
     }
 
-    /// Graceful stop: tells the thread to kill the manager and waits for it.
+    /// Graceful stop: tells the thread to shut down the manager cleanly and waits for it.
     pub fn shutdown(mut self) {
         self.stop();
         if let Some(thread) = self.thread.take() {
@@ -790,16 +784,6 @@ impl HostRuntime {
         self.cancelled.store(true, Ordering::SeqCst);
         self.connected.store(false, Ordering::SeqCst);
         let _ = self.tx.send(HostCommand::Shutdown);
-        if let Ok(process) = self.process.lock() {
-            if let Some(handle) = process.as_ref() {
-                unsafe {
-                    windows_sys::Win32::System::Threading::TerminateProcess(
-                        handle.as_raw_handle() as _,
-                        0,
-                    );
-                }
-            }
-        }
     }
 }
 
@@ -818,6 +802,14 @@ struct Link {
     session: webtools_ipc::HostSession,
 }
 
+/// 优先通过管道通知 Electron Manager 协作退出，超时后再强制清理进程树。
+fn graceful_shutdown_link(link: &mut Link) {
+    if link.session.shutdown_manager(Duration::from_millis(800)).is_ok() {
+        let _ = link.host.wait_for_exit_timeout(Duration::from_millis(1500));
+    }
+    link.host.kill();
+}
+
 fn supervise(
     exe: String,
     args: Vec<String>,
@@ -828,7 +820,6 @@ fn supervise(
     cancelled: Arc<AtomicBool>,
     connected: Arc<AtomicBool>,
     connection_generation: Arc<AtomicU64>,
-    process: Arc<Mutex<Option<OwnedHandle>>>,
     electron_pid: Arc<AtomicU32>,
     ownership: webtools_ipc::HostOwnership,
     launcher_state: Arc<Mutex<webtools_ipc::state::LauncherStateStore>>,
@@ -883,7 +874,6 @@ fn supervise(
             idle_grace,
             attempt,
             &cancelled,
-            &process,
             &events,
             ownership.clone(),
             launcher_state.clone(),
@@ -933,7 +923,7 @@ fn supervise(
         if let Some(command) = pending.take() {
             match command {
                 HostCommand::Shutdown => {
-                    link.host.kill();
+                    graceful_shutdown_link(&mut link);
                     return;
                 }
                 HostCommand::ToggleCurrentTemporaryWindow { .. } => {
@@ -958,7 +948,6 @@ fn supervise(
             connected.store(false, Ordering::SeqCst);
         crate::clipboard_history::set_subscription_enabled(false);
             link.host.kill();
-            process.lock().unwrap().take();
             mcp_dispatch.lock().unwrap().disconnect();
             if !ownership.has_owners() {
                 attempt = 0;
@@ -971,7 +960,7 @@ fn supervise(
         let mut publish_state = true;
         'connected: loop {
             if cancelled.load(Ordering::SeqCst) {
-                link.host.kill();
+                graceful_shutdown_link(&mut link);
                 return;
             }
             // A busy command queue must not starve the pipe, and a burst from
@@ -1023,7 +1012,7 @@ fn supervise(
             };
             match rx.recv_timeout(wait) {
                 Ok(HostCommand::Shutdown) | Err(RecvTimeoutError::Disconnected) => {
-                    link.host.kill();
+                    graceful_shutdown_link(&mut link);
                     eprintln!("host: stopped");
                     return;
                 }
@@ -1083,7 +1072,6 @@ fn supervise(
             }
         }
         link.host.kill();
-        process.lock().unwrap().take();
         if manager_requested_exit {
             mcp_dispatch.lock().unwrap().idle_exit(&link.session.take_undelivered_mcp_calls());
         } else { mcp_dispatch.lock().unwrap().disconnect(); }
@@ -1137,7 +1125,6 @@ fn open_link(
     idle_grace: Duration,
     attempt: u32,
     cancelled: &Arc<AtomicBool>,
-    process: &Mutex<Option<OwnedHandle>>,
     events: &Sender<HostEvent>,
     ownership: webtools_ipc::HostOwnership,
     launcher_state: Arc<Mutex<webtools_ipc::state::LauncherStateStore>>,
@@ -1173,16 +1160,6 @@ fn open_link(
         idle_grace_ms: Some(idle_grace.as_millis() as u64),
     };
     let mut host = webtools_ipc::HostProcess::launch(&options).ok()?;
-    let handle = unsafe {
-        windows_sys::Win32::System::Threading::OpenProcess(
-            windows_sys::Win32::System::Threading::PROCESS_TERMINATE,
-            0,
-            host.pid(),
-        )
-    };
-    if !handle.is_null() {
-        *process.lock().unwrap() = Some(unsafe { OwnedHandle::from_raw_handle(handle as _) });
-    }
     let spawned = started.elapsed();
     let Ok(connection) = server.accept_until_with_tick(cancelled, Duration::from_secs(20), || {
         mcp_dispatch.lock().unwrap().tick(Instant::now());

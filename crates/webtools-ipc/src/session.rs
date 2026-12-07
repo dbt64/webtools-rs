@@ -832,6 +832,20 @@ impl HostSession {
         self.screen_pixel_handler = Some(handler);
     }
 
+    /// 通知 Manager 协作式退出并等待确认。
+    pub fn shutdown_manager(&mut self, timeout: Duration) -> Result<()> {
+        let ack = self.request(
+            &Envelope::new("shutdown-manager", serde_json::json!({})),
+            timeout,
+        )?;
+        if ack.ok {
+            self.closing = true;
+            Ok(())
+        } else {
+            Err(crate::ProtocolError::Malformed("shutdown-manager rejected"))
+        }
+    }
+
     /// Toggles the current temporary Manager/plugin window without starting Electron.
     pub fn toggle_current_temporary_window(&mut self) -> Result<bool> {
         let negotiated = self.hello.as_ref().is_some_and(|hello| {

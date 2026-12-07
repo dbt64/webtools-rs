@@ -411,6 +411,7 @@ struct NativeApp {
     selected_web_engine: RefCell<Option<String>>,
     last_preview_text: RefCell<String>,
     clipboard_capsule: RefCell<Option<crate::clipboard::ClipboardPayload>>,
+    quitting: Cell<bool>,
 }
 impl NativeApp {
     fn update_panel_settings(
@@ -748,7 +749,7 @@ impl NativeApp {
             slint::Timer::single_shot(Duration::ZERO, move || unsafe {
                 use windows_sys::Win32::UI::WindowsAndMessaging::*;
                 windows_sys::Win32::UI::Input::KeyboardAndMouse::ReleaseCapture();
-                let hwnd = crate::window_by_title("WebTools Launcher Replica");
+                let hwnd = crate::window_by_title("WebTools Launcher");
                 if hwnd != 0 {
                     SendMessageW(hwnd as _, WM_NCLBUTTONDOWN, HTCAPTION as usize, 0);
                 }
@@ -1407,7 +1408,7 @@ impl NativeApp {
             crate::clipboard::mark_consumed();
             None
         };
-        let launcher_hwnd = crate::window_by_title("WebTools Launcher Replica");
+        let launcher_hwnd = crate::window_by_title("WebTools Launcher");
         if launcher_hwnd == 0 {
             let _ = visual::arm_surface_window_show_hook();
         } else {
@@ -1422,7 +1423,7 @@ impl NativeApp {
             }
             return false;
         }
-        let launcher_hwnd = crate::window_by_title("WebTools Launcher Replica");
+        let launcher_hwnd = crate::window_by_title("WebTools Launcher");
         if launcher_hwnd != 0 && !visual::disable_window_transitions(launcher_hwnd) {
             eprintln!("app: Launcher window preparation failed hwnd=0x{launcher_hwnd:x}");
         }
@@ -1439,7 +1440,7 @@ impl NativeApp {
             let launcher = self.launcher.as_weak();
             slint::Timer::single_shot(Duration::ZERO, move || {
                 if let Some(launcher) = launcher.upgrade() {
-                    let hwnd = crate::window_by_title("WebTools Launcher Replica");
+                    let hwnd = crate::window_by_title("WebTools Launcher");
                     if launcher.window().is_visible() && hwnd != 0 && visual::current_foreground() == hwnd
                         && visual::focus_launcher_window(hwnd) { launcher.invoke_focus_input(); }
                 }
@@ -1471,7 +1472,7 @@ impl NativeApp {
         }
         self.launcher_focus_pending.set(true);
         visual::place_launcher_now();
-        let hwnd = crate::window_by_title("WebTools Launcher Replica");
+        let hwnd = crate::window_by_title("WebTools Launcher");
         let active = visual::focus_launcher_window(hwnd);
         if active {
             self.launcher_focus_pending.set(false);
@@ -1504,7 +1505,7 @@ impl NativeApp {
         let panel_anchor = visual::cursor_position();
         let raw_foreground = visual::current_foreground();
         let original_foreground =
-            if raw_foreground == crate::window_by_title("WebTools Launcher Replica") {
+            if raw_foreground == crate::window_by_title("WebTools Launcher") {
                 self.external.get().window
             } else {
                 raw_foreground
@@ -1972,7 +1973,7 @@ impl NativeApp {
             return false;
         };
         let source = match pending.source {
-            Surface::Launcher => crate::window_by_title("WebTools Launcher Replica"),
+            Surface::Launcher => crate::window_by_title("WebTools Launcher"),
             Surface::Panel => crate::window_by_title("WebTools Super Panel"),
             Surface::Hidden => 0,
         };
@@ -2304,6 +2305,9 @@ impl NativeApp {
         self.hide();
     }
     fn event(&self, event: AppEvent) {
+        if self.quitting.get() && !matches!(event, AppEvent::Quit) {
+            return;
+        }
         match event {
             AppEvent::ShowLauncher => {
                 self.show_launcher();
@@ -2382,6 +2386,7 @@ impl NativeApp {
             AppEvent::Dismiss => self.hide(),
             AppEvent::Escape => self.escape(),
             AppEvent::Quit => {
+                self.quitting.set(true);
                 self.hide();
                 crate::file_search::shutdown();
                 let _ = slint::quit_event_loop();
@@ -2887,7 +2892,7 @@ fn retry_launcher_focus(
         }
 
         visual::place_launcher_now();
-        let hwnd = crate::window_by_title("WebTools Launcher Replica");
+        let hwnd = crate::window_by_title("WebTools Launcher");
         let active = visual::focus_launcher_window(hwnd);
         if active {
             launcher.invoke_focus_input();
@@ -2986,6 +2991,7 @@ pub fn run(panel_first: bool) -> Result<(), Box<dyn std::error::Error>> {
         selected_web_engine: RefCell::new(None),
         last_preview_text: RefCell::new(String::new()),
         clipboard_capsule: RefCell::new(None),
+        quitting: Cell::new(false),
     });
     let catalog_events = events.clone();
     let _catalog_watch = crate::catalog_watch::start(move || {
@@ -3013,7 +3019,26 @@ pub fn run(panel_first: bool) -> Result<(), Box<dyn std::error::Error>> {
     eprintln!("panel: settings {:?}", app.panel_settings.borrow().status());
     app.apply_theme();
     let theme_observer = crate::settings_ui::ThemeObserver::install();
-    let tray = crate::tray::install(events);
+    let tray = crate::tray::install(events.clone());
+    let update_server = if crate::config::production_mode() {
+        let update_events = events.clone();
+        match webtools_ipc::update_pipe::UpdatePipeServer::start(
+            webtools_ipc::update_pipe::UPDATE_PIPE_NAME,
+            std::process::id(),
+            true,
+            move || {
+                let _ = update_events.send(AppEvent::Quit);
+            },
+        ) {
+            Ok(server) => Some(server),
+            Err(error) => {
+                eprintln!("app: update pipe unavailable: {error}");
+                None
+            }
+        }
+    } else {
+        None
+    };
     if let Some(failed) = input.startup_unavailable.first() {
         let count = input.startup_unavailable.len();
         let message = format!("{} 的 {} 无法注册（共 {} 项）。请在插件管理中更换快捷键。", failed.feature_id, failed.shortcut, count);
@@ -3037,7 +3062,7 @@ pub fn run(panel_first: bool) -> Result<(), Box<dyn std::error::Error>> {
             app.pump();
             let active = app.state.borrow().active == Surface::Launcher
                 && visual::current_foreground()
-                    == crate::window_by_title("WebTools Launcher Replica");
+                    == crate::window_by_title("WebTools Launcher");
             if was_active
                 && !active
                 && app.state.borrow().active == Surface::Launcher
@@ -3067,6 +3092,7 @@ pub fn run(panel_first: bool) -> Result<(), Box<dyn std::error::Error>> {
         driver.finish();
     }
     timer.stop();
+    drop(update_server);
     drop(tray);
     drop(theme_observer);
     drop(input);
@@ -3113,7 +3139,7 @@ fn smoke(app: Rc<NativeApp>) {
                         hwnd as _, -20,
                     );
                     assert_ne!(style & 0x08000000, 0, "panel NOACTIVATE");
-                    let launcher = crate::window_by_title("WebTools Launcher Replica");
+                    let launcher = crate::window_by_title("WebTools Launcher");
                     if launcher != 0 {
                         assert_eq!(
                             windows_sys::Win32::UI::WindowsAndMessaging::GetWindowLongPtrW(

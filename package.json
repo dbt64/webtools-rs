@@ -18,8 +18,8 @@
     "test": "node --experimental-transform-types --test",
     "acceptance:plugin-runtime": "node --experimental-transform-types scripts/verify-plugin-runtime-packaged.mjs",
     "preview": "electron-vite preview",
-    "package:win": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/build-rust-preview.ps1",
-    "package:rust-preview": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/build-rust-preview.ps1"
+    "package:win": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/build-installer.ps1",
+    "package:win:release": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/build-installer.ps1 -Compression solid -WithPortableZip"
   },
   "dependencies": {
     "@lucide/vue": "^1.48.0",

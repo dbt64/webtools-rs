@@ -130,6 +130,23 @@ impl HostProcess {
         self.child.wait()
     }
 
+    /// 在指定超时内等待 Manager 进程自行退出；超时仍存活则返回 `Ok(None)`。
+    pub fn wait_for_exit_timeout(
+        &mut self,
+        timeout: std::time::Duration,
+    ) -> std::io::Result<Option<std::process::ExitStatus>> {
+        let deadline = std::time::Instant::now() + timeout;
+        loop {
+            if let Some(status) = self.child.try_wait()? {
+                return Ok(Some(status));
+            }
+            if std::time::Instant::now() >= deadline {
+                return Ok(None);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+    }
+
     /// PIDs currently in the job object (the manager plus its children).
     pub fn tree_pids(&self) -> Vec<u32> {
         self.job.pids()

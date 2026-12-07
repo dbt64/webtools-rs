@@ -25,6 +25,7 @@ pub mod session;
 pub mod settings;
 pub mod state;
 pub mod super_panel;
+pub mod update_pipe;
 pub use host::{isolated_options, HostOptions, HostProcess};
 pub use pipe::Connection;
 pub use prewarm::{Decision, PrewarmPolicy, Trigger};

@@ -2,9 +2,9 @@
 mod tests {
     #[test]
     fn startup_command_quotes_executable_paths_with_spaces() {
-        let exe = std::path::Path::new(r"C:\Program Files\WebTools\WebTools.NativeHost.Rust.exe");
-        assert_eq!(super::startup_command(exe), r#""C:\Program Files\WebTools\WebTools.NativeHost.Rust.exe" --startup"#);
-        assert!(super::matches_startup_command(r#""C:\Program Files\WebTools\WebTools.NativeHost.Rust.exe""#, exe));
+        let exe = std::path::Path::new(r"C:\Program Files\WebTools\WebTools.NativeHost.exe");
+        assert_eq!(super::startup_command(exe), r#""C:\Program Files\WebTools\WebTools.NativeHost.exe" --startup"#);
+        assert!(super::matches_startup_command(r#""C:\Program Files\WebTools\WebTools.NativeHost.exe""#, exe));
         assert!(super::matches_startup_command(&super::startup_command(exe), exe));
         assert!(!super::matches_startup_command(r#""C:\Other\app.exe" --startup"#, exe));
     }
@@ -41,14 +41,9 @@ fn matches_startup_command(command: &str, exe: &Path) -> bool {
         || command.eq_ignore_ascii_case(&format!("\"{}\"", exe.display()))
 }
 
-/// A portable preview does not change the installed product's startup entry.
+/// 仅已安装的生产宿主才管理开机启动注册表项（便携运行不改写）。
 pub fn available() -> bool {
     if !crate::config::production_mode() { return false; }
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(dir) = exe.parent() {
-            if dir.join(".phase4f-test-install").is_file() && dir.join("Uninstall.exe").is_file() { return true; }
-        }
-    }
     let key = wide(r"Software\Microsoft\Windows\CurrentVersion\Uninstall\WebToolsNative");
     let name = wide("InstallLocation");
     let mut size = 0u32;

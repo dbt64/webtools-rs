@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["prototype/slint-launcher", "crates/webtools-ipc"]
+members = ["prototype/slint-launcher", "crates/webtools-ipc", "crates/update-helper"]
 
 [profile.release]
 lto = "thin"

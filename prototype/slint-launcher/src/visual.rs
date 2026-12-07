@@ -1036,7 +1036,7 @@ pub fn place_launcher_now() {
 pub fn invalidate_launcher_window() {
     unsafe {
         use windows_sys::Win32::Graphics::Gdi::InvalidateRect;
-        let hwnd = window_by_title("WebTools Launcher Replica");
+        let hwnd = window_by_title("WebTools Launcher");
         if hwnd != 0 {
             InvalidateRect(hwnd as _, std::ptr::null(), 0);
         }
@@ -1309,7 +1309,7 @@ unsafe extern "system" fn surface_window_create_hook(
         if !create.lpcs.is_null() && (*create.lpcs).hwndParent.is_null() {
             let title = (*create.lpcs).lpszName;
             let matched_panel = wide_string_equals(title, "WebTools Super Panel");
-            let matched_launcher = wide_string_equals(title, "WebTools Launcher Replica");
+            let matched_launcher = wide_string_equals(title, "WebTools Launcher");
             matched_surface = matched_panel || matched_launcher;
             if matched_panel {
                 apply_panel_noactivate_style(wparam as _);
@@ -1341,7 +1341,7 @@ unsafe extern "system" fn surface_window_show_hook(
         if message.message == WM_SHOWWINDOW && message.wParam != 0 {
             let title = window_title(message.hwnd);
             let matched_panel = title == "WebTools Super Panel";
-            let matched_launcher = title == "WebTools Launcher Replica";
+            let matched_launcher = title == "WebTools Launcher";
             matched_surface = matched_panel || matched_launcher;
             if matched_panel {
                 prepare_panel_window_before_show(message.hwnd as isize);
@@ -1402,7 +1402,7 @@ fn place_launcher() {
         use windows_sys::Win32::UI::WindowsAndMessaging::{
             GetCursorPos, SetWindowPos, HWND_TOPMOST, SWP_NOACTIVATE, SWP_NOSIZE,
         };
-        let hwnd = window_by_title("WebTools Launcher Replica");
+        let hwnd = window_by_title("WebTools Launcher");
         if hwnd == 0 {
             return;
         }

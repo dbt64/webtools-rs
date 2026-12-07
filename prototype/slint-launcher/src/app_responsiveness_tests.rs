@@ -73,6 +73,7 @@ fn isolated_app() -> Rc<NativeApp> {
         selected_web_engine: RefCell::new(None),
         last_preview_text: RefCell::new(String::new()),
         clipboard_capsule: RefCell::new(None),
+        quitting: Cell::new(false),
     });
     app.launcher.set_fixture_icons(false);
     app.wire();
@@ -127,7 +128,7 @@ fn launcher_retains_activation_when_skip_taskbar_is_enabled() {
     let observed = style.clone();
     let owner = app.clone();
     slint::Timer::single_shot(Duration::from_millis(100), move || {
-        let hwnd = crate::window_by_title("WebTools Launcher Replica");
+        let hwnd = crate::window_by_title("WebTools Launcher");
         if hwnd != 0 {
             observed.set(Some(unsafe {
                 windows_sys::Win32::UI::WindowsAndMessaging::GetWindowLongPtrW(
@@ -182,7 +183,7 @@ fn exercise_launcher_keyboard(clear_native_focus: bool) {
     let input_timer = slint::Timer::default();
     input_timer.start(slint::TimerMode::Repeated, Duration::from_millis(20), move || {
         use windows_sys::Win32::UI::Input::KeyboardAndMouse::*;
-        let hwnd = crate::window_by_title("WebTools Launcher Replica");
+        let hwnd = crate::window_by_title("WebTools Launcher");
         if typed.get() || hwnd == 0 || visual::current_foreground() != hwnd { return; }
         typed.set(true);
         if clear_native_focus {

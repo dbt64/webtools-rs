@@ -1,0 +1,27 @@
+[package]
+name = "update-helper"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "WebTools installer and uninstaller process discovery and cooperative shutdown helper."
+
+[[bin]]
+name = "webtools_update_helper"
+path = "src/main.rs"
+
+[dependencies]
+webtools-ipc = { path = "../webtools-ipc" }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = [
+  "Win32_Foundation",
+  "Win32_System_Diagnostics_ToolHelp",
+  "Win32_System_Threading",
+  "Win32_UI_WindowsAndMessaging",
+] }
+
+[target.'cfg(windows)'.dev-dependencies]
+windows-sys = { version = "0.61", features = [
+  "Win32_Graphics_Gdi",
+  "Win32_System_LibraryLoader",
+] }

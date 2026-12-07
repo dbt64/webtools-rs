@@ -87,6 +87,7 @@ fn manager_surfaces_release_ownership_and_exit() {
         selected_web_engine: RefCell::new(None),
         last_preview_text: RefCell::new(String::new()),
         clipboard_capsule: RefCell::new(None),
+        quitting: Cell::new(false),
     });
     app.wire();
     // Owns its tray/Manager only; no singleton, global hotkeys or foreign windows.

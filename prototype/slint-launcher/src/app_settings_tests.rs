@@ -266,7 +266,7 @@ pub(super) fn drive(app: Rc<NativeApp>) -> Driver {
                     assert!(app.panel.borrow().as_ref().unwrap().ui.global::<crate::HostTheme>().get_light());
                     let mut system=app.settings.borrow().clone();system["theme"]=json!("system");app.apply_visual_settings(&system);
                     app.launcher.global::<crate::HostTheme>().set_light(!crate::settings_ui::system_light());
-                    unsafe {windows_sys::Win32::UI::WindowsAndMessaging::SendMessageW(crate::window_by_title("WebTools Launcher Replica") as _,windows_sys::Win32::UI::WindowsAndMessaging::WM_SETTINGCHANGE,0,0);}
+                    unsafe {windows_sys::Win32::UI::WindowsAndMessaging::SendMessageW(crate::window_by_title("WebTools Launcher") as _,windows_sys::Win32::UI::WindowsAndMessaging::WM_SETTINGCHANGE,0,0);}
                     step=4;
                 }else{
                     assert_eq!(app.launcher.global::<crate::HostTheme>().get_light(),crate::settings_ui::system_light());
