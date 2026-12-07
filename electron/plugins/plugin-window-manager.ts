@@ -29,6 +29,8 @@ interface WindowEntry {
   iconDataUrl: string
   loading: boolean
   previousTemporaryTarget?: TemporaryTarget
+  warmPooled?: boolean
+  warmPoolTimer?: ReturnType<typeof setTimeout>
   chromeReady: Promise<void>
   menuOverlay?: WebContentsView
   menuOverlayReady?: Promise<void>
@@ -64,6 +66,7 @@ function key(authority: WebFeatureAuthority): string {
 /** Owns presentation windows; package authority and execution stay in Runtime 2.0. */
 export class PluginWindowManager {
   private readonly windows = new Map<string, WindowEntry>()
+  private readonly warmPool = new Map<string, WindowEntry>()
   private readonly businessWindows = new Map<string, BusinessWindowEntry>()
   private readonly closing = new Map<WindowEntry, Promise<void>>()
   private pendingReloads = 0
@@ -85,11 +88,15 @@ export class PluginWindowManager {
     loadChrome?(window: BrowserWindow): Promise<void>
     presentWindow?(window: BrowserWindow): Promise<void>
     startupStage?(stage: string): void
+    captureStartupContext?(): <T>(action: () => T) => T
     loadMenuOverlay?(view: WebContentsView): Promise<void>
     openPluginManager?(ref: { kind: 'web'; id: string; featureId: string }, section: 'about' | 'settings'): Promise<void>
+    warmPoolTtlMs?: number
+    setPoolTimer?(handler: () => void, ms: number): ReturnType<typeof setTimeout>
+    clearPoolTimer?(handle: ReturnType<typeof setTimeout>): void
   }) {
     this.unsubscribeTheme = deps.theme.subscribe(theme => {
-      for (const entry of this.windows.values()) {
+      for (const entry of [...this.windows.values(), ...this.warmPool.values()]) {
         try {
           if (!entry.window.isDestroyed()) entry.window.setBackgroundColor(theme.backgroundColor)
           this.publishChromeState(entry)
@@ -99,7 +106,17 @@ export class PluginWindowManager {
       for (const child of this.businessWindows.values()) this.publishBusinessChrome(child)
     })
   }
-  get hasSurfaces(): boolean { return this.managerEntry !== null || this.windows.size > 0 || this.businessWindows.size > 0 || this.closing.size > 0 || this.pendingReloads > 0 }
+  private get warmPoolTtlMs(): number { return Math.max(0, Math.floor(this.deps.warmPoolTtlMs ?? 0)) }
+  get hasSurfaces(): boolean { return this.managerEntry !== null || this.windows.size > 0 || this.warmPool.size > 0 || this.businessWindows.size > 0 || this.closing.size > 0 || this.pendingReloads > 0 }
+  /** 返回当前可安全复用的暖池条目包哈希（仅限已安装 Feature，用于授权前判定是否可跳过重复落盘校验）。 */
+  warmPoolCandidate(ref: FeatureRef): { packageHash: string } | null {
+    if (this.shuttingDown) return null
+    const entry = this.warmPool.get(`installed\0${ref.pluginId}\0${ref.featureId}`)
+    if (!entry || !entry.warmPooled || entry.closing || entry.window.isDestroyed()) return null
+    const candidate = entry.runtime.pooledCandidate(ref.featureId)
+    if (!candidate || candidate.packageHash !== entry.packageHash) return null
+    return candidate
+  }
 
   async dispatchPluginWindow(source: BrowserWindow, sourceId: string, request: CapabilityRequest): Promise<JsonValue> {
     const sourceChild = [...this.businessWindows.values()].find(item => item.window === source && item.id === sourceId)
@@ -339,12 +356,60 @@ export class PluginWindowManager {
   }
   private async closeAndRefocusLauncher(entry: TemporaryTarget): Promise<void> {
     try { await this.closeTemporaryTarget(entry) }
-    finally { if (entry.window.isDestroyed()) await this.focusReturnedLauncher() }
+    finally { if (entry.window.isDestroyed() || (entry.kind === 'feature' && entry.warmPooled)) await this.focusReturnedLauncher() }
   }
   private closeTemporaryTarget(entry: TemporaryTarget): Promise<void> {
-    if (entry.kind === 'feature') return this.closeEntry(entry)
+    if (entry.kind === 'feature') {
+      return this.canEnterWarmPool(entry) ? this.parkInWarmPool(entry) : this.closeEntry(entry)
+    }
     if (this.currentTemporaryTarget === entry) this.clearTemporaryTarget()
     return entry.closing ??= Promise.resolve().then(() => entry.close())
+  }
+  private canEnterWarmPool(entry: WindowEntry): boolean {
+    if (this.shuttingDown || this.warmPoolTtlMs <= 0) return false
+    if (entry.closing || entry.window.isDestroyed() || entry.developmentSessionId) return false
+    if (entry.presentationMode !== 'attached' || entry.blurBehavior !== 'temporary-hide' || entry.floatingDirect) return false
+    if (entry.loading || entry.restarting || entry.runtime.status.state !== 'READY') return false
+    return ![...this.businessWindows.values()].some(child => child.owner === entry && !child.closing && !child.window.isDestroyed())
+  }
+  private clearWarmPoolEntry(entry: WindowEntry): void {
+    if (entry.warmPoolTimer !== undefined) {
+      ;(this.deps.clearPoolTimer ?? clearTimeout)(entry.warmPoolTimer)
+      entry.warmPoolTimer = undefined
+    }
+    entry.warmPooled = false
+    if (this.warmPool.get(entry.key) === entry) this.warmPool.delete(entry.key)
+  }
+  private parkInWarmPool(entry: WindowEntry): Promise<void> {
+    if (!this.canEnterWarmPool(entry)) return this.closeEntry(entry)
+    if (entry.warmPooled) return Promise.resolve()
+    if (this.currentTemporaryTarget === entry) this.clearTemporaryTarget()
+    for (const existing of [...this.warmPool.values()]) {
+      if (existing !== entry) void this.closeEntry(existing)
+    }
+    this.windows.delete(entry.key)
+    entry.warmPooled = true
+    this.warmPool.set(entry.key, entry)
+    this.closeMenuOverlay(entry)
+    if (entry.search.visible) {
+      entry.search = { ...entry.search, visible: false, value: '', loading: false, error: '', items: [], revision: entry.search.revision + 1 }
+      this.publishChromeState(entry)
+    }
+    if (!entry.window.isDestroyed()) entry.window.hide()
+    if (!entry.runtime.suspendToPool()) {
+      return this.closeEntry(entry)
+    }
+    entry.runtime.setVisible(false)
+    const schedule = this.deps.setPoolTimer ?? setTimeout
+    const timer = schedule(() => {
+      if (entry.warmPoolTimer === timer) entry.warmPoolTimer = undefined
+      if (!entry.warmPooled || entry.closing) return
+      void this.closeEntry(entry)
+    }, this.warmPoolTtlMs)
+    ;(timer as { unref?: () => void }).unref?.()
+    entry.warmPoolTimer = timer
+    this.deps.onSurfacesChanged()
+    return Promise.resolve()
   }
   clearInstalledTemporaryTarget(pluginId: string): void {
     const entry = this.currentTemporaryTarget
@@ -802,7 +867,7 @@ export class PluginWindowManager {
     }
   }
   private closePluginIdentity(entry: WindowEntry): Promise<void> {
-    const entries = new Set([...this.windows.values(), ...this.closing.keys()])
+    const entries = new Set([...this.windows.values(), ...this.warmPool.values(), ...this.closing.keys()])
     return Promise.all([...entries].filter(candidate => candidate.ref.pluginId === entry.ref.pluginId
       && candidate.developmentSessionId === entry.developmentSessionId).map(candidate => this.closeEntry(candidate))).then(() => undefined)
   }
@@ -821,6 +886,8 @@ export class PluginWindowManager {
     return Boolean(await this.deps.returnToLauncher?.())
   }
   async open(authority: WebFeatureAuthority, context?: InvocationTextContext, activeWindow?: WindowContextInfo | null, options?: { targetWindowId?: string }): Promise<void> {
+    const runInStartupContext = this.deps.captureStartupContext?.() ?? (<T>(action: () => T) => action())
+    const traceStage = (stage: string): void => runInStartupContext(() => this.deps.startupStage?.(stage))
     const receivedAt = Date.now()
     const currentContext = () => context ? { ...context, ageMs: context.ageMs + Math.max(0, Date.now() - receivedAt) } : undefined
     if (this.shuttingDown || !isWebFeatureAuthority(authority) || !authority.isCurrent()) throw new Error('Feature authority unavailable.')
@@ -833,6 +900,45 @@ export class PluginWindowManager {
     if (entry?.closing) { await entry.closing; entry = this.windows.get(identity) }
     if (entry?.opening) { await entry.opening.catch(() => {}); entry = this.windows.get(identity) }
     if (!authority.isCurrent()) throw new Error('Feature authority revoked during activation.')
+    let pooled = !entry ? this.warmPool.get(identity) : undefined
+    if (pooled?.closing) { await pooled.closing; pooled = this.warmPool.get(identity) }
+    if (!entry && pooled) {
+      const canReusePool = pooled.packageHash === authority.snapshot.packageHash
+        && !pooled.window.isDestroyed()
+        && pooled.runtime.canResumeFromPool(authority)
+      if (canReusePool) {
+        this.clearWarmPoolEntry(pooled)
+        this.windows.set(identity, pooled)
+        try {
+          const pooledFeatures = manifest.features.find(item => item.id === authority.featureId)!
+          const pooledPrefs: Extract<FeaturePresentation, { type: 'window' }> = pooledFeatures.presentation?.type === 'window' ? pooledFeatures.presentation : { type: 'window' }
+          pooled.blurBehavior = pooledPrefs.blurBehavior ?? (pooled.floatingDirect ? 'background' : 'temporary-hide')
+          pooled.title = pooledFeatures.title || manifest.name
+          pooled.iconDataUrl = this.iconDataUrl(authority)
+          const [initialWidth, initialHeight] = pooled.window.getContentSize()
+          const contentTop = pooled.frameless ? 0 : TITLEBAR_HEIGHT
+          pooled.runtime.setBounds({ x: 0, y: contentTop, width: initialWidth, height: Math.max(1, initialHeight - contentTop) })
+          pooled.runtime.setVisible(!pooled.search.visible)
+          pooled.window.setTitle(pooled.title)
+          pooled.window.setIcon(this.icon(authority))
+          if (!pooled.frameless) this.publishChromeState(pooled)
+          if (activeWindow !== undefined) pooled.lastActiveWindow = activeWindow
+          pooled.runtime.resumeFromPool(authority, currentContext(), pooled.lastActiveWindow ?? null)
+          pooled.runtime.notifyEnter()
+          if (this.deps.presentWindow) await runInStartupContext(() => this.deps.presentWindow!(pooled!.window))
+          this.focus(pooled)
+          if (pooled.window.isVisible?.() !== false && !pooled.window.isMinimized()) pooled.runtime.notifyVisibility(true)
+          if (pooled.window.isFocused()) this.focusFeatureContent(pooled)
+          this.deps.onSurfacesChanged()
+          return
+        } catch (error) {
+          if (authority.isCurrent() && pooled.runtime.status.state !== 'READY') authority.revoke()
+          await this.closeEntry(pooled)
+          throw error
+        }
+      }
+      await this.closeEntry(pooled)
+    }
     // 仅显式声明 windowStyle === 'floating' 启用悬浮直开形态；
     // chrome: 'frameless'、focusable 与 dock 各自独立生效，不再隐式绑定置顶与靠右停靠。
     const floatingDirect = preferences.windowStyle === 'floating'
@@ -848,7 +954,7 @@ export class PluginWindowManager {
         entry.runtime.notifyEnter()
         if (entry.floatingDirect) {
           if (entry.alwaysOnTop) entry.window.setAlwaysOnTop(true, 'pop-up-menu')
-          if (this.deps.presentWindow) await this.deps.presentWindow(entry.window)
+          if (this.deps.presentWindow) await runInStartupContext(() => this.deps.presentWindow!(entry!.window))
           else if (entry.focusable === false) entry.window.showInactive()
           else this.focus(entry)
         } else {
@@ -859,10 +965,10 @@ export class PluginWindowManager {
             : undefined
           if (detachedChild && !entry.window.isVisible()) {
             detachedChild.window.setAlwaysOnTop(true, 'pop-up-menu')
-            if (this.deps.presentWindow) await this.deps.presentWindow(detachedChild.window)
+            if (this.deps.presentWindow) await runInStartupContext(() => this.deps.presentWindow!(detachedChild.window))
             else detachedChild.window.showInactive()
           } else {
-            if (this.deps.presentWindow) await this.deps.presentWindow(entry.window)
+            if (this.deps.presentWindow) await runInStartupContext(() => this.deps.presentWindow!(entry!.window))
             this.focus(entry)
           }
         }
@@ -896,7 +1002,7 @@ export class PluginWindowManager {
       })
       if (floatingDirect) window.setOpacity(0)
       if (alwaysOnTop) window.setAlwaysOnTop(true, 'pop-up-menu')
-      this.deps.startupStage?.('browser-window-created')
+      traceStage('browser-window-created')
       if (!frameless) {
         window.webContents.setWindowOpenHandler(() => ({ action: 'deny' }))
         window.setMenu(null)
@@ -914,15 +1020,15 @@ export class PluginWindowManager {
       this.windows.set(identity, entry)
       const owned = entry
       if (!frameless) this.bindFeatureInput(window)
-      const bounds = () => { if (!window.isDestroyed()) { const [width, height] = window.getContentSize(); const top = owned.frameless ? 0 : TITLEBAR_HEIGHT; runtime.setBounds({ x: 0, y: top, width, height: Math.max(1, height - top) }); runtime.setVisible(!owned.loading && !owned.search.visible); this.windowGeometryChanged(window) } }
+      const bounds = () => { if (!window.isDestroyed()) { const [width, height] = window.getContentSize(); const top = owned.frameless ? 0 : TITLEBAR_HEIGHT; runtime.setBounds({ x: 0, y: top, width, height: Math.max(1, height - top) }); if (!owned.warmPooled) runtime.setVisible(!owned.loading && !owned.search.visible); this.windowGeometryChanged(window) } }
       const unsubscribe = runtime.subscribe(status => {
         bounds()
         if (status.state === 'FAULTED' || status.state === 'CLOSED' && !owned.restarting && !owned.closing) void this.closeEntry(owned)
       })
-      window.on('show', () => { if (!owned.loading) runtime.notifyVisibility(true) })
-      window.on('hide', () => { if (!owned.loading) runtime.notifyVisibility(false) })
-      window.on('minimize', () => { if (!owned.loading) runtime.notifyVisibility(false) })
-      window.on('restore', () => { if (!owned.loading) runtime.notifyVisibility(window.isVisible()) })
+      window.on('show', () => { if (!owned.loading && !owned.warmPooled) runtime.notifyVisibility(true) })
+      window.on('hide', () => { if (!owned.loading && !owned.warmPooled) runtime.notifyVisibility(false) })
+      window.on('minimize', () => { if (!owned.loading && !owned.warmPooled) runtime.notifyVisibility(false) })
+      window.on('restore', () => { if (!owned.loading && !owned.warmPooled) runtime.notifyVisibility(window.isVisible()) })
       window.on('resize', bounds)
       window.on('maximize', () => this.publishChromeState(owned))
       window.on('unmaximize', () => this.publishChromeState(owned))
@@ -948,7 +1054,7 @@ export class PluginWindowManager {
     if (!owned.frameless) this.publishChromeState(owned)
     owned.window.setTitle(owned.title)
     owned.window.setIcon(this.icon(authority))
-    const runtimeOpening = owned.runtime.openAuthority(authority, currentContext(), { activeWindow: owned.lastActiveWindow ?? null })
+    const runtimeOpening = runInStartupContext(() => owned.runtime.openAuthority(authority, currentContext(), { activeWindow: owned.lastActiveWindow ?? null }))
     let runtimeFailed = false
     runtimeOpening.catch(() => { runtimeFailed = true })
     let shellPresented = false
@@ -958,15 +1064,16 @@ export class PluginWindowManager {
       ? (async () => {
           if (runtimeFailed || owned.closing || owned.window.isDestroyed()) return
           if (owned.alwaysOnTop) owned.window.setAlwaysOnTop(true, 'pop-up-menu')
-          if (this.deps.presentWindow) await this.deps.presentWindow(owned.window)
+          if (this.deps.presentWindow) await runInStartupContext(() => this.deps.presentWindow!(owned.window))
           else if (owned.focusable === false) owned.window.showInactive()
           else this.focus(owned)
           shellPresented = true
         })()
       : owned.chromeReady.then(async () => {
           if (runtimeFailed || owned.closing || owned.window.isDestroyed() || !owned.loading) return
+          traceStage('plugin-chrome-ready')
           this.publishChromeState(owned)
-          if (this.deps.presentWindow) await this.deps.presentWindow(owned.window)
+          if (this.deps.presentWindow) await runInStartupContext(() => this.deps.presentWindow!(owned.window))
           if (runtimeFailed || owned.closing || owned.window.isDestroyed()) return
           this.focus(owned)
           shellPresented = true
@@ -1015,6 +1122,7 @@ export class PluginWindowManager {
   }
   private closeEntry(entry: WindowEntry): Promise<void> {
     if (entry.closing) return entry.closing
+    this.clearWarmPoolEntry(entry)
     if (this.currentTemporaryTarget === entry) this.clearTemporaryTarget()
     entry.closing = (async () => {
       await Promise.all([...this.businessWindows.values()].filter(child => child.owner === entry).map(child => this.closeBusinessWindow(child)))
@@ -1037,11 +1145,11 @@ export class PluginWindowManager {
     return entry.closing
   }
   async closePlugin(pluginId: string): Promise<void> {
-    await Promise.all([...this.windows.values()].filter(entry => entry.ref.pluginId === pluginId && !entry.developmentSessionId).map(entry => this.closeEntry(entry)))
+    await Promise.all([...this.windows.values(), ...this.warmPool.values()].filter(entry => entry.ref.pluginId === pluginId && !entry.developmentSessionId).map(entry => this.closeEntry(entry)))
   }
   async closeDevelopmentSession(sessionId: string): Promise<void> {
     this.clearDevelopmentTemporaryTarget(sessionId)
-    const entries = new Set([...this.windows.values(), ...this.closing.keys()])
+    const entries = new Set([...this.windows.values(), ...this.warmPool.values(), ...this.closing.keys()])
     await Promise.all([...entries].filter(entry => entry.developmentSessionId === sessionId).map(entry => this.closeEntry(entry)))
   }
   beginDevelopmentReload(sessionId: string): { featureIds: readonly string[]; ready: Promise<void>; finish(): Promise<void> } {
@@ -1065,6 +1173,6 @@ export class PluginWindowManager {
     } }
   }
   async closeAll(): Promise<void> { this.shuttingDown = true; this.unsubscribeTheme(); await Promise.all([
-    ...[...this.windows.values()].map(entry => this.closeEntry(entry)), ...(this.managerEntry ? [this.closeTemporaryTarget(this.managerEntry)] : []),
+    ...[...this.windows.values(), ...this.warmPool.values()].map(entry => this.closeEntry(entry)), ...(this.managerEntry ? [this.closeTemporaryTarget(this.managerEntry)] : []),
   ]) }
 }

@@ -4,6 +4,7 @@ import { mkdtemp, rm, writeFile, readFile, readdir } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { PluginManager } from './plugin-manager.ts'
+import { verifyMaterializedRuntimePackage } from './plugin-package-installer.ts'
 import { manifest, packageBytes, runtimeV3Manifest, runtimeV3Package, webManifest, webPackage } from './fixtures.mjs'
 async function setup(t, options = {}) {
   const root = await mkdtemp(join(tmpdir(), 'webtools-plugin-manager-')); t.after(() => rm(root, { recursive: true, force: true }))
@@ -569,5 +570,225 @@ test('warm-cache listRuntimeFeatureCandidates does not block behind an unrelated
 
   releaseSlowRead()
   await blockedForeground
+  env.manager.close()
+})
+
+test('equal-length tampering of materialized preload or non-preload resource fails INTEGRITY_FAILED', async t => {
+  const env = await setup(t)
+  const htmlOriginal = '<!doctype html><html><body>ok</body></html>'
+  const preloadOriginal = 'module.exports = { ok: true }'
+  const resourceOriginal = '{"mode":"strict"}'
+  const m = runtimeV3Manifest({
+    id: 'org.example.equal-length-tamper',
+    runtime: { kind: 'node', preload: 'runtime/preload.cjs' },
+    compatibility: { platforms: ['win32'], architectures: ['x64'], nodeAbi: process.versions.modules },
+    runtimeFiles: [
+      { path: 'web/index.html', role: 'web', mediaType: 'text/html' },
+      { path: 'runtime/preload.cjs', role: 'node-preload', mediaType: 'text/javascript' },
+      { path: 'assets/config.json', role: 'resource', mediaType: 'application/json' },
+    ],
+  })
+  const pkgBytes = runtimeV3Package(m, [
+    { name: 'web/index.html', data: htmlOriginal },
+    { name: 'runtime/preload.cjs', data: preloadOriginal },
+    { name: 'assets/config.json', data: resourceOriginal },
+  ])
+  await env.manager.install(pkgBytes, env.session)
+  await env.manager.setEnabled(m.id, true, env.session)
+  const summary = (await env.manager.list()).find(item => item.id === m.id)
+  const runtimeDir = join(env.root, 'plugins', 'runtime', m.id, summary.version, summary.hash)
+
+  // 1) 同长度篡改非 preload 的同包 web 资源
+  const htmlTampered = '<!doctype html><html><body>XX</body></html>'
+  assert.equal(Buffer.byteLength(htmlTampered), Buffer.byteLength(htmlOriginal))
+  await writeFile(join(runtimeDir, 'web', 'index.html'), htmlTampered)
+  await assert.rejects(
+    () => env.manager.authorizeWebFeature({ pluginId: m.id, featureId: 'hello' }, env.session, () => Promise.resolve()),
+    error => error.code === 'INTEGRITY_FAILED',
+  )
+
+  // 2) 还原 web 资源后，同长度篡改非 preload 的同包 resource 资源
+  await writeFile(join(runtimeDir, 'web', 'index.html'), htmlOriginal)
+  const resourceTampered = '{"mode":"bypass"}'
+  assert.equal(Buffer.byteLength(resourceTampered), Buffer.byteLength(resourceOriginal))
+  await writeFile(join(runtimeDir, 'assets', 'config.json'), resourceTampered)
+  await assert.rejects(
+    () => env.manager.authorizeWebFeature({ pluginId: m.id, featureId: 'hello' }, env.session, () => Promise.resolve()),
+    error => error.code === 'INTEGRITY_FAILED',
+  )
+
+  // 3) 还原 resource 后，同长度篡改 preload 本身
+  await writeFile(join(runtimeDir, 'assets', 'config.json'), resourceOriginal)
+  const preloadTampered = 'module.exports = { ok: NOPE }'
+  assert.equal(Buffer.byteLength(preloadTampered), Buffer.byteLength(preloadOriginal))
+  await writeFile(join(runtimeDir, 'runtime', 'preload.cjs'), preloadTampered)
+  await assert.rejects(
+    () => env.manager.authorizeWebFeature({ pluginId: m.id, featureId: 'hello' }, env.session, () => Promise.resolve()),
+    error => error.code === 'INTEGRITY_FAILED',
+  )
+
+  // 4) 全部还原后应恢复通过
+  await writeFile(join(runtimeDir, 'runtime', 'preload.cjs'), preloadOriginal)
+  const ticket = await env.manager.authorizeWebFeature({ pluginId: m.id, featureId: 'hello' }, env.session, authority => {
+    authority.revoke()
+    return Promise.resolve()
+  })
+  await ticket.completion
+  env.manager.close()
+})
+
+test('pooled resume skips materialize verify but still enforces .wtplugin hash', async t => {
+  let verifyCalls = 0
+  const spyVerify = async (...args) => {
+    verifyCalls++
+    return verifyMaterializedRuntimePackage(...args)
+  }
+  const env = await setup(t, { verifyMaterializedRuntimePackage: spyVerify })
+  const m = runtimeV3Manifest({
+    id: 'org.example.pooled-skip-materialize',
+    requestedCapabilities: ['clipboard.history.read'],
+    features: [{ id: 'hello', title: 'Hello', commands: ['hello'], acceptedContexts: [{ type: 'none', sources: [] }], requiredCapabilities: ['clipboard.history.read'], entry: { kind: 'web-bundle', document: 'web/index.html' } }],
+    runtime: { kind: 'node', preload: 'runtime/preload.cjs' },
+    compatibility: { platforms: ['win32'], architectures: ['x64'], nodeAbi: process.versions.modules },
+    runtimeFiles: [
+      { path: 'web/index.html', role: 'web', mediaType: 'text/html' },
+      { path: 'runtime/preload.cjs', role: 'node-preload', mediaType: 'text/javascript' },
+    ],
+  })
+  const pkgBytes = runtimeV3Package(m, [
+    { name: 'web/index.html', data: '<!doctype html>' },
+    { name: 'runtime/preload.cjs', data: 'module.exports = {}' },
+  ])
+  await env.manager.install(pkgBytes, env.session)
+  await env.manager.setGrants(m.id, ['clipboard.history.read'], env.session)
+  await env.manager.setEnabled(m.id, true, env.session)
+
+  verifyCalls = 0
+  const coldTicket = await env.manager.authorizeWebFeature({ pluginId: m.id, featureId: 'hello' }, env.session, authority => {
+    authority.revoke()
+    return Promise.resolve()
+  })
+  await coldTicket.completion
+  assert.equal(verifyCalls, 1)
+
+  verifyCalls = 0
+  let archiveReads = 0
+  const origRead = env.manager.fs.read.bind(env.manager.fs)
+  env.manager.fs.read = async (logical, ...rest) => {
+    if (logical.startsWith(`packages/${m.id}/`)) archiveReads++
+    return origRead(logical, ...rest)
+  }
+
+  let resumedValid = false
+  const warmTicket = await env.manager.authorizeWebFeature({ pluginId: m.id, featureId: 'hello' }, env.session, authority => {
+    resumedValid = authority.isCurrent()
+    authority.revoke()
+    return Promise.resolve()
+  }, { reuseVerifiedRuntime: true })
+  await warmTicket.completion
+
+  assert.equal(resumedValid, true)
+  assert.equal(verifyCalls, 0, 'pooled resume should skip verifyMaterializedRuntimePackage')
+  assert.equal(archiveReads, 1, 'pooled resume must still read .wtplugin from disk for SHA-256 verification')
+
+  // 即使命中暖池跳过 materialize，权限撤销后仍必须拒绝授权
+  await env.manager.setGrants(m.id, [], env.session)
+  await assert.rejects(
+    () => env.manager.authorizeWebFeature({ pluginId: m.id, featureId: 'hello' }, env.session, () => Promise.resolve(), { reuseVerifiedRuntime: true }),
+    error => error.code === 'PERMISSION_DENIED',
+  )
+  env.manager.close()
+})
+
+test('pooled resume rejects when .wtplugin hash changes', async t => {
+  const env = await setup(t)
+  const m = runtimeV3Manifest({
+    id: 'org.example.pooled-hash-change',
+    runtime: { kind: 'node', preload: 'runtime/preload.cjs' },
+    compatibility: { platforms: ['win32'], architectures: ['x64'], nodeAbi: process.versions.modules },
+    runtimeFiles: [
+      { path: 'web/index.html', role: 'web', mediaType: 'text/html' },
+      { path: 'runtime/preload.cjs', role: 'node-preload', mediaType: 'text/javascript' },
+    ],
+  })
+  const pkgBytes = runtimeV3Package(m, [
+    { name: 'web/index.html', data: '<!doctype html>' },
+    { name: 'runtime/preload.cjs', data: 'module.exports = {}' },
+  ])
+  await env.manager.install(pkgBytes, env.session)
+  await env.manager.setEnabled(m.id, true, env.session)
+  const summary = (await env.manager.list()).find(item => item.id === m.id)
+
+  const coldTicket = await env.manager.authorizeWebFeature({ pluginId: m.id, featureId: 'hello' }, env.session, authority => {
+    authority.revoke()
+    return Promise.resolve()
+  })
+  await coldTicket.completion
+
+  const replacementBytes = runtimeV3Package({ ...m, name: 'Replaced Package' }, [
+    { name: 'web/index.html', data: '<!doctype html>' },
+    { name: 'runtime/preload.cjs', data: 'module.exports = {}' },
+  ])
+  await writeFile(join(env.root, 'plugins', 'packages', m.id, summary.version, `${summary.hash}.wtplugin`), replacementBytes)
+
+  await assert.rejects(
+    () => env.manager.authorizeWebFeature(
+      { pluginId: m.id, featureId: 'hello' },
+      env.session,
+      () => Promise.resolve(),
+      { reuseVerifiedRuntime: true },
+    ),
+    error => error.code === 'INTEGRITY_FAILED',
+  )
+  env.manager.close()
+})
+
+test('pooled resume falls back to full verify when runtime directory is missing', async t => {
+  let verifyCalls = 0
+  const spyVerify = async (...args) => {
+    verifyCalls++
+    return verifyMaterializedRuntimePackage(...args)
+  }
+  const env = await setup(t, { verifyMaterializedRuntimePackage: spyVerify })
+  const m = runtimeV3Manifest({
+    id: 'org.example.pooled-missing-runtime-dir',
+    runtime: { kind: 'node', preload: 'runtime/preload.cjs' },
+    compatibility: { platforms: ['win32'], architectures: ['x64'], nodeAbi: process.versions.modules },
+    runtimeFiles: [
+      { path: 'web/index.html', role: 'web', mediaType: 'text/html' },
+      { path: 'runtime/preload.cjs', role: 'node-preload', mediaType: 'text/javascript' },
+    ],
+  })
+  const pkgBytes = runtimeV3Package(m, [
+    { name: 'web/index.html', data: '<!doctype html>' },
+    { name: 'runtime/preload.cjs', data: 'module.exports = {}' },
+  ])
+  await env.manager.install(pkgBytes, env.session)
+  await env.manager.setEnabled(m.id, true, env.session)
+  const summary = (await env.manager.list()).find(item => item.id === m.id)
+
+  verifyCalls = 0
+  const coldTicket = await env.manager.authorizeWebFeature({ pluginId: m.id, featureId: 'hello' }, env.session, authority => {
+    authority.revoke()
+    return Promise.resolve()
+  })
+  await coldTicket.completion
+  assert.equal(verifyCalls, 1)
+
+  const runtimeDir = join(env.root, 'plugins', 'runtime', m.id, summary.version, summary.hash)
+  await rm(runtimeDir, { recursive: true, force: true })
+
+  verifyCalls = 0
+  let rebuiltPreloadHash = ''
+  const warmTicket = await env.manager.authorizeWebFeature({ pluginId: m.id, featureId: 'hello' }, env.session, async authority => {
+    const resolved = await env.manager.resolveNodeRuntimePaths(authority)
+    rebuiltPreloadHash = resolved.preloadHash
+    authority.revoke()
+  }, { reuseVerifiedRuntime: true })
+  await warmTicket.completion
+
+  assert.equal(verifyCalls, 1, 'missing runtime directory should fall back to full materialize and verify')
+  assert.ok(rebuiltPreloadHash.length === 64)
+  assert.equal(await readFile(join(runtimeDir, 'runtime', 'preload.cjs'), 'utf8'), 'module.exports = {}')
   env.manager.close()
 })

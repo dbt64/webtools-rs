@@ -90,3 +90,47 @@ test('IdleQuitController skips quit if state turns busy right before timer callb
   callback?.()
   assert.equal(quits, 0)
 })
+
+test('IdleQuitController honors Schema A: grace=0 quits immediately on close while grace=180s stays idle during 45s warm pool TTL then waits 180s', () => {
+  // 口径 1：grace = 0 时不入池，hasSurfaces 归零后立即退出
+  let graceZeroSurfaces = 1
+  let graceZeroQuits = 0
+  const zeroController = new IdleQuitController({
+    gracePeriodMs: parseIdleGraceMs(undefined),
+    canQuit: () => graceZeroSurfaces === 0,
+    onQuit: () => { graceZeroQuits++ },
+  })
+  zeroController.evaluate()
+  assert.equal(graceZeroQuits, 0)
+  graceZeroSurfaces = 0
+  zeroController.evaluate()
+  assert.equal(graceZeroQuits, 1)
+
+  // 口径 2：grace = 180s 时 45s 暖池期因 hasSurfaces 为 true 不启动倒计时，到期毁窗后才计满 180s
+  let hasWarmPoolSurface = true
+  let timer = null
+  let grace180Quits = 0
+  const rustDefaultController = new IdleQuitController({
+    gracePeriodMs: parseIdleGraceMs('180000'),
+    canQuit: () => !hasWarmPoolSurface,
+    onQuit: () => { grace180Quits++ },
+    setTimer: (cb, delayMs) => {
+      timer = { cb, delayMs, cleared: false }
+      return timer
+    },
+    clearTimer: handle => { if (handle) handle.cleared = true },
+  })
+
+  // 45s 暖池内：hasSurfaces 为 true，不调度宽限定时器，不退出
+  rustDefaultController.evaluate()
+  assert.equal(timer, null)
+  assert.equal(grace180Quits, 0)
+
+  // 45s TTL 到期毁窗后：hasSurfaces 释放为 false，此时才进入 180s 倒计时
+  hasWarmPoolSurface = false
+  rustDefaultController.evaluate()
+  assert.equal(timer?.delayMs, 180_000)
+  assert.equal(grace180Quits, 0)
+  timer.cb()
+  assert.equal(grace180Quits, 1)
+})

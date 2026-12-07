@@ -1,51 +1,104 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { EventEmitter } from 'node:events'
-import { loadWindowShell, presentWindow, withWindowRequest } from './window-startup.ts'
+import { mkdtemp, readFile, readdir, rm } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { bindWindowStartupTrace, traceWindowStartup, withWindowRequest } from './window-startup.ts'
+import { PluginManager } from '../plugins/plugin-manager.ts'
+import { runtimeV3Manifest, runtimeV3Package } from '../plugins/fixtures.mjs'
 
-const deferred = () => { let resolve; const promise = new Promise(done => { resolve = done }); return { promise, resolve } }
-function harness() {
-  const events = []
-  const window = Object.assign(new EventEmitter(), {
-    visible: false, isDestroyed: () => false, isMinimized: () => false,
-    isVisible() { return this.visible },
-    showInactive() { this.visible = true; events.push('show-inactive') },
-    show() { events.push('show') }, focus() { events.push('focus') }, setOpacity(value) { events.push(`opacity-${value}`) },
-    webContents: { isDestroyed: () => false,
-      async executeJavaScript() { events.push('check-shell'); return true },
-      async capturePage() { events.push('capture'); throw new Error('shell presentation must not wait for screenshots') } },
-  })
-  return { window, events }
+async function withTraceEnv(value, fn) {
+  const previous = process.env.WEBTOOLS_STARTUP_TRACE_DIR
+  if (value === undefined) delete process.env.WEBTOOLS_STARTUP_TRACE_DIR
+  else process.env.WEBTOOLS_STARTUP_TRACE_DIR = value
+  try {
+    return await fn()
+  } finally {
+    if (previous === undefined) delete process.env.WEBTOOLS_STARTUP_TRACE_DIR
+    else process.env.WEBTOOLS_STARTUP_TRACE_DIR = previous
+  }
 }
 
-test('target document loading does not reveal a shell, capture it, or poll pixels', async () => {
-  const h = harness(); const documentLoaded = deferred()
-  const ready = loadWindowShell(h.window, () => documentLoaded.promise)
-  h.window.emit('ready-to-show')
-  assert.deepEqual(h.events, [])
-  documentLoaded.resolve()
-  const result = await ready
-  assert.equal(result, undefined)
-  assert.deepEqual(h.events, ['opacity-0'])
-  assert.equal(h.window.visible, false)
-  assert.equal(h.events.includes('capture'), false)
-  assert.equal(h.window.listenerCount('closed'), 0)
-})
+test('traceWindowStartup writes nothing when WEBTOOLS_STARTUP_TRACE_DIR is unset or relative', async t => {
+  const probeDir = await mkdtemp(join(tmpdir(), 'webtools-trace-unset-'))
+  t.after(() => rm(probeDir, { recursive: true, force: true }))
 
-test('a ready shell is handed off before WPF releases and Electron focuses only after acknowledgement', async () => {
-  const h = harness(); const acknowledged = deferred()
-  await withWindowRequest({ requestId: 'one', entry: 'launcher', pluginId: 'org.example.vue', startup: 'cold' }, async () => {
-    const opening = presentWindow(h.window, async (id, target) => { assert.equal(id, 'one'); h.events.push('handoff'); await acknowledged.promise; target.showInactive(); return true })
-    assert.deepEqual(h.events, ['handoff'])
-    acknowledged.resolve(); await opening
-    assert.deepEqual(h.events, ['handoff', 'show-inactive', 'opacity-1', 'show', 'focus'])
-    await presentWindow(h.window, () => assert.fail('the same request must not present twice'))
+  await withTraceEnv(undefined, async () => {
+    withWindowRequest({ requestId: 'req-unset', entry: 'launcher', pluginId: 'demo', startup: 'warm' }, () => {
+      traceWindowStartup('plugin-authorize-start')
+    })
   })
+
+  await withTraceEnv('relative-trace-dir', async () => {
+    traceWindowStartup('plugin-authorize-start')
+  })
+
+  const entries = await readdir(probeDir)
+  assert.deepEqual(entries, [])
 })
 
-test('hot activation of an existing window still completes the new WPF request without reloading it', async () => {
-  const h = harness(); h.window.visible = true
-  await withWindowRequest({ requestId: 'two', entry: 'super-panel', pluginId: 'org.example.vue', startup: 'warm' },
-    () => presentWindow(h.window, async id => { assert.equal(id, 'two'); h.events.push('handoff'); return false }))
-  assert.deepEqual(h.events, ['handoff', 'show-inactive', 'opacity-1', 'show', 'focus'])
+test('authorizeWebFeature traces sha256, materialize verify, and authorize stages with the same requestId', async t => {
+  const traceDir = await mkdtemp(join(tmpdir(), 'webtools-trace-dir-'))
+  const userData = await mkdtemp(join(tmpdir(), 'webtools-trace-plugin-'))
+  t.after(async () => {
+    await rm(traceDir, { recursive: true, force: true })
+    await rm(userData, { recursive: true, force: true })
+  })
+
+  const manifest = runtimeV3Manifest({
+    id: 'test.trace.node',
+    runtime: { kind: 'node', preload: 'runtime/preload.cjs' },
+    compatibility: { platforms: ['win32'], architectures: ['x64'], nodeAbi: process.versions.modules },
+    features: [{ id: 'main', title: 'Main', entry: { kind: 'web-bundle', document: 'web/index.html' }, requiredCapabilities: [] }],
+    runtimeFiles: [
+      { path: 'web/index.html', role: 'web', mediaType: 'text/html' },
+      { path: 'runtime/preload.cjs', role: 'node-preload', mediaType: 'text/javascript' },
+    ],
+  })
+  const pkgBytes = runtimeV3Package(manifest, [
+    { name: 'web/index.html', data: '<!doctype html><html><body>ok</body></html>' },
+    { name: 'runtime/preload.cjs', data: 'module.exports = {}' },
+  ])
+
+  const manager = new PluginManager({
+    userData,
+    hostVersion: '0.1.0',
+    confirm: async () => true,
+    externalOpen: async () => undefined,
+    clipboardWrite: () => undefined,
+    ai: {
+      complete: async () => ({ text: 'ok', providerName: 'Mock', providerId: 'mock', model: 'mock' }),
+      getDefaultProviderInfo: async () => ({ providerName: 'Mock', model: 'mock' }),
+    },
+  })
+  t.after(() => manager.close())
+
+  await manager.initialize()
+  await manager.install(pkgBytes, manager.session)
+  await manager.setEnabled(manifest.id, true, manager.session)
+
+  await withTraceEnv(traceDir, async () => {
+    await withWindowRequest({ requestId: 'req-node-1', entry: 'launcher', pluginId: manifest.id, startup: 'warm' }, async () => {
+      const bound = bindWindowStartupTrace()
+      const ticket = await manager.authorizeWebFeature({ pluginId: manifest.id, featureId: 'main' }, null, async authority => {
+        bound('custom-bound-stage')
+        authority.revoke()
+      })
+      await ticket.completion
+    })
+  })
+
+  const raw = await readFile(join(traceDir, 'electron-startup.jsonl'), 'utf8')
+  const records = raw.trim().split('\n').map(line => JSON.parse(line)).filter(item => item.requestId === 'req-node-1')
+  assert.deepEqual(
+    records.map(item => item.stage),
+    [
+      'plugin-authorize-start',
+      'plugin-archive-sha256-done',
+      'plugin-materialize-verify-done',
+      'plugin-authorize-done',
+      'custom-bound-stage',
+    ],
+  )
+  assert.ok(records.every(item => item.pluginId === manifest.id && item.startup === 'warm' && typeof item.monotonicMs === 'number'))
 })

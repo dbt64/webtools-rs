@@ -859,10 +859,10 @@ app.whenReady().then(async () => {
       ? pluginDevelopment?.resolveNodeRuntimePaths(authority) ?? Promise.reject(new Error('Development session unavailable'))
       : pluginManager ? pluginManager.resolveNodeRuntimePaths(authority) : Promise.reject(new Error('Plugin Manager is unavailable')),
     runtimeDiagnostics, pluginTheme ?? undefined, (window, input) => pluginWindows?.handleInput(window, input) ?? false,
-    (window, point) => pluginWindows?.handlePluginMouseDown(window, point), bindWindowStartupTrace(),
+    (window, point) => pluginWindows?.handlePluginMouseDown(window, point), traceWindowStartup,
     (window, action) => pluginWindows?.applySearchUi(window, action),
     (window, id, request) => pluginWindows ? pluginWindows.dispatchPluginWindow(window, id, request) : Promise.reject(new Error('Window manager unavailable')),
-    { subscribe: subscribeClipboardHistory, unsubscribe: unsubscribeClipboardHistory })
+    { subscribe: subscribeClipboardHistory, unsubscribe: unsubscribeClipboardHistory }, bindWindowStartupTrace)
   executeScheduledPluginTask = async payload => {
     if (!payload || typeof payload !== 'object' || Array.isArray(payload)) throw new Error('Invalid scheduled execution')
     const task = payload as Record<string, unknown>
@@ -905,12 +905,21 @@ app.whenReady().then(async () => {
   webPluginRuntime = createFeatureRuntime(() => managerWindow)
   pluginWindows = new PluginWindowManager({ createRuntime: createFeatureRuntime, theme: pluginTheme,
     defaultIcon: brandResourcePath('app.ico'), chromePreload: join(__dirname, '../preload/plugin-window-chrome.js'), onSurfacesChanged: maybeQuitIdleElectronHost,
+    warmPoolTtlMs: Math.min(45_000, idleGraceMs),
     hasPendingHostDialogs: window => pluginRuntimeSession.hasPendingHostDialogs(window), returnToLauncher: returnToNativeLauncher, focusLauncher: refocusNativeLauncher,
     prepareLauncherFocus: prepareNativeLauncherFocus,
     presentWindow: presentPluginWindow, startupStage: traceWindowStartup,
-    loadChrome: window => loadWindowShell(window, () => isDevelopment && process.env.ELECTRON_RENDERER_URL
-      ? window.loadURL(`${process.env.ELECTRON_RENDERER_URL}/plugin-window.html`).then(() => undefined)
-      : window.loadFile(join(__dirname, '../renderer/plugin-window.html')).then(() => undefined)),
+    captureStartupContext: () => {
+      const context = currentWindowRequest()
+      return action => context ? withWindowRequest(context, action) : action()
+    },
+    loadChrome: window => {
+      const currentTheme = pluginTheme?.current
+      const themeQuery = currentTheme ? { initialTheme: currentTheme.scheme, initialPalette: currentTheme.palette } : undefined
+      return loadWindowShell(window, () => isDevelopment && process.env.ELECTRON_RENDERER_URL
+        ? window.loadURL(`${process.env.ELECTRON_RENDERER_URL}/plugin-window.html${themeQuery ? `?${new URLSearchParams(themeQuery).toString()}` : ''}`).then(() => undefined)
+        : window.loadFile(join(__dirname, '../renderer/plugin-window.html'), themeQuery ? { query: themeQuery } : undefined).then(() => undefined))
+    },
     loadMenuOverlay: view => isDevelopment && process.env.ELECTRON_RENDERER_URL
       ? view.webContents.loadURL(`${process.env.ELECTRON_RENDERER_URL}/plugin-window-menu.html`).then(() => undefined)
       : view.webContents.loadFile(join(__dirname, '../renderer/plugin-window-menu.html')).then(() => undefined),
@@ -948,10 +957,33 @@ app.whenReady().then(async () => {
     }, diagnostics: runtimeDiagnostics, onOwnershipChanged: maybeQuitIdleElectronHost,
     onCleanupFailed: () => { console.error('[plugins] Command cleanup failed; exiting this Electron Host.'); app.quit() },
   })
-  featureActivation = new FeatureActivationService((ref, dispatch) => {
+  featureActivation = new FeatureActivationService(async (ref, dispatch) => {
     const manager = pluginManager
-    if (!manager) return Promise.reject(new NativeManagerRequestError('FEATURE_UNAVAILABLE', 'Plugin manager unavailable'))
-    return manager.authorizeWebFeature(ref, null, dispatch)
+    if (!manager) throw new NativeManagerRequestError('FEATURE_UNAVAILABLE', 'Plugin manager unavailable')
+    const pooled = pluginWindows?.warmPoolCandidate(ref)
+    if (!pooled) return manager.authorizeWebFeature(ref, null, dispatch)
+    let fellBack = false
+    const ticket = await manager.authorizeWebFeature(ref, null, async (authority, isSourceCurrent) => {
+      // 授权队列等待 .wtplugin SHA-256 期间若暖池恰好被 TTL 回收、驱逐或版本变更，禁止拿着跳过 materialize 的 authority 进入冷重建。
+      if (pluginWindows?.warmPoolCandidate(ref)?.packageHash !== authority.snapshot.packageHash) {
+        fellBack = true
+        authority.revoke()
+        return
+      }
+      await dispatch(authority, isSourceCurrent)
+    }, { reuseVerifiedRuntime: true })
+    if (fellBack) {
+      await ticket.completion.catch(() => undefined)
+      return manager.authorizeWebFeature(ref, null, dispatch)
+    }
+    return {
+      completion: ticket.completion.then(async () => {
+        if (fellBack) {
+          const fallbackTicket = await manager.authorizeWebFeature(ref, null, dispatch)
+          await fallbackTicket.completion
+        }
+      }),
+    }
   }, new FeaturePresentationRouter(pluginWindows, pluginCommands), delta => { activationInFlight += delta; maybeQuitIdleElectronHost() })
   webPluginRuntime.subscribe(status => {
     if (pluginRuntimeAcceptanceRequested) console.log(`[plugin-runtime-acceptance] state=${status.state} generation=${status.generation} feature=${status.featureId ?? ''}`)

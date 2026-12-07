@@ -18,8 +18,26 @@ const removeStateListener = window.pluginWindowChrome.onState(applyState)
 let lastFocusToken = 0
 let lastSearchRevision = 0
 let lastSearchValueToken = -1
+let lastAppliedThemeCss = ''
 let selectedResultIndex = 0
 let composing = false
+
+/** 在收到首次 chrome 状态 IPC 前，先从窗口 URL query 同步预置初始主题与调色板，消除首帧白/暗闪。 */
+function applyInitialThemePreset(): void {
+  const params = new URLSearchParams(window.location.search)
+  const scheme = params.get('initialTheme')
+  const palette = params.get('initialPalette')
+  if (scheme === 'light' || scheme === 'dark') {
+    document.documentElement.dataset.theme = scheme
+    document.documentElement.style.colorScheme = scheme
+    root.dataset.theme = scheme
+  }
+  if (palette === 'minimal' || palette === 'fluenzy') {
+    document.documentElement.dataset.palette = palette
+  }
+}
+
+applyInitialThemePreset()
 
 function applyState(state: PluginWindowChromeState): void {
   title.textContent = state.title
@@ -36,13 +54,21 @@ function applyState(state: PluginWindowChromeState): void {
   root.dataset.loading = String(state.loading)
   root.dataset.pinned = String(state.alwaysOnTop)
   root.dataset.maximized = String(state.maximized)
-  root.dataset.theme = /--webtools-color-scheme:\s*dark/.test(state.themeCss) ? 'dark' : 'light'
+  const scheme = /--webtools-color-scheme:\s*dark/.test(state.themeCss) ? 'dark' : 'light'
+  const paletteMatch = state.themeCss.match(/--webtools-palette:\s*(minimal|fluenzy)/)
+  root.dataset.theme = scheme
+  document.documentElement.dataset.theme = scheme
+  document.documentElement.style.colorScheme = scheme
+  if (paletteMatch) document.documentElement.dataset.palette = paletteMatch[1]
   const menuTrigger = document.querySelector<HTMLButtonElement>('.menu-trigger')!
   menuTrigger.querySelector<SVGElement>('.menu-icon-attached')?.toggleAttribute('hidden', state.mode === 'detached')
   menuTrigger.querySelector<SVGElement>('.menu-icon-detached')?.toggleAttribute('hidden', state.mode !== 'detached')
-  let style = document.querySelector<HTMLStyleElement>('#plugin-window-theme')
-  if (!style) { style = document.createElement('style'); style.id = 'plugin-window-theme'; document.head.append(style) }
-  style.textContent = state.themeCss
+  if (state.themeCss !== lastAppliedThemeCss) {
+    let style = document.querySelector<HTMLStyleElement>('#plugin-window-theme')
+    if (!style) { style = document.createElement('style'); style.id = 'plugin-window-theme'; document.head.append(style) }
+    style.textContent = state.themeCss
+    lastAppliedThemeCss = state.themeCss
+  }
   document.querySelectorAll<HTMLElement>('.detached-only').forEach(element => { element.hidden = state.mode !== 'detached' })
   document.querySelector<HTMLElement>('.attached-close')!.hidden = state.mode === 'detached'
   const pinButton = document.querySelector<HTMLButtonElement>('.pin-button')!

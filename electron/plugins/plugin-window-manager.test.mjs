@@ -15,9 +15,14 @@ import { DEFAULT_HOST_HEIGHT, DEFAULT_HOST_WIDTH } from '../services/host-window
 const source = stripTypeScriptTypes((await readFile(new URL('./plugin-window-manager.ts', import.meta.url), 'utf8'))
   .replace(/^import .*\r?\n/gm, '').replace('export class PluginWindowManager', 'class PluginWindowManager'), { mode: 'transform' })
 
-function focusHarness({ deferRuntimeOpen = false, shellSetsOpacity = false } = {}) {
+function focusHarness({ deferRuntimeOpen = false, shellSetsOpacity = false, warmPoolTtlMs = 0 } = {}) {
   const windows = []
+  const runtimes = []
   const handoffOrder = []
+  const stages = []
+  const poolTimers = new Map()
+  let nextPoolTimerId = 1
+  let surfacesChangedCalls = 0
   let returned = 0
   let returnApproval = Promise.resolve(true)
   let pendingDialogs = false
@@ -60,18 +65,27 @@ function focusHarness({ deferRuntimeOpen = false, shellSetsOpacity = false } = {
     PLUGIN_WINDOW_CHROME_CHANNELS: { state: 'state' },
     isWebFeatureAuthority: () => true,
     screen: { getCursorScreenPoint: () => ({}), getDisplayNearestPoint: () => ({ workArea: { x: 0, y: 0, width: 1440, height: 900 } }) }, Date, console, process, setImmediate })
-  const owner = new Windows({ theme: { current: { backgroundColor: '#fff' }, subscribe: () => () => {} }, defaultIcon: 'app.ico', onSurfacesChanged() {},
+  const owner = new Windows({ theme: { current: { backgroundColor: '#fff' }, subscribe: () => () => {} }, defaultIcon: 'app.ico',
+    onSurfacesChanged() { surfacesChangedCalls++ },
+    warmPoolTtlMs,
+    setPoolTimer(fn) { const id = nextPoolTimerId++; poolTimers.set(id, fn); return id },
+    clearPoolTimer(id) { poolTimers.delete(id) },
+    startupStage(stage) { stages.push(stage) },
     loadChrome: async window => { if (shellSetsOpacity) window.setOpacity(0) },
     hasPendingHostDialogs: () => pendingDialogs, returnToLauncher: () => { returned++; handoffOrder.push('launcher-shown'); return returnApproval },
     prepareLauncherFocus: async () => { handoffOrder.push('foreground-permission-granted') },
     focusLauncher: async () => { handoffOrder.push('launcher-focused') }, createRuntime: () => {
       const listeners = new Set()
       const failOpen = failNextOpen; failNextOpen = false
-      return { status: { state: 'ABSENT' }, closes: 0, subscribe(fn) { listeners.add(fn); return () => listeners.delete(fn) },
-        async openAuthority(_authority, _context, options) {
+      const rt = { status: { state: 'ABSENT' }, closes: 0, suspendCalls: 0, resumeCalls: 0, lastAuthority: null, lastPackageHash: null, lastFeatureId: null,
+        subscribe(fn) { listeners.add(fn); return () => listeners.delete(fn) },
+        async openAuthority(authority, _context, options) {
           runtimeOpenOptions.push(options)
           if (failOpen) throw new Error('Activation failed')
           runtimeOpenStarted = true
+          this.lastAuthority = authority
+          this.lastPackageHash = authority.snapshot.packageHash
+          this.lastFeatureId = authority.featureId
           if (deferRuntimeOpen) {
             this.status = { state: 'LOADING' }; for (const fn of listeners) fn(this.status)
             await new Promise(resolve => { finishRuntimeOpen = resolve })
@@ -79,15 +93,49 @@ function focusHarness({ deferRuntimeOpen = false, shellSetsOpacity = false } = {
           this.status = { state: 'READY' }; for (const fn of listeners) fn(this.status)
           return this.status
         },
-        async close() { this.closes++; await Promise.resolve(); this.status = { state: 'CLOSED' }; for (const fn of listeners) fn(this.status) },
+        suspendToPool() {
+          if (this.status.state !== 'READY') return false
+          this.suspendCalls++
+          this.status = { state: 'POOLED' }
+          this.lastAuthority?.revoke?.()
+          this.lastAuthority = null
+          for (const fn of listeners) fn(this.status)
+          return true
+        },
+        canResumeFromPool(authority) {
+          return this.status.state === 'POOLED'
+            && authority.isCurrent()
+            && this.lastPackageHash === authority.snapshot.packageHash
+            && this.lastFeatureId === authority.featureId
+        },
+        resumeFromPool(authority, context, activeWindow) {
+          this.resumeCalls++
+          this.lastAuthority = authority
+          this.status = { state: 'READY' }
+          for (const fn of listeners) fn(this.status)
+          lifecycle.push(['resume', context, activeWindow])
+        },
+        async close() { this.closes++; await Promise.resolve(); this.lastAuthority?.revoke?.(); this.lastAuthority = null; this.status = { state: 'CLOSED' }; for (const fn of listeners) fn(this.status) },
         setBounds(bounds) { runtimeBounds.push(bounds) }, setVisible(visible) { runtimeVisibility.push(visible) },
         focus() {}, authorityForWindow() { return { isCurrent: () => true, snapshot: { inventory: [{ canonicalPath: 'web/child.html', mimeType: 'text/html' }] } } }, publishWindowClosed() {}, publishWindowMessage() {}, updateContext(value, activeWindow) { lifecycle.push(['context', value, activeWindow]) }, notifyEnter() { lifecycle.push(['enter']) }, notifyVisibility(value) { lifecycle.push([value ? 'show' : 'hide']) } }
+      runtimes.push(rt)
+      return rt
     } })
-  const open = (blurBehavior = 'temporary-hide', sessionId, featureId = 'home', context) => owner.open({ snapshot: {
-    packageHash: 'hash', manifest: { manifestVersion: 3, id: 'org.example.focus', name: 'Focus', features: [{ id: featureId, title: featureId, presentation: { type: 'window', blurBehavior } }] } },
-    featureId, ...(sessionId ? { development: { sessionId } } : {}), isCurrent: () => true, revoke() {} }, context)
+  const makeAuthority = ({ blurBehavior = 'temporary-hide', sessionId, featureId = 'home', pluginId = 'org.example.focus', packageHash = 'hash' } = {}) => {
+    let revoked = false
+    return {
+      snapshot: { packageHash, manifest: { manifestVersion: 3, id: pluginId, name: 'Focus', features: [{ id: featureId, title: featureId, presentation: { type: 'window', blurBehavior } }] } },
+      featureId, ...(sessionId ? { development: { sessionId } } : {}),
+      isCurrent: () => !revoked,
+      revoke() { revoked = true },
+    }
+  }
+  const open = (blurBehavior = 'temporary-hide', sessionId, featureId = 'home', context) => owner.open(makeAuthority({ blurBehavior, sessionId, featureId }), context)
   const createManager = () => { const window = new Window({}); owner.registerManagerWindow(window, async () => window.destroy()); window.show(); window.focus(); return window }
-  return { owner, windows, open, createManager, lifecycle, runtimeOpenOptions, finishRuntimeOpen() { finishRuntimeOpen?.() }, runtimeBounds, runtimeVisibility, handoffOrder,
+  return { owner, windows, runtimes, open, makeAuthority, createManager, lifecycle, runtimeOpenOptions, finishRuntimeOpen() { finishRuntimeOpen?.() }, runtimeBounds, runtimeVisibility, handoffOrder, stages,
+    get surfacesChangedCalls() { return surfacesChangedCalls },
+    get activePoolTimerCount() { return poolTimers.size },
+    triggerPoolExpiry() { for (const [id, fn] of [...poolTimers.entries()]) { poolTimers.delete(id); fn() } },
     get runtimeOpenStarted() { return runtimeOpenStarted }, failNextOpen() { failNextOpen = true },
     setReturn(value) { returnApproval = value }, setDialogs(value) { pendingDialogs = value }, get returned() { return returned } }
 }
@@ -726,4 +774,89 @@ test('returnWindowToLauncher routes through PluginWindowManager exitToBackground
   assert.equal(mainWin.isVisible(), false)
   assert.ok(h.handoffOrder.includes('launcher-shown'))
   await h.owner.closeAll()
+})
+
+test('warm pool keeps single hidden zero-authority window across Esc, counts toward hasSurfaces, and resumes without rebuilding', async () => {
+  const h = focusHarness({ warmPoolTtlMs: 45_000 })
+  const auth1 = h.makeAuthority({ pluginId: 'org.example.clipboard', packageHash: 'v1-hash' })
+  await h.owner.open(auth1, { kind: 'text', text: 'first' })
+  const win1 = h.windows[0]
+  assert.equal(h.stages.filter(s => s === 'browser-window-created').length, 1)
+  assert.equal(h.stages.filter(s => s === 'plugin-chrome-ready').length, 1)
+
+  // Esc 返回 Launcher：进入暖池，隐藏不销毁，吊销旧 authority，仍计入 hasSurfaces
+  assert.equal(h.owner.handleEscape(win1), true)
+  await new Promise(resolve => setImmediate(resolve))
+  assert.equal(win1.isDestroyed(), false)
+  assert.equal(win1.isVisible(), false)
+  assert.equal(auth1.isCurrent(), false)
+  assert.equal(h.runtimes[0].suspendCalls, 1)
+  assert.equal(h.runtimes[0].status.state, 'POOLED')
+  assert.equal(h.owner.hasSurfaces, true)
+  assert.equal(h.activePoolTimerCount, 1)
+  assert.ok(h.handoffOrder.includes('launcher-focused'))
+
+  // 再次打开同一插件与同哈希版本：命中暖池秒恢复，不新建 BrowserWindow 或重调 openAuthority
+  const auth2 = h.makeAuthority({ pluginId: 'org.example.clipboard', packageHash: 'v1-hash' })
+  h.stages.length = 0
+  await h.owner.open(auth2, { kind: 'text', text: 'second' })
+  assert.equal(h.windows.length, 1)
+  assert.equal(h.runtimeOpenOptions.length, 1)
+  assert.equal(h.stages.filter(s => s === 'browser-window-created').length, 0)
+  assert.equal(h.stages.filter(s => s === 'plugin-chrome-ready').length, 0)
+  assert.equal(h.runtimes[0].resumeCalls, 1)
+  assert.equal(h.runtimes[0].status.state, 'READY')
+  assert.equal(auth2.isCurrent(), true)
+  assert.equal(h.activePoolTimerCount, 0)
+  assert.equal(win1.isVisible(), true)
+
+  // 再次 Esc 入池后等到 TTL 到期：销毁窗口并释放 hasSurfaces
+  assert.equal(h.owner.handleEscape(win1), true)
+  await new Promise(resolve => setImmediate(resolve))
+  assert.equal(h.activePoolTimerCount, 1)
+  h.triggerPoolExpiry()
+  await new Promise(resolve => setImmediate(resolve))
+  assert.equal(win1.isDestroyed(), true)
+  assert.equal(h.runtimes[0].closes, 1)
+  assert.equal(h.owner.hasSurfaces, false)
+})
+
+test('warm pool enforces single-slot eviction, packageHash upgrade eviction, closePlugin preemption, and grace=0 bypass', async () => {
+  // 1) grace=0（warmPoolTtlMs=0）下关窗即毁不入池
+  const zero = focusHarness({ warmPoolTtlMs: 0 })
+  await zero.owner.open(zero.makeAuthority({ pluginId: 'org.example.zero' }))
+  assert.equal(zero.owner.handleEscape(zero.windows[0]), true)
+  await new Promise(resolve => setImmediate(resolve))
+  assert.equal(zero.windows[0].isDestroyed(), true)
+  assert.equal(zero.owner.hasSurfaces, false)
+
+  // 2) 单槽容量驱逐 + 升级淘汰 + closePlugin 抢占
+  const h = focusHarness({ warmPoolTtlMs: 45_000 })
+  await h.owner.open(h.makeAuthority({ pluginId: 'org.example.a', packageHash: 'a-v1' }))
+  assert.equal(h.owner.handleEscape(h.windows[0]), true)
+  await new Promise(resolve => setImmediate(resolve))
+  assert.equal(h.windows[0].isDestroyed(), false)
+
+  // 打开 B 并关闭入池：先驱逐销毁 A，池内仅留 B
+  await h.owner.open(h.makeAuthority({ pluginId: 'org.example.b', packageHash: 'b-v1' }))
+  assert.equal(h.owner.handleEscape(h.windows[1]), true)
+  await new Promise(resolve => setImmediate(resolve))
+  assert.equal(h.windows[0].isDestroyed(), true)
+  assert.equal(h.windows[1].isDestroyed(), false)
+  assert.equal(h.activePoolTimerCount, 1)
+
+  // B 若版本哈希变更后再打开：先销毁旧暖池窗口再冷建
+  await h.owner.open(h.makeAuthority({ pluginId: 'org.example.b', packageHash: 'b-v2' }))
+  await new Promise(resolve => setImmediate(resolve))
+  assert.equal(h.windows[1].isDestroyed(), true)
+  assert.equal(h.windows.length, 3)
+
+  // 重新入池后由 closePlugin（禁用/卸载）抢占清空
+  assert.equal(h.owner.handleEscape(h.windows[2]), true)
+  await new Promise(resolve => setImmediate(resolve))
+  assert.equal(h.owner.hasSurfaces, true)
+  await h.owner.closePlugin('org.example.b')
+  assert.equal(h.windows[2].isDestroyed(), true)
+  assert.equal(h.activePoolTimerCount, 0)
+  assert.equal(h.owner.hasSurfaces, false)
 })

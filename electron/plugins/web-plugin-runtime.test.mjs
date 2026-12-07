@@ -113,7 +113,9 @@ function harness(preloadHello = true, autoFinish = true, runtimeOptions = undefi
   class View {
     webContents = new Contents()
     visible = true
+    backgroundColor = undefined
     constructor(options) { this.options = options; views.push(this) }
+    setBackgroundColor(color) { this.backgroundColor = color }
     setBounds() {}
     setVisible(visible) { this.visible = visible }
   }
@@ -232,6 +234,7 @@ test('theme is installed before READY and live replacement keeps one current roo
   const states = []; env.runtime.subscribe(status => states.push(status.state))
   const opening = env.runtime.open(await runtimeSnapshot(), 'hello')
   await waitUntil(() => env.views[0]?.webContents.cssRequests.length > 0)
+  assert.equal(env.views[0].backgroundColor, '#ffffff')
   assert.equal(env.runtime.status.state, 'LOADING')
   assert.equal(states.includes('READY'), false)
   first.resolve('initial')
@@ -240,6 +243,7 @@ test('theme is installed before READY and live replacement keeps one current roo
   const contents = env.views[0].webContents
   source.change('dark')
   await waitUntil(() => [...contents.styles.values()].some(css => css.includes('--webtools-color-scheme: dark')))
+  assert.equal(env.views[0].backgroundColor, '#171717')
   assert.equal(contents.styles.size, 1)
   await env.runtime.close()
   const requests = contents.cssRequests.length
@@ -883,4 +887,135 @@ test('performCloseRuntime aborts in-flight ai.stream HTTP signal immediately on 
   // 关闭窗口触发 performCloseRuntime，必须在途立即 abort
   await h.runtime.close()
   assert.equal(streamSignal.aborted, true)
+})
+
+test('Zero-Authority warm pool revokes all capabilities during hide, aborts automation, and seamlessly resumes with new authority', async t => {
+  const { PluginManager } = await import('./plugin-manager.ts')
+  const { encodeMessage } = await import('webtools-plugin-sdk/internal/web/protocol.mjs')
+  const { mkdtemp, rm } = await import('node:fs/promises'); const { tmpdir } = await import('node:os')
+  const root = await mkdtemp(join(tmpdir(), 'webtools-zero-auth-pool-')); t.after(() => rm(root, { recursive: true, force: true }))
+  const manager = new PluginManager({ userData: root, hostVersion: '0.1.0', confirm: async () => true, externalOpen: async () => {}, clipboardWrite: () => {} })
+  await manager.initialize(); t.after(() => manager.close())
+  const capabilities = ['plugin.window.manage', 'system.notification', 'system.path.open', 'clipboard.history.read', 'plugin.tasks', 'system.browser.automation', 'plugin.storage.read', 'plugin.storage.write']
+  const manifest = runtimeV3Manifest({ requestedCapabilities: capabilities, features: [{ ...runtimeV3Manifest().features[0], requiredCapabilities: capabilities }] })
+  await manager.install(runtimeV3Package(manifest), manager.session)
+  await manager.setEnabled(manifest.id, true, manager.session)
+
+  const subscribed = []
+  const unsubscribed = []
+  let activeClipboardListener = null
+  let automationSignal = null
+  let notifyCount = 0
+  const clipboardSubscription = {
+    async subscribe(gen, listener) { subscribed.push(gen); activeClipboardListener = listener },
+    async unsubscribe(gen) { unsubscribed.push(gen); activeClipboardListener = null },
+  }
+  const h = harness(true, true, undefined, () => ({
+    store: manager.store,
+    effects: {
+      confirm: async () => true,
+      hasForegroundGesture: () => true,
+      clipboardWrite() {},
+      notify: async () => { notifyCount++ },
+      showInFolder: async () => {},
+      browserOpen: (_pluginId, _url, signal) => {
+        automationSignal = signal
+        return new Promise((_, reject) => {
+          signal.addEventListener('abort', () => reject(new Error('Automation aborted')), { once: true })
+        })
+      },
+      browserStep: async () => ({ ok: true }),
+    },
+  }), undefined, 'normal', undefined, undefined, clipboardSubscription)
+  t.after(() => h.runtime.close())
+
+  let firstAuthority = null
+  const ticket1 = await manager.authorizeWebFeature({ pluginId: manifest.id, featureId: 'hello' }, null, async a => {
+    firstAuthority = a
+    await h.runtime.openAuthority(a)
+  })
+  await ticket1.completion
+  h.window.visible = true
+  h.runtime.notifyEnter()
+  h.runtime.notifyVisibility(true)
+
+  const view = h.views[0]
+  view.getBounds = () => ({ x: 0, y: 0, width: 360, height: 585 })
+  const contents = view.webContents
+  const sendReq = (requestId, method, payload = null) => {
+    h.ipcMain.emit(PLUGIN_BRIDGE_CLIENT_ROUTE, { sender: contents, senderFrame: contents.mainFrame },
+      encodeMessage({ type: 'request', protocolMajor: 1, requestId, method, payload }, 'client'))
+  }
+  const responseFor = requestId => contents.sent.find(item => item.message.type === 'response' && item.message.requestId === requestId)?.message
+
+  sendReq('1', 'clipboard.subscribe')
+  sendReq('2', 'lifecycle.subscribe')
+  contents.emit('before-mouse-event', {}, { type: 'mouseDown', x: 10, y: 10 })
+  sendReq('3', 'system.browserOpen', { url: 'https://example.com' })
+  await waitUntil(() => Boolean(responseFor('1')) && Boolean(responseFor('2')) && Boolean(automationSignal))
+  assert.equal(responseFor('1').ok, true)
+  assert.equal(responseFor('2').ok, true)
+  assert.equal(subscribed.length, 1)
+  assert.equal(automationSignal.aborted, false)
+
+  // 入暖池：触发 hide，吊销旧 authority，退订剪贴板并中止自动化 signal
+  assert.equal(h.runtime.suspendToPool(), true)
+  assert.equal(h.runtime.status.state, 'POOLED')
+  assert.equal(firstAuthority.isCurrent(), false)
+  assert.equal(automationSignal.aborted, true)
+  await waitUntil(() => unsubscribed.length === 1)
+  const lifecycleEvents = () => contents.sent.map(item => item.message).filter(msg => msg.event === 'lifecycle.changed')
+  assert.equal(lifecycleEvents().at(-1)?.payload.phase, 'hide')
+
+  // 池中隐藏期：即使推送剪贴板也不下发给插件；5 类无手势高危与普通能力全返回 STALE_RUNTIME
+  activeClipboardListener?.({ seq: 98, kind: 'text', capturedAt: 1700000000998, text: 'should-not-deliver' })
+  assert.equal(contents.sent.some(item => item.message.event === 'clipboard.changed'), false)
+
+  const blockedMethods = [
+    ['10', 'window.create', { title: 'x' }],
+    ['11', 'system.notify', { title: 'hi', body: 'hidden' }],
+    ['12', 'files.showInFolder', { path: 'C:\\Windows\\win.ini' }],
+    ['13', 'clipboard.history', { limit: 10 }],
+    ['14', 'clipboard.subscribe', null],
+    ['15', 'tasks.subscribe', null],
+    ['16', 'system.browserStep', { id: 'session-1', action: 'text', selector: 'body' }],
+    ['17', 'storage.get', { key: 'k' }],
+    ['18', 'storage.set', { key: 'k', value: 'v' }],
+    ['19', 'lifecycle.subscribe', null],
+    ['20', 'subInput.show', { placeholder: 'search' }],
+  ]
+  for (const [id, method, payload] of blockedMethods) sendReq(id, method, payload)
+  await waitUntil(() => blockedMethods.every(([id]) => Boolean(responseFor(id))))
+  for (const [id, method] of blockedMethods) {
+    const resp = responseFor(id)
+    assert.equal(resp.ok, false, `${method} should be rejected in warm pool`)
+    assert.equal(resp.error.code, 'STALE_RUNTIME', `${method} should return STALE_RUNTIME`)
+  }
+  assert.equal(notifyCount, 0)
+
+  // 以新 authority 唤醒同一视图，验证复用同一 generation、恢复能力并自动重订剪贴板
+  let secondAuthority = null
+  const ticket2 = await manager.authorizeWebFeature({ pluginId: manifest.id, featureId: 'hello' }, null, async a => {
+    secondAuthority = a
+    assert.equal(h.runtime.canResumeFromPool(a), true)
+    h.runtime.resumeFromPool(a)
+  })
+  await ticket2.completion
+  assert.equal(h.runtime.status.state, 'READY')
+  assert.equal(h.views.length, 1)
+  assert.equal(secondAuthority.isCurrent(), true)
+  await waitUntil(() => subscribed.length === 2)
+  activeClipboardListener?.({ seq: 99, kind: 'text', capturedAt: 1700000000999, text: 'live-after-resume' })
+  assert.equal(contents.sent.filter(item => item.message.event === 'clipboard.changed').length, 1)
+
+  sendReq('30', 'system.notify', { title: 'resumed', body: 'ok' })
+  sendReq('31', 'storage.set', { key: 'k', value: 'resumed-val' })
+  for (let i = 0; i < 100 && !(responseFor('30') && responseFor('31')); i++) {
+    await new Promise(resolve => setTimeout(resolve, 10))
+  }
+  assert.ok(responseFor('30'), 'system.notify response received')
+  assert.ok(responseFor('31'), 'storage.set response received')
+  assert.equal(responseFor('30').ok, true, JSON.stringify(responseFor('30')))
+  assert.equal(responseFor('31').ok, true, JSON.stringify(responseFor('31')))
+  assert.equal(notifyCount, 1)
 })
