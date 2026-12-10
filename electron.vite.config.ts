@@ -7,8 +7,8 @@ export default defineConfig({
     plugins: [externalizeDepsPlugin()],
     build: { rollupOptions: {
       input: { index: resolve(__dirname, 'electron/bootstrap.ts'), 'plugin-command': resolve(__dirname, 'electron/plugins/plugin-command-entry.ts') },
-      // 保持所有主进程 chunk 与 index.js 同级（out/main/），避免 __dirname 相对 ../preload 与 ../renderer 偏移一层。
-      output: { chunkFileNames: '[name]-[hash].js' },
+      // 保持所有主进程 chunk 平铺在 out/main/（避免 __dirname 偏移），并使用稳定文件名避免 v8-compile-cache 跨发版失效与碎文件堆积。
+      output: { chunkFileNames: '[name].js' },
     } },
   },
   preload: {

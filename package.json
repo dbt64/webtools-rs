@@ -22,17 +22,14 @@
     "package:win:release": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/build-installer.ps1 -Compression solid -WithPortableZip"
   },
   "dependencies": {
-    "@lucide/vue": "^1.48.0",
-    "@modelcontextprotocol/sdk": "1.32.2",
     "ajv": "8.20.0",
     "ffmpeg-static": "5.3.0",
-    "pinyin-pro": "^3.29.4",
     "smol-toml": "1.4.2",
-    "vue": "^3.5.43",
     "webtools-plugin-sdk": "file:../webtools-plugin/declarative-v1",
     "yauzl": "3.4.0"
   },
   "devDependencies": {
+    "@lucide/vue": "^1.48.0",
     "@types/node": "^24.5.2",
     "@types/yauzl": "3.4.0",
     "@vitejs/plugin-vue": "^6.0.2",
@@ -41,6 +38,7 @@
     "electron-vite": "^5.0.0",
     "typescript": "^5.9.2",
     "vite": "^7.1.7",
+    "vue": "^3.5.43",
     "vue-tsc": "^3.3.11"
   },
   "build": {

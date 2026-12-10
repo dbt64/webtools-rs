@@ -51,6 +51,11 @@ test('deferPackageValidation skips reading .wtplugin during initialize and hydra
   assert.deepEqual(readPaths, ['registry.json'], '快速初始化只允许读取 registry.json，不得读取 .wtplugin')
   assert.equal(authorityNotifications, 0, '延后阶段尚未校验前不应提前广播权威变更')
 
+  const fastList = await lazy.list({ hydrate: false })
+  assert.equal(fastList.length, 1, '非水合快速列表应直接返回已登记插件摘要')
+  assert.equal(fastList[0].id, m.id)
+  assert.deepEqual(readPaths, ['registry.json'], 'list({ hydrate: false }) 不得触发 .wtplugin 读盘')
+
   await lazy.ensureHydrated()
   assert.ok(readPaths.some(item => item.endsWith('.wtplugin')), 'hydrate 后应完整校验并加载插件包')
   assert.equal(authorityNotifications, 1)

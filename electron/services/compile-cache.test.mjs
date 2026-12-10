@@ -5,10 +5,13 @@ import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { enableHostCompileCache, resolveCompileCacheDir } from './compile-cache.ts'
 
-test('electron.vite.config keeps main chunks flat in out/main so __dirname stays aligned with ../preload and ../renderer', () => {
+test('electron.vite.config keeps main chunks flat in out/main with stable filenames so __dirname stays aligned and compile cache stays reusable', () => {
   const repoRoot = join(dirname(fileURLToPath(import.meta.url)), '..', '..')
   const viteConfig = readFileSync(join(repoRoot, 'electron.vite.config.ts'), 'utf8')
-  assert.match(viteConfig, /chunkFileNames:\s*'\[name\]-\[hash\]\.js'/)
+  const match = viteConfig.match(/chunkFileNames:\s*'([^']+)'/)
+  assert.ok(match, 'electron.vite.config.ts must explicitly declare main chunkFileNames')
+  assert.equal(match[1].includes('/'), false, 'main chunkFileNames must stay flat in out/main/ without subdirectories')
+  assert.equal(match[1], '[name].js', 'main chunkFileNames should stay stable across builds to avoid stale compile-cache fragmentation')
 })
 
 test('resolveCompileCacheDir builds versioned path for packaged and dev runs while skipping isolated tests', () => {

@@ -411,6 +411,7 @@ struct NativeApp {
     selected_web_engine: RefCell<Option<String>>,
     last_preview_text: RefCell<String>,
     clipboard_capsule: RefCell<Option<crate::clipboard::ClipboardPayload>>,
+    prefetch_cancelled: Arc<AtomicBool>,
     quitting: Cell<bool>,
 }
 impl NativeApp {
@@ -1320,6 +1321,7 @@ impl NativeApp {
     }
     /// 按需获取会话所有权并确保 Electron 监管运行时已启动。
     fn prewarm_manager_if_needed(&self) {
+        self.prefetch_cancelled.store(true, Ordering::Relaxed);
         self.begin_manager_session();
         self.ensure_manager();
     }
@@ -1793,6 +1795,9 @@ impl NativeApp {
         self.state.borrow_mut().cancel_pending();
     }
     fn ensure_manager(&self) {
+        self.ensure_manager_with_hint(None);
+    }
+    fn ensure_manager_with_hint(&self, initial_surface_hint: Option<&'static str>) {
         let finished = self
             .runtime
             .borrow()
@@ -1830,11 +1835,13 @@ impl NativeApp {
         let manager_profile=if args.iter().any(|arg|arg=="--phase4g-manager-test") {
             webtools_ipc::mcp_store::mcp_profile_path(&mcp_root)
         } else { mcp_root.clone() };
-        let runtime = HostRuntime::start_with_grace(
+        let runtime = HostRuntime::start_with_options(
             exe,
             args,
             Duration::from_secs(self.config.idle_trim_seconds.unwrap_or(30)),
             self.config.manager_grace_period(),
+            initial_surface_hint,
+            self.prefetch_cancelled.clone(),
             events,
             self.ownership.clone(),
             self.launcher_state.clone(),
@@ -1867,6 +1874,7 @@ impl NativeApp {
             None
         };
         let command = command.with_request_ownership(temporary_session.clone());
+        self.prefetch_cancelled.store(true, Ordering::Relaxed);
         self.ensure_manager();
         if let Some(runtime) = self.runtime.borrow().as_ref() {
             match runtime.handle().send(command) {
@@ -1923,7 +1931,9 @@ impl NativeApp {
                 Surface::Hidden => {}
             }
         }
-        self.ensure_manager();
+        self.prefetch_cancelled.store(true, Ordering::Relaxed);
+        let surface_hint = crate::host_runtime::initial_surface_hint_for_command(&command);
+        self.ensure_manager_with_hint(surface_hint);
         let sent = self
             .runtime
             .borrow()
@@ -2951,6 +2961,7 @@ pub fn run(panel_first: bool) -> Result<(), Box<dyn std::error::Error>> {
             let _ = catalog_events.send(AppEvent::AppCatalogReady);
         });
     });
+    let prefetch_cancelled = Arc::new(AtomicBool::new(false));
     let app = Rc::new(NativeApp {
         launcher,
         state: RefCell::default(),
@@ -2991,6 +3002,7 @@ pub fn run(panel_first: bool) -> Result<(), Box<dyn std::error::Error>> {
         selected_web_engine: RefCell::new(None),
         last_preview_text: RefCell::new(String::new()),
         clipboard_capsule: RefCell::new(None),
+        prefetch_cancelled: prefetch_cancelled.clone(),
         quitting: Cell::new(false),
     });
     let catalog_events = events.clone();
@@ -3051,7 +3063,6 @@ pub fn run(panel_first: bool) -> Result<(), Box<dyn std::error::Error>> {
     } else if !std::env::args().any(|arg| arg == "--startup") {
         app.show_launcher();
     }
-    let prefetch_cancelled = Arc::new(AtomicBool::new(false));
     let prefetch_handle = if !cfg!(test) && app.config.prefetch_manager_cache() {
         app.config.manager_exe().and_then(|exe| {
             crate::prefetch::schedule(

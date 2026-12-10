@@ -52,7 +52,7 @@ export class PluginCatalog {
   isSession(session: string): boolean { return !this.closed && session === this.currentSession }
   private assertSession(session: string): void { if (!this.isSession(session)) fail('SESSION_EXPIRED') }
   private assertCore(core: CatalogCore, session: string): void { if (this.getCore() !== core || !core.isSession(session)) fail('SESSION_EXPIRED') }
-  async list(session: string): Promise<CatalogSnapshot> {
+  async list(session: string, options?: { hydrate?: boolean }): Promise<CatalogSnapshot> {
     this.assertSession(session)
     const revision = ++this.revision
     let packageEntries: Array<DeclarativeEntryDTO | WebEntryDTO> = []
@@ -60,7 +60,7 @@ export class PluginCatalog {
     let declarativeAvailability: CatalogSnapshot['declarativeAvailability'] = { status: 'available' }
     if (!core) declarativeAvailability = { status: 'unavailable', errorCode: 'OPERATION_FAILED' }
     else {
-      try { packageEntries = (await core.list()).map(project) }
+      try { packageEntries = (await core.list(options)).map(project) }
       catch (error) { declarativeAvailability = { status: 'unavailable', errorCode: safePluginError(error).code } }
       this.assertCore(core, coreSession!)
     }

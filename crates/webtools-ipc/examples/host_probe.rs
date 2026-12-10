@@ -28,6 +28,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         trace_dir: None,
         temp_dir: Some(temp_root),
         idle_grace_ms: None,
+        initial_surface_hint: None,
     })?;
     println!("spawned pid={} after {:?}", host.pid(), started.elapsed());
 

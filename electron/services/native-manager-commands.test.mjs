@@ -1,7 +1,13 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
+import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { parseNativeManagerCommand, resolveClipboardHistoryImagePath } from './native-manager-commands.ts'
+import {
+  parseNativeManagerCommand,
+  readSafeClipboardHistoryImageBytes,
+  resolveClipboardHistoryImagePath,
+} from './native-manager-commands.ts'
 import { ElectronHostOwnership } from './electron-host-ownership.ts'
 
 test('page, plugin and Translation commands execute under their owned intent rather than the pipe envelope ID', async () => {
@@ -83,16 +89,42 @@ test('resolveClipboardHistoryImagePath aligns isolated/dev/prod directories and 
     resolveClipboardHistoryImagePath({ fileName: '0000000007.png', imagesDir: isolatedImagesDir }, fallback),
     join(isolatedImagesDir, '0000000007.png'),
   )
+  assert.equal(
+    resolveClipboardHistoryImagePath({ fileName: '0000000007.thumb.png', imagesDir: isolatedImagesDir }, fallback),
+    join(isolatedImagesDir, '0000000007.thumb.png'),
+  )
   for (const bad of [
     null,
     { fileName: '../secret.png', imagesDir: isolatedImagesDir },
+    { fileName: '../0000000007.thumb.png', imagesDir: isolatedImagesDir },
+    { fileName: '.thumb.png', imagesDir: isolatedImagesDir },
+    { fileName: '0000000007.thumb.thumb.png', imagesDir: isolatedImagesDir },
     { fileName: 'abc.png', imagesDir: isolatedImagesDir },
+    { fileName: 'abc.thumb.png', imagesDir: isolatedImagesDir },
     { fileName: '0000000001.png', imagesDir: 'relative\\clipboard-history\\images' },
     { fileName: '0000000001.png', imagesDir: 'D:\\tmp\\..\\clipboard-history\\images' },
     { fileName: '0000000001.png', imagesDir: 'C:\\Windows\\System32' },
     { fileName: '0000000001.png', imagesDir: 'D:\\tmp\\clipboard-history\\images\n' },
   ]) {
     assert.equal(resolveClipboardHistoryImagePath(bad, fallback), null)
+  }
+})
+
+test('readSafeClipboardHistoryImageBytes accepts pre-generated .thumb.png and rejects invalid magic', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'wt-clip-thumb-'))
+  try {
+    const imagesDir = join(root, 'clipboard-history', 'images')
+    mkdirSync(imagesDir, { recursive: true })
+    const validPng = Buffer.from([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x01])
+    writeFileSync(join(imagesDir, '0000000009.thumb.png'), validPng)
+    writeFileSync(join(imagesDir, '0000000010.thumb.png'), Buffer.from('not-a-png'))
+
+    const ok = await readSafeClipboardHistoryImageBytes({ fileName: '0000000009.thumb.png', imagesDir }, root)
+    assert.deepEqual(ok, validPng)
+    const bad = await readSafeClipboardHistoryImageBytes({ fileName: '0000000010.thumb.png', imagesDir }, root)
+    assert.equal(bad, null)
+  } finally {
+    rmSync(root, { recursive: true, force: true })
   }
 })
 

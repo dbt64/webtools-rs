@@ -15,7 +15,7 @@ import { DEFAULT_HOST_HEIGHT, DEFAULT_HOST_WIDTH } from '../services/host-window
 const source = stripTypeScriptTypes((await readFile(new URL('./plugin-window-manager.ts', import.meta.url), 'utf8'))
   .replace(/^import .*\r?\n/gm, '').replace('export class PluginWindowManager', 'class PluginWindowManager'), { mode: 'transform' })
 
-function focusHarness({ deferRuntimeOpen = false, shellSetsOpacity = false, warmPoolTtlMs = 0 } = {}) {
+function focusHarness({ deferRuntimeOpen = false, shellSetsOpacity = false, warmPoolTtlMs = 0, presentWindow, onPrepareShow } = {}) {
   const windows = []
   const runtimes = []
   const handoffOrder = []
@@ -68,6 +68,7 @@ function focusHarness({ deferRuntimeOpen = false, shellSetsOpacity = false, warm
   const owner = new Windows({ theme: { current: { backgroundColor: '#fff' }, subscribe: () => () => {} }, defaultIcon: 'app.ico',
     onSurfacesChanged() { surfacesChangedCalls++ },
     warmPoolTtlMs,
+    ...(presentWindow ? { presentWindow } : {}),
     setPoolTimer(fn) { const id = nextPoolTimerId++; poolTimers.set(id, fn); return id },
     clearPoolTimer(id) { poolTimers.delete(id) },
     startupStage(stage) { stages.push(stage) },
@@ -116,6 +117,10 @@ function focusHarness({ deferRuntimeOpen = false, shellSetsOpacity = false, warm
           lifecycle.push(['resume', context, activeWindow])
         },
         async close() { this.closes++; await Promise.resolve(); this.lastAuthority?.revoke?.(); this.lastAuthority = null; this.status = { state: 'CLOSED' }; for (const fn of listeners) fn(this.status) },
+        async prepareForShow(timeoutMs, opts) {
+          if (typeof onPrepareShow === 'function') return onPrepareShow(this, timeoutMs, opts)
+          return 'skipped'
+        },
         setBounds(bounds) { runtimeBounds.push(bounds) }, setVisible(visible) { runtimeVisibility.push(visible) },
         focus() {}, authorityForWindow() { return { isCurrent: () => true, snapshot: { inventory: [{ canonicalPath: 'web/child.html', mimeType: 'text/html' }] } } }, publishWindowClosed() {}, publishWindowMessage() {}, updateContext(value, activeWindow) { lifecycle.push(['context', value, activeWindow]) }, notifyEnter() { lifecycle.push(['enter']) }, notifyVisibility(value) { lifecycle.push([value ? 'show' : 'hide']) } }
       runtimes.push(rt)
@@ -539,7 +544,7 @@ test('Plugin Window follows theme without replacing the window, altering geometr
       subscribe(listener) { listeners.add(listener); return () => listeners.delete(listener) },
       async openAuthority(authority) { this.authority = authority; this.status = { state: 'READY' }; for (const listener of listeners) listener(this.status) },
       async close() { this.authority?.revoke(); await Promise.resolve(); this.status = { state: 'CLOSED' }; for (const listener of listeners) listener(this.status) },
-      setBounds() {}, setVisible() {}, focus() {}, updateContext() {}, notifyEnter() {}, notifyVisibility() {},
+      setBounds() {}, setVisible() {}, focus() {}, updateContext() {}, notifyEnter() {}, notifyVisibility() {}, async prepareForShow() { return 'skipped' },
     }
   } })
   const open = async () => { const dispatch = await manager.authorizeWebFeature({ pluginId: runtimeV3Manifest().id, featureId: 'hello' }, manager.session, authority => owner.open(authority)); await dispatch.completion }
@@ -859,4 +864,116 @@ test('warm pool enforces single-slot eviction, packageHash upgrade eviction, clo
   assert.equal(h.windows[2].isDestroyed(), true)
   assert.equal(h.activePoolTimerCount, 0)
   assert.equal(h.owner.hasSurfaces, false)
+})
+
+test('PluginWindowManager awaits prepareForShow before presenting warm-pooled, temporary-hidden, and cold-started windows, and aborts presentation if preempted', async () => {
+  const order = []
+  const prepareCalls = []
+  let gate = null
+  const h = focusHarness({
+    warmPoolTtlMs: 20_000,
+    presentWindow: async win => { order.push(['present', win.id]); win.show() },
+    onPrepareShow: async (_runtime, timeoutMs, opts) => {
+      prepareCalls.push({ timeoutMs, opts })
+      order.push(['prepare-start'])
+      if (gate) await gate
+      order.push(['prepare-done'])
+      return 'completed'
+    },
+  })
+
+  // 1) 冷启动：prepareForShow 必须在 setVisible(true) 之前完成，且传入冷启专用预算与订阅等待窗口
+  const auth1 = h.makeAuthority({ pluginId: 'org.example.clip', packageHash: 'h1', blurBehavior: 'temporary-hide' })
+  let releaseCold
+  gate = new Promise(resolve => { releaseCold = resolve })
+  const coldOpen = h.owner.open(auth1)
+  await new Promise(resolve => setTimeout(resolve, 10))
+  assert.ok(order.some(item => item[0] === 'prepare-start'))
+  assert.equal(prepareCalls[0]?.timeoutMs, 260)
+  assert.equal(prepareCalls[0]?.opts?.waitForSubscribeMs, 120)
+  assert.equal(h.runtimeVisibility.includes(true), false, 'cold start must not reveal child view before prepareForShow settles')
+  releaseCold()
+  await coldOpen
+  assert.equal(h.runtimeVisibility.includes(true), true)
+  gate = null
+
+  // 2) temporary-hide 隐藏后再次唤起：prepareForShow 必须在 presentWindow 之前完成
+  const win = h.windows[0]
+  win.hide()
+  order.length = 0
+  let releaseTemp
+  gate = new Promise(resolve => { releaseTemp = resolve })
+  const tempReopen = h.owner.open(h.makeAuthority({ pluginId: 'org.example.clip', packageHash: 'h1' }))
+  await new Promise(resolve => setTimeout(resolve, 10))
+  assert.deepEqual(order, [['prepare-start']])
+  releaseTemp()
+  await tempReopen
+  assert.deepEqual(order.slice(0, 3), [['prepare-start'], ['prepare-done'], ['present', win.id]])
+  gate = null
+
+  // 3) 暖池唤醒：prepareForShow 必须在 presentWindow 之前完成并记录诊断 stage
+  assert.equal(h.owner.handleEscape(win), true)
+  await new Promise(resolve => setImmediate(resolve))
+  assert.equal(win.isVisible(), false)
+  order.length = 0
+  h.stages.length = 0
+  let releaseWarm
+  gate = new Promise(resolve => { releaseWarm = resolve })
+  const warmReopen = h.owner.open(h.makeAuthority({ pluginId: 'org.example.clip', packageHash: 'h1' }))
+  await new Promise(resolve => setTimeout(resolve, 10))
+  assert.deepEqual(order, [['prepare-start']])
+  assert.equal(win.isVisible(), false)
+  releaseWarm()
+  await warmReopen
+  assert.deepEqual(order, [['prepare-start'], ['prepare-done'], ['present', win.id]])
+  assert.ok(h.stages.includes('plugin-prepare-show-start'))
+  assert.ok(h.stages.includes('plugin-prepare-show-done'))
+  gate = null
+
+  // 4) 等待暖池 prepareForShow 期间被 closePlugin 抢占：绝不再调用 presentWindow
+  assert.equal(h.owner.handleEscape(win), true)
+  await new Promise(resolve => setImmediate(resolve))
+  order.length = 0
+  let releasePreempt
+  gate = new Promise(resolve => { releasePreempt = resolve })
+  const preemptedOpen = h.owner.open(h.makeAuthority({ pluginId: 'org.example.clip', packageHash: 'h1' }))
+  await new Promise(resolve => setTimeout(resolve, 10))
+  await h.owner.closePlugin('org.example.clip')
+  releasePreempt()
+  await preemptedOpen
+  assert.equal(order.some(item => item[0] === 'present'), false, 'preempted window must not be presented after closePlugin')
+  assert.equal(win.isDestroyed(), true)
+})
+
+test('focusCurrentTemporaryWindowAndWait awaits prepareForShow before revealing a temporary-hidden feature window', async () => {
+  const order = []
+  let gate = null
+  const h = focusHarness({
+    onPrepareShow: async () => {
+      order.push('prepare-start')
+      if (gate) await gate
+      order.push('prepare-done')
+      return 'completed'
+    },
+  })
+  await h.open('temporary-hide')
+  const win = h.windows[0]
+  win.blur(); await settleBlur()
+  assert.equal(win.isVisible(), false)
+
+  order.length = 0
+  const origShow = win.show.bind(win)
+  win.show = () => { order.push('win-show'); origShow() }
+
+  let release
+  gate = new Promise(resolve => { release = resolve })
+  const summoning = h.owner.focusCurrentTemporaryWindowAndWait()
+  await new Promise(resolve => setTimeout(resolve, 10))
+  assert.deepEqual(order, ['prepare-start'])
+  assert.equal(win.isVisible(), false)
+  release()
+  const ok = await summoning
+  assert.equal(ok, true)
+  assert.deepEqual(order, ['prepare-start', 'prepare-done', 'win-show'])
+  await h.owner.closeAll()
 })

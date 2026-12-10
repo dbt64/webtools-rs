@@ -664,6 +664,33 @@ impl HostRuntime {
         launcher_state: Arc<Mutex<webtools_ipc::state::LauncherStateStore>>,
         projection_cache: webtools_ipc::projection_cache::ProjectionCache,
     ) -> Self {
+        Self::start_with_options(
+            exe,
+            args,
+            idle_trim,
+            idle_grace,
+            None,
+            Arc::new(AtomicBool::new(false)),
+            events,
+            ownership,
+            launcher_state,
+            projection_cache,
+        )
+    }
+
+    /// 启动 Manager 监管线程，支持透传空闲宽限期、冷启动首屏提示与后台预读取消句柄。
+    pub fn start_with_options(
+        exe: String,
+        args: Vec<String>,
+        idle_trim: Duration,
+        idle_grace: Duration,
+        initial_surface_hint: Option<&'static str>,
+        prefetch_cancelled: Arc<AtomicBool>,
+        events: Sender<HostEvent>,
+        ownership: webtools_ipc::HostOwnership,
+        launcher_state: Arc<Mutex<webtools_ipc::state::LauncherStateStore>>,
+        projection_cache: webtools_ipc::projection_cache::ProjectionCache,
+    ) -> Self {
         let (tx, rx) = mpsc::channel();
         let cancelled = Arc::new(AtomicBool::new(false));
         let connected = Arc::new(AtomicBool::new(false));
@@ -708,6 +735,8 @@ impl HostRuntime {
                 args,
                 idle_trim,
                 idle_grace,
+                initial_surface_hint,
+                prefetch_cancelled,
                 rx,
                 events,
                 stop,
@@ -810,11 +839,25 @@ fn graceful_shutdown_link(link: &mut Link) {
     link.host.kill();
 }
 
+/// 判定冷启动命令是否适合提示 Electron 边建连边预建隐藏 Manager 窗口。
+pub(crate) fn initial_surface_hint_for_command(command: &HostCommand) -> Option<&'static str> {
+    if matches!(
+        command,
+        HostCommand::OpenPage { section, .. } if *section != "translate"
+    ) {
+        Some("manager")
+    } else {
+        None
+    }
+}
+
 fn supervise(
     exe: String,
     args: Vec<String>,
     idle_trim: Duration,
     idle_grace: Duration,
+    mut initial_surface_hint: Option<&'static str>,
+    prefetch_cancelled: Arc<AtomicBool>,
     rx: Receiver<HostCommand>,
     events: Sender<HostEvent>,
     cancelled: Arc<AtomicBool>,
@@ -868,10 +911,16 @@ fn supervise(
             }
             if !ownership.has_owners() { attempt=0; continue; }
         }
+        let surface_hint = initial_surface_hint
+            .take()
+            .or_else(|| pending.as_ref().and_then(initial_surface_hint_for_command));
+        // 只要真正开始拉起 Electron，就立即中止后台缓存预读线程，避免抢盘。
+        prefetch_cancelled.store(true, Ordering::Relaxed);
         let Some(mut link) = open_link(
             &exe,
             &args,
             idle_grace,
+            surface_hint,
             attempt,
             &cancelled,
             &events,
@@ -1123,6 +1172,7 @@ fn open_link(
     exe: &str,
     args: &[String],
     idle_grace: Duration,
+    initial_surface_hint: Option<&'static str>,
     attempt: u32,
     cancelled: &Arc<AtomicBool>,
     events: &Sender<HostEvent>,
@@ -1158,6 +1208,7 @@ fn open_link(
         trace_dir: None,
         temp_dir: Some(temp_root),
         idle_grace_ms: Some(idle_grace.as_millis() as u64),
+        initial_surface_hint,
     };
     let mut host = webtools_ipc::HostProcess::launch(&options).ok()?;
     let spawned = started.elapsed();
@@ -1202,6 +1253,8 @@ fn open_link(
             limit,
             types,
         } => {
+            // 若用户刚刚 Ctrl+C 尚未度过防抖或正在落盘，查询前按需唤醒并有界等待最多 120ms
+            crate::clipboard::flush_pending_capture(Duration::from_millis(120));
             let page = crate::clipboard_history::query_global_history(
                 since_seq,
                 limit,
@@ -1214,11 +1267,17 @@ fn open_link(
             }))
         }
         webtools_ipc::session::ClipboardHistoryRequest::ResolveImageFile { seq } => {
-            let file_name = crate::clipboard_history::resolve_global_image_file(seq);
+            let resolved = crate::clipboard_history::resolve_global_image_file_with_thumb(seq);
+            let file_name = resolved.as_ref().map(|r| r.file_name.clone());
+            let thumb_file_name = resolved.as_ref().and_then(|r| r.thumb_file_name.clone());
             let images_dir = file_name
                 .as_ref()
                 .map(|_| crate::clipboard_history::images_dir_path().to_string_lossy().into_owned());
-            Ok(serde_json::json!({ "fileName": file_name, "imagesDir": images_dir }))
+            Ok(serde_json::json!({
+                "fileName": file_name,
+                "thumbFileName": thumb_file_name,
+                "imagesDir": images_dir,
+            }))
         }
     }));
     session.set_input_sim_handler(Box::new(|request| match request {
@@ -1622,4 +1681,41 @@ fn run(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod surface_hint_tests {
+    use super::*;
+
+    #[test]
+    fn only_non_translate_open_page_requests_parallel_manager_window() {
+        assert_eq!(
+            initial_surface_hint_for_command(&HostCommand::open_page("favorites")),
+            Some("manager")
+        );
+        assert_eq!(
+            initial_surface_hint_for_command(&HostCommand::open_page("settings")),
+            Some("manager")
+        );
+        assert_eq!(
+            initial_surface_hint_for_command(&HostCommand::open_page("translate")),
+            None
+        );
+        assert_eq!(
+            initial_surface_hint_for_command(&HostCommand::translation("hello".into(), "launcher")),
+            None
+        );
+        assert_eq!(
+            initial_surface_hint_for_command(&HostCommand::invoke_launcher(
+                "dev.webtools.clipboard".into(),
+                "clipboard".into(),
+                None
+            )),
+            None
+        );
+        assert_eq!(
+            initial_surface_hint_for_command(&HostCommand::SyncOwnership),
+            None
+        );
+    }
 }

@@ -431,6 +431,12 @@ export class PluginWindowManager {
       this.clearTemporaryTarget()
       return false
     }
+    if (entry.kind === 'feature' && entry.runtime.status.state === 'READY' && entry.window.isVisible?.() === false) {
+      await entry.runtime.prepareForShow()
+      if (this.currentTemporaryTarget !== entry || !this.isCurrentTemporaryTarget(entry) || entry.window.isDestroyed()) {
+        return false
+      }
+    }
     if (this.focus(entry)) return true
     const window = entry.window
     return await new Promise<boolean>(resolve => {
@@ -925,7 +931,16 @@ export class PluginWindowManager {
           if (activeWindow !== undefined) pooled.lastActiveWindow = activeWindow
           pooled.runtime.resumeFromPool(authority, currentContext(), pooled.lastActiveWindow ?? null)
           pooled.runtime.notifyEnter()
+          traceStage('plugin-prepare-show-start')
+          await pooled.runtime.prepareForShow()
+          traceStage('plugin-prepare-show-done')
+          if (pooled.closing || pooled.window.isDestroyed() || this.windows.get(identity) !== pooled || !authority.isCurrent()) {
+            return
+          }
           if (this.deps.presentWindow) await runInStartupContext(() => this.deps.presentWindow!(pooled!.window))
+          if (pooled.closing || pooled.window.isDestroyed() || this.windows.get(identity) !== pooled || !authority.isCurrent()) {
+            return
+          }
           this.focus(pooled)
           if (pooled.window.isVisible?.() !== false && !pooled.window.isMinimized()) pooled.runtime.notifyVisibility(true)
           if (pooled.window.isFocused()) this.focusFeatureContent(pooled)
@@ -952,6 +967,14 @@ export class PluginWindowManager {
         if (activeWindow !== undefined) entry.lastActiveWindow = activeWindow
         entry.runtime.updateContext(currentContext(), entry.lastActiveWindow ?? null)
         entry.runtime.notifyEnter()
+        if (entry.window.isVisible?.() === false) {
+          traceStage('plugin-prepare-show-start')
+          await entry.runtime.prepareForShow()
+          traceStage('plugin-prepare-show-done')
+          if (entry.closing || entry.window.isDestroyed() || this.windows.get(identity) !== entry || entry.runtime.status.state !== 'READY') {
+            return
+          }
+        }
         if (entry.floatingDirect) {
           if (entry.alwaysOnTop) entry.window.setAlwaysOnTop(true, 'pop-up-menu')
           if (this.deps.presentWindow) await runInStartupContext(() => this.deps.presentWindow!(entry!.window))
@@ -1080,6 +1103,12 @@ export class PluginWindowManager {
         })
     const opening = Promise.all([shellPresentation, runtimeOpening]).then(async () => {
       if (owned.closing || owned.window.isDestroyed()) throw new Error('Feature window closed during activation.')
+      owned.runtime.notifyEnter()
+      traceStage('plugin-prepare-show-start')
+      // 冷启路径给 V8 与插件挂载留足订阅缓冲（一旦插件注册 prepareSubscribe 立即派发不白等），防止误判 skipped 提前露出未对齐旧帧
+      await owned.runtime.prepareForShow(260, { waitForSubscribeMs: 120 })
+      traceStage('plugin-prepare-show-done')
+      if (owned.closing || owned.window.isDestroyed()) throw new Error('Feature window closed during activation.')
       owned.loading = false
       const [width, height] = owned.window.getContentSize()
       const top = owned.frameless ? 0 : TITLEBAR_HEIGHT
@@ -1087,7 +1116,6 @@ export class PluginWindowManager {
       owned.runtime.setVisible(!owned.search.visible)
       owned.restarting = false
       if (!owned.frameless) this.publishChromeState(owned)
-      owned.runtime.notifyEnter()
       if (owned.floatingDirect) {
         if (owned.alwaysOnTop) owned.window.setAlwaysOnTop(true, 'pop-up-menu')
         if (!shellPresented) {

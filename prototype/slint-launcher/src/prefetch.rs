@@ -28,6 +28,10 @@ pub fn collect_targets(manager_exe: Option<&Path>, profile_root: &Path) -> Vec<P
             raw.push(dir.join("resources").join("app.asar"));
             raw.push(dir.join("v8_context_snapshot.bin"));
             raw.push(dir.join("icudtl.dat"));
+            raw.push(dir.join("resources.pak"));
+            raw.push(dir.join("chrome_100_percent.pak"));
+            raw.push(dir.join("chrome_200_percent.pak"));
+            raw.push(dir.join("d3dcompiler_47.dll"));
             raw.push(dir.join("ffmpeg.dll"));
             raw.push(dir.join("libEGL.dll"));
             raw.push(dir.join("libGLESv2.dll"));
@@ -193,9 +197,21 @@ mod tests {
             targets[1],
             PathBuf::from(r"C:\Program Files\WebTools\Manager\resources\app.asar")
         );
+        assert!(targets.contains(&PathBuf::from(
+            r"C:\Program Files\WebTools\Manager\resources.pak"
+        )));
+        assert!(targets.contains(&PathBuf::from(
+            r"C:\Program Files\WebTools\Manager\chrome_100_percent.pak"
+        )));
+        assert!(targets.contains(&PathBuf::from(
+            r"C:\Program Files\WebTools\Manager\chrome_200_percent.pak"
+        )));
+        assert!(targets.contains(&PathBuf::from(
+            r"C:\Program Files\WebTools\Manager\d3dcompiler_47.dll"
+        )));
         assert!(targets.contains(&profile.join("nook-data.json")));
         assert!(targets.contains(&profile.join("plugins").join("registry.json")));
-        assert_eq!(targets.len(), 9);
+        assert_eq!(targets.len(), 13);
     }
 
     #[test]

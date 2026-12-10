@@ -20,6 +20,9 @@ import type { PluginSearchUiAction } from './plugin-window-chrome-contract.ts'
 
 const LOAD_TIMEOUT_MS = 15_000
 const CLEANUP_TIMEOUT_MS = 5_000
+const PREPARE_SHOW_TIMEOUT_MS = 180
+
+export type PrepareShowOutcome = 'completed' | 'skipped' | 'timeout' | 'aborted'
 
 function pluginSearchAction(request: CapabilityRequest): PluginSearchUiAction | null {
   switch (request.method) {
@@ -53,6 +56,14 @@ interface RuntimeInstance {
   readonly generation: number
   readonly view: WebContentsView
   lifecycleSubscribed?: boolean
+  prepareShowSubscribed?: boolean
+  prepareSeq?: number
+  prepareSubscribeWaiters?: Set<() => void>
+  pendingPrepareShow?: {
+    readonly id: string
+    readonly settle: (outcome: PrepareShowOutcome) => void
+    timer?: ReturnType<typeof setTimeout>
+  }
   entryCount?: number
   lifecycleVisible?: boolean
   state: WebRuntimeState
@@ -439,6 +450,23 @@ export class WebPluginRuntime {
           }
           return null
         }
+        if (request.method === 'lifecycle.prepareSubscribe') {
+          if (this.active !== runtime || runtime.state !== 'READY') throw new BridgeWireError('RUNTIME_CLOSED')
+          runtime.prepareShowSubscribed = true
+          if (runtime.prepareSubscribeWaiters?.size) {
+            const waiters = [...runtime.prepareSubscribeWaiters]
+            runtime.prepareSubscribeWaiters.clear()
+            for (const wake of waiters) wake()
+          }
+          return null
+        }
+        if (request.method === 'lifecycle.prepareComplete') {
+          if (this.active !== runtime || runtime.state !== 'READY') throw new BridgeWireError('RUNTIME_CLOSED')
+          if (runtime.pendingPrepareShow && runtime.pendingPrepareShow.id === request.payload.prepareId) {
+            this.settlePendingPrepareShow(runtime, 'completed')
+          }
+          return null
+        }
         const action = pluginSearchAction(request)
         if (action) {
           if (signal.aborted) throw new BridgeWireError('CANCELLED')
@@ -581,11 +609,82 @@ export class WebPluginRuntime {
     runtime.bridge?.publishEvent('context.changed', null)
   }
 
+  /** 在呈窗前向已注册 onPrepareShow 的插件下发有界准备屏障，确保首帧呈现最新状态且永不无限阻塞。 */
+  async prepareForShow(timeoutMs = PREPARE_SHOW_TIMEOUT_MS, options?: { waitForSubscribeMs?: number }): Promise<PrepareShowOutcome> {
+    const runtime = this.active
+    if (!runtime || runtime.state !== 'READY' || !runtime.bridge || runtime.view.webContents.isDestroyed()) {
+      return 'skipped'
+    }
+    const waitSubscribeMs = options?.waitForSubscribeMs ?? 0
+    if (!runtime.prepareShowSubscribed && Number.isFinite(waitSubscribeMs) && waitSubscribeMs > 0) {
+      await new Promise<void>(resolve => {
+        const waiters = runtime.prepareSubscribeWaiters ?? (runtime.prepareSubscribeWaiters = new Set())
+        let done = false
+        const wake = () => {
+          if (done) return
+          done = true
+          clearTimeout(timer)
+          waiters.delete(wake)
+          resolve()
+        }
+        const timer = setTimeout(wake, Math.min(waitSubscribeMs, 100))
+        timer.unref?.()
+        waiters.add(wake)
+      })
+    }
+    if (this.active !== runtime || runtime.state !== 'READY' || !runtime.bridge || runtime.view.webContents.isDestroyed()) {
+      return 'aborted'
+    }
+    if (!runtime.prepareShowSubscribed) return 'skipped'
+    this.settlePendingPrepareShow(runtime, 'aborted')
+    const prepareId = `prepare-${runtime.generation}-${runtime.prepareSeq = (runtime.prepareSeq ?? 0) + 1}`
+    const entryCount = runtime.entryCount && runtime.entryCount >= 1 ? runtime.entryCount : 1
+    return new Promise<PrepareShowOutcome>(resolve => {
+      let settled = false
+      const finish = (outcome: PrepareShowOutcome) => {
+        if (settled) return
+        settled = true
+        resolve(outcome)
+      }
+      const boundedMs = Number.isFinite(timeoutMs) && timeoutMs > 0 ? Math.min(timeoutMs, 2_000) : PREPARE_SHOW_TIMEOUT_MS
+      const timer = setTimeout(() => {
+        if (runtime.pendingPrepareShow?.id === prepareId) {
+          this.settlePendingPrepareShow(runtime, 'timeout')
+        }
+      }, boundedMs)
+      timer.unref?.()
+      runtime.pendingPrepareShow = { id: prepareId, settle: finish, timer }
+      runtime.bridge!.publishEvent('lifecycle.prepareShow', {
+        prepareId,
+        featureId: runtime.featureId,
+        generation: runtime.generation,
+        entryCount,
+      })
+      if (this.active !== runtime || runtime.state !== 'READY') {
+        this.settlePendingPrepareShow(runtime, 'aborted')
+      }
+    })
+  }
+
+  private settlePendingPrepareShow(runtime: RuntimeInstance, outcome: PrepareShowOutcome): void {
+    if (runtime.prepareSubscribeWaiters?.size) {
+      const waiters = [...runtime.prepareSubscribeWaiters]
+      runtime.prepareSubscribeWaiters.clear()
+      for (const wake of waiters) wake()
+    }
+    const pending = runtime.pendingPrepareShow
+    if (!pending) return
+    runtime.pendingPrepareShow = undefined
+    if (pending.timer) clearTimeout(pending.timer)
+    pending.settle(outcome)
+  }
+
   /** 将就绪插件视图挂入限时暖池：通知隐藏态并撤权/退订，确保隐藏期间零权限执行。 */
   suspendToPool(): boolean {
     const runtime = this.active
     if (!runtime || (runtime.state !== 'READY' && runtime.state !== 'POOLED')) return false
     if (runtime.state === 'POOLED') return true
+    this.settlePendingPrepareShow(runtime, 'aborted')
     this.notifyVisibility(false)
     runtime.state = 'POOLED'
     runtime.traceStage = undefined
@@ -945,6 +1044,7 @@ export class WebPluginRuntime {
   private async performCloseRuntime(runtime: RuntimeInstance): Promise<void> {
     if (runtime.state === 'CLOSED') return
     runtime.state = 'CLOSING'
+    this.settlePendingPrepareShow(runtime, 'aborted')
     if (this.active === runtime) this.active = null // Revoke generation and protocol access before touching WebContents.
     runtime.removeThemeListener?.(); runtime.removeThemeListener = undefined
     void this.removeThemeStyles(runtime)

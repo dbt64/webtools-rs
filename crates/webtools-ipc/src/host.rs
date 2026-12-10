@@ -21,6 +21,8 @@ pub struct HostOptions {
     pub temp_dir: Option<PathBuf>,
     /// 透传给 Electron 的空闲宽限期（毫秒）；None 表示不覆盖默认立即退出行为。
     pub idle_grace_ms: Option<u64>,
+    /// 可选首屏提示（仅在明确打开 Manager 页面冷启动时为 `Some("manager")`），允许 Electron 边建连边预建隐藏窗口。
+    pub initial_surface_hint: Option<&'static str>,
 }
 
 pub struct HostProcess {
@@ -78,6 +80,11 @@ impl HostProcess {
             command.env("WEBTOOLS_IDLE_GRACE_MS", grace_ms.to_string());
         } else {
             command.env_remove("WEBTOOLS_IDLE_GRACE_MS");
+        }
+        if let Some(surface_hint) = options.initial_surface_hint {
+            command.env("WEBTOOLS_INITIAL_SURFACE", surface_hint);
+        } else {
+            command.env_remove("WEBTOOLS_INITIAL_SURFACE");
         }
         let child = command.spawn()?;
         let job = JobHandle::create_and_assign(&child)?;
@@ -303,5 +310,6 @@ pub fn isolated_options(exe: impl Into<PathBuf>, temp_root: &Path, run_id: &str)
         trace_dir: Some(trace),
         temp_dir: Some(temp_root.to_path_buf()),
         idle_grace_ms: None,
+        initial_surface_hint: None,
     }
 }

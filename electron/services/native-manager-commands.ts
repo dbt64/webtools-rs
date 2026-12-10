@@ -123,7 +123,7 @@ function parseClipboardHistoryEntry(value: Record<string, unknown>): ClipboardHi
 
 /**
  * 解析并严格校验剪贴板历史托管图片路径：
- * 1. fileName 必须为纯数字 PNG 名（禁止路径分隔符与穿越）；
+ * 1. fileName 必须为纯数字 PNG 或预生成缩略图名（`<digits>.png` 或 `<digits>.thumb.png`，禁止路径分隔符与穿越）；
  * 2. 若 Rust 宿主返回了 imagesDir（用于隔离/开发 profile 与生产目录精准对齐），
  *    仅放行绝对路径、无控制字符、无 `..` 且以 `clipboard-history/images` 结尾的目录；
  * 3. 未返回 imagesDir（旧宿主）时回退至当前 Electron userData 下的 `clipboard-history/images`。
@@ -133,7 +133,7 @@ export function resolveClipboardHistoryImagePath(
   fallbackUserDataDir: string,
 ): string | null {
   if (!meta || typeof meta.fileName !== 'string') return null
-  if (!/^\d{1,20}\.png$/.test(meta.fileName)) return null
+  if (!/^\d{1,20}(?:\.thumb)?\.png$/.test(meta.fileName)) return null
   let imagesDir: string
   if (meta.imagesDir === undefined || meta.imagesDir === null) {
     if (!fallbackUserDataDir || !isAbsolute(fallbackUserDataDir)) return null

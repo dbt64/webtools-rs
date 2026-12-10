@@ -11,6 +11,10 @@ interface Dependencies {
   isManagerMainFrame(context: IpcSenderContext): boolean
   confirmBuiltinStateRecovery(): Promise<boolean>
   onCatalogChanged?(): Promise<void>
+  /** 首窗呈现前允许返回已加载的轻量注册表快照并跳过冗余投影同步，避免阻塞冷启渲染。 */
+  preferFastList?(): boolean
+  /** 并行预建窗口时等待主进程 PluginCatalog 完成初始化的轻量门闩。 */
+  waitUntilReady?(): Promise<void>
 }
 type Handler = (event: IpcSenderContext, ...args: unknown[]) => Promise<IpcResult<unknown>>
 function reference(value: unknown): PluginRef {
@@ -26,6 +30,8 @@ export function createPluginCatalogHandlers(deps: Dependencies): Record<string, 
     try {
       if (!deps.isManagerMainFrame(event)) fail('PERMISSION_DENIED')
       if (args.length !== count) fail('INVALID_INPUT')
+      if (!deps.getCatalog() && deps.waitUntilReady) await deps.waitUntilReady()
+      if (!deps.isManagerMainFrame(event)) fail('PERMISSION_DENIED')
       const catalog = deps.getCatalog(); if (!catalog) fail('OPERATION_FAILED')
       const session = catalog.session
       const data = await action(catalog, session, args)
@@ -36,7 +42,10 @@ export function createPluginCatalogHandlers(deps: Dependencies): Record<string, 
     } catch (error) { return { ok: false, error: safePluginError(error) } }
   }
   return {
-    [IPC_CHANNELS.pluginCatalogList]: guard(0, (catalog, session) => catalog.list(session), true),
+    [IPC_CHANNELS.pluginCatalogList]: async (event, ...args) => {
+      const fast = deps.preferFastList?.() === true
+      return guard(0, (catalog, session) => catalog.list(session, fast ? { hydrate: false } : undefined), !fast)(event, ...args)
+    },
     [IPC_CHANNELS.pluginCatalogOpen]: guard(1, (catalog, session, args) => catalog.open(reference(args[0]), session)),
     [IPC_CHANNELS.pluginCatalogSetEnabled]: guard(2, (catalog, session, args) => {
       if (typeof args[1] !== 'boolean') fail('INVALID_INPUT')

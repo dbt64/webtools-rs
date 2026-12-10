@@ -1,7 +1,6 @@
 import type { McpCallRequest, McpCallReply, McpToolResult } from '../../src/shared/plugin-mcp-contracts.ts'
 import type { PluginManager } from './plugin-manager.ts'
 import type { NodeCommandExecutionAdapter } from './node-command-execution.ts'
-import { compileToolSchema } from './mcp-tool-schema.ts'
 import { safePluginError } from './errors.ts'
 const toolError = (text: string): McpToolResult => ({ isError: true, content: [{ type: 'text', text }] })
 
@@ -36,6 +35,7 @@ export class McpToolExecution {
           if (manifest.manifestVersion !== 3 || signal.aborted || !this.isMcpPluginEnabled(tool.pluginId)) return
           const schema = manifest.features.find(feature => feature.id === tool.featureId)?.mcpTool
           if (!schema) return
+          const { compileToolSchema } = await import('./mcp-tool-schema.ts')
           if (!compileToolSchema(schema.inputSchema)(request.arguments)) { result = toolError('工具参数与 inputSchema 不匹配。'); return }
           const outcome = await this.commands.execute(authority, undefined, { mcpInput: request.arguments, signal })
           if (outcome.status !== 'completed' || !outcome.mcpResult || signal.aborted) return

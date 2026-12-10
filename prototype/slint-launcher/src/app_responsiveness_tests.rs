@@ -73,6 +73,7 @@ fn isolated_app() -> Rc<NativeApp> {
         selected_web_engine: RefCell::new(None),
         last_preview_text: RefCell::new(String::new()),
         clipboard_capsule: RefCell::new(None),
+        prefetch_cancelled: Arc::new(AtomicBool::new(false)),
         quitting: Cell::new(false),
     });
     app.launcher.set_fixture_icons(false);

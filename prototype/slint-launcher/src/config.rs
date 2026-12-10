@@ -57,7 +57,7 @@ pub struct Config {
     /// Idle seconds before the manager working set is trimmed; defaults to 30.
     #[serde(rename = "idleTrimSeconds", default)]
     pub idle_trim_seconds: Option<u64>,
-    /// 空闲宽限期（秒）：所有窗口与会话释放后 Electron 主进程继续保活的时长，默认 180（3 分钟），设为 0 表示立即退出。
+    /// 空闲宽限期（秒）：所有窗口与会话释放后 Electron 主进程继续保活的时长，默认 90（1.5 分钟），设为 0 表示立即退出。
     #[serde(rename = "managerGracePeriodSeconds", default)]
     pub manager_grace_period_seconds: Option<u64>,
     /// 搜索框自动带入剪贴板的有效期（秒），默认 3 秒；设为 0 表示关闭自动带入。
@@ -99,7 +99,7 @@ impl Config {
                 return std::time::Duration::from_secs(seconds);
             }
         }
-        std::time::Duration::from_secs(self.manager_grace_period_seconds.unwrap_or(180))
+        std::time::Duration::from_secs(self.manager_grace_period_seconds.unwrap_or(90))
     }
 
     /// 返回搜索框自动带入剪贴板的有效期；环境变量 `WT_CLIPBOARD_AUTO_PASTE_SECONDS` 优先，默认 3 秒，0 表示关闭。
@@ -187,8 +187,8 @@ mod integration_tests {
     }
 
     #[test]
-    fn manager_grace_period_defaults_to_three_minutes_and_respects_config() {
-        assert_eq!(Config::default().manager_grace_period(), std::time::Duration::from_secs(180));
+    fn manager_grace_period_defaults_to_ninety_seconds_and_respects_config() {
+        assert_eq!(Config::default().manager_grace_period(), std::time::Duration::from_secs(90));
         let zero = Config {
             manager_grace_period_seconds: Some(0),
             ..Default::default()

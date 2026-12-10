@@ -165,6 +165,8 @@ let cancelAIConnectionTests: () => void = () => undefined
 let nativeManagerClient: NativeManagerClient | null = null
 let nativeLauncherState: NativeLauncherState | null = null
 let managerRendererReady = false
+let managerRendererReadyNotifiedToNative = false
+let awaitingInitialNativeManagerIntent = false
 let quitting = false
 let pluginManager: PluginManager | null = null
 let pluginCatalog: PluginCatalog | null = null
@@ -228,6 +230,8 @@ let effectsForWindow: ((getWindow: () => BrowserWindow | null) => Omit<WebCapabi
 let electronHostReady = false
 let activationInFlight = 0
 let hasPresentedTarget = false
+let startupBackgroundWorkStarted = false
+let startupBackgroundFallbackTimer: NodeJS.Timeout | null = null
 let reconnectingNativeHost: Promise<void> | null = null
 let pluginDevelopment: PluginDevelopment | null = null
 let lastDevelopmentProjection: FeatureProjectionV2 | null = null
@@ -457,16 +461,44 @@ async function handleNativeManagerCommand(message: NativeManagerEnvelope): Promi
       executed = true
       activationInFlight++
       idleQuitController.cancel()
+      // 收到真实首窗指令后取消纯预热兜底定时器，避免在首窗呈窗黄金期半路抢跑后台水合。
+      if (startupBackgroundFallbackTimer) {
+        clearTimeout(startupBackgroundFallbackTimer)
+        startupBackgroundFallbackTimer = null
+      }
       try {
         const reply = await withWindowRequest(context, () => { traceWindowStartup('target-request-received'); return executeNativeManagerCommand(message) })
         return { reply, presented: context.presented }
-      } finally { hasPresentedTarget = true; activationInFlight--; maybeQuitIdleElectronHost() }
+      } finally {
+        hasPresentedTarget = true
+        activationInFlight--
+        maybeQuitIdleElectronHost()
+        if (nativeManaged && electronHostReady && !quitting) schedulePostStartupBackgroundWork('presented')
+      }
     })
     if (!executed && outcome.presented && !outcome.presented.isDestroyed())
       await withWindowRequest(context, () => presentPluginWindow(outcome.presented!))
     return outcome.reply
   }
   return executeNativeManagerCommand(message)
+}
+
+function discardUnusedPrebuiltManagerWindow(): void {
+  if (!awaitingInitialNativeManagerIntent) return
+  awaitingInitialNativeManagerIntent = false
+  if (managerWindow && !managerWindow.isDestroyed() && !managerWindow.isVisible() && !pendingNativeIntent) {
+    void closeManagerWindow(managerWindow).catch(() => {})
+  }
+}
+
+function notifyNativeManagerRendererReady(): void {
+  if (!nativeManaged || !managerRendererReady || managerRendererReadyNotifiedToNative) return
+  if (!managerWindow || managerWindow.isDestroyed() || !nativeManagerClient?.isConnected) return
+  managerRendererReadyNotifiedToNative = true
+  void nativeManagerClient.request('manager-renderer-ready', {}).catch((error) => {
+    console.error('[native-manager] renderer-ready acknowledgement failed', error)
+    app.quit()
+  })
 }
 
 async function executeNativeManagerCommand(message: NativeManagerEnvelope): Promise<void | (() => void) | ReturnType<typeof nativeManagerReply>> {
@@ -506,6 +538,7 @@ async function executeNativeManagerCommand(message: NativeManagerEnvelope): Prom
     throw new NativeManagerRequestError('UNSUPPORTED_COMMAND', 'Use the complete Host ownership snapshot.')
   }
   if (command.kind === 'shutdown-manager') {
+    discardUnusedPrebuiltManagerWindow()
     return () => {
       idleQuitController.cancel()
       quitting = true
@@ -514,9 +547,11 @@ async function executeNativeManagerCommand(message: NativeManagerEnvelope): Prom
   }
   if (command.kind === 'open-page') {
     if (command.section === 'translate') {
+      discardUnusedPrebuiltManagerWindow()
       await openTranslation2Window(command.requestId, null)
       return
     }
+    awaitingInitialNativeManagerIntent = false
     const presented = waitForNativeIntentAcknowledgement(command.requestId, { kind: 'open-page', section: command.section,
       ...(command.settingsSection ? { settingsSection: command.settingsSection } : {}) })
     showManager()
@@ -529,10 +564,12 @@ async function executeNativeManagerCommand(message: NativeManagerEnvelope): Prom
     if (!catalog) throw new NativeManagerRequestError('MANAGER_NOT_READY', 'Plugin catalog is unavailable.')
     const opened = await catalog.open(command.ref, catalog.session) // Cached Native shortcuts never authorize opening a plugin.
     if (command.ref.kind === 'builtin') {
+      discardUnusedPrebuiltManagerWindow()
       if (opened.kind === 'builtin' && opened.presentation === 'window') return
       await openTranslation2Window(command.requestId, null)
       return
     }
+    awaitingInitialNativeManagerIntent = false
     const presented = waitForNativeIntentAcknowledgement(command.requestId, { kind: 'open-plugin', ref: command.ref })
     showManager()
     await presented
@@ -540,6 +577,7 @@ async function executeNativeManagerCommand(message: NativeManagerEnvelope): Prom
     return
   }
   if (command.kind === 'feature-invoke') {
+    discardUnusedPrebuiltManagerWindow()
     if (command.request.source === 'super-panel' && !nativeManagerClient?.supportsSuperPanel)
       return nativeManagerReply({ requestId: command.request.requestId, status: 'rejected', reasonCode: 'unsupported-feature-kind' })
     const service = featureInvocationService
@@ -550,6 +588,7 @@ async function executeNativeManagerCommand(message: NativeManagerEnvelope): Prom
     if (result.status === 'rejected') await refreshFeatureRegistry()
     return nativeManagerReply(result)
   }
+  discardUnusedPrebuiltManagerWindow()
   if (!isValidTranslationText(command.text)) throw new NativeManagerRequestError('INVALID_TRANSLATION_TEXT', '翻译内容为空或超过 20,000 个字符。')
   await openTranslation2Window(command.requestId, command.text, command.source ?? 'launcher', command.handoffRequestId)
 }
@@ -627,6 +666,7 @@ async function synchronizeNativeOwnership(client: NativeManagerClient): Promise<
 }
 
 async function connectNativeHost(): Promise<NativeManagerClient> {
+  managerRendererReadyNotifiedToNative = false
   const client = new NativeManagerClient(nativePipeName, nativePipeAuthenticationToken, true, true, true)
   nativeManagerClient = client
   client.onCommand(handleNativeManagerCommand)
@@ -693,6 +733,7 @@ function createWindow(): void {
   }
 
   managerRendererReady = false
+  managerRendererReadyNotifiedToNative = false
   managerClosing = null
   const window = new BrowserWindow({
     width: DEFAULT_HOST_WIDTH,
@@ -731,6 +772,7 @@ function createWindow(): void {
   window.webContents.on('did-start-navigation', (_event, _url, isInPlace, isMainFrame) => {
     if (!isMainFrame || isInPlace) return
     managerRendererReady = false
+    managerRendererReadyNotifiedToNative = false
     void webPluginRuntime?.close()
     cancelAIConnectionTests()
     pluginManager?.beginSession()
@@ -747,6 +789,8 @@ function createWindow(): void {
     pluginCatalog?.beginSession()
     managerWindow = null
     managerRendererReady = false
+    managerRendererReadyNotifiedToNative = false
+    awaitingInitialNativeManagerIntent = false
     cancelPendingNativeIntent('MANAGER_CLOSED', 'Manager window closed before acknowledging the current request.')
     if (nativeManagerClient?.isConnected) void nativeManagerClient.request('manager-renderer-not-ready', {}).catch(() => {})
     maybeQuitIdleElectronHost()
@@ -757,7 +801,7 @@ function createWindow(): void {
     void closeManagerWindow(window).catch(() => console.warn('[plugin-window] Manager runtime cleanup failed.'))
   })
 
-  window.once('ready-to-show', () => { if (!pendingNativeIntent) { window.setOpacity(1); window.show() } })
+  window.once('ready-to-show', () => { if (!pendingNativeIntent && !awaitingInitialNativeManagerIntent) { window.setOpacity(1); window.show() } })
 
   const initialVisual = currentSettings()
   const initialQuery = { initialTheme: initialVisual.theme, initialPalette: initialVisual.palette ?? 'minimal' }
@@ -792,11 +836,47 @@ function markManagerRendererReady(sender: WebContents): void {
   if (!window || window.isDestroyed() || window.webContents.isDestroyed() || sender !== window.webContents) return
   managerRendererReady = true
   traceWindowStartup('manager-renderer-mounted')
-  if (!nativeManaged || !nativeManagerClient?.isConnected) { deliverPendingNativeIntent(); return }
-  void nativeManagerClient.request('manager-renderer-ready', {}).then(() => deliverPendingNativeIntent()).catch((error) => {
-    console.error('[native-manager] renderer-ready acknowledgement failed', error)
-    app.quit()
-  })
+  // 渲染进程挂载后立即派发权威意图，与 manager-renderer-ready 通知并行，避免一轮多余的 Pipe 往返等待。
+  deliverPendingNativeIntent()
+  notifyNativeManagerRendererReady()
+}
+
+/**
+ * 幂等调度首窗呈现后的后台插件水合与 4 项全量投影同步：
+ * - 正常打开首窗时等到 target-window-presented 之后的下一轮事件循环再启动；
+ * - 纯预热无首窗会话时在 400ms 空闲兜底后启动（timer 已 unref，不阻塞空闲退出）。
+ */
+function schedulePostStartupBackgroundWork(trigger: 'presented' | 'idle-fallback'): void {
+  if (!nativeManaged || quitting || startupBackgroundWorkStarted) return
+  if (trigger === 'idle-fallback') {
+    if (hasPresentedTarget) { schedulePostStartupBackgroundWork('presented'); return }
+    if (startupBackgroundFallbackTimer || activationInFlight > 0) return
+    startupBackgroundFallbackTimer = setTimeout(() => {
+      startupBackgroundFallbackTimer = null
+      if (!quitting && activationInFlight === 0) schedulePostStartupBackgroundWork('presented')
+    }, 400)
+    startupBackgroundFallbackTimer.unref?.()
+    return
+  }
+  if (startupBackgroundFallbackTimer) {
+    clearTimeout(startupBackgroundFallbackTimer)
+    startupBackgroundFallbackTimer = null
+  }
+  startupBackgroundWorkStarted = true
+  const timer = setTimeout(() => {
+    if (quitting) return
+    void syncNativeWebsiteProjection().catch(() => console.warn('[native-websites] Startup projection sync unavailable.'))
+    void (async () => {
+      await pluginManager?.hydrateInstalledPackages().catch(() => console.warn('[plugins] Background package hydration failed.'))
+      if (quitting) return
+      await Promise.all([
+        syncNativeMcpTools().catch(() => console.warn('[mcp] Tool catalog synchronization unavailable.')),
+        syncNativePluginProjection(),
+        refreshFeatureRegistry().catch(() => console.warn('[native-features] Startup feature refresh unavailable.')),
+      ])
+    })()
+  }, 0)
+  timer.unref?.()
 }
 
 const hasSingleInstanceLock = nativeManaged || app.requestSingleInstanceLock()
@@ -832,10 +912,97 @@ app.whenReady().then(async () => {
   const recoveryMessage = dataStore.getRecoveryMessage()
   if (recoveryMessage) await dialog.showMessageBox({ type: 'info', title: 'WebTools 本地数据', message: '本机数据已完成升级或恢复。', detail: recoveryMessage, buttons: ['确定'] })
 
+  let resolvePluginCatalogReady: () => void = () => {}
+  const pluginCatalogReady = new Promise<void>(resolve => { resolvePluginCatalogReady = resolve })
+  const bookmarkService = new BookmarkService(dataStore)
+  const websiteService = new WebsiteService(dataStore)
+  const websiteMetadata = new WebsiteMetadataService()
+
+  // 在 dataStore 就绪后提前注册首屏渲染所需 IPC，支持“直开 Manager”路径与 Pipe/插件初始化并行预建隐藏窗口。
+  disposeCatalogHandlers = registerPluginCatalogIpcHandlers(ipcMain, {
+    getCatalog: () => pluginCatalog,
+    waitUntilReady: () => pluginCatalog ? Promise.resolve() : pluginCatalogReady,
+    onCatalogChanged: syncNativePluginProjection,
+    preferFastList: () => nativeManaged && !hasPresentedTarget && (!pendingNativeIntent || pendingNativeIntent.intent.kind === 'open-page'),
+    isManagerMainFrame: context => isCurrentWindowMainFrame(context, managerWindow),
+    confirmBuiltinStateRecovery: async () => {
+      const window = managerWindow
+      if (!window || window.isDestroyed()) return false
+      const result = await pluginRuntimeSession.withHostDialog(window, () => dialog.showMessageBox(window, {
+        type: 'warning',
+        title: '恢复内置翻译状态',
+        message: 'WebTools 将先备份无法读取的状态文件，再恢复翻译为启用状态。',
+        detail: '原文件会保留在内置插件状态目录中。此操作不会修改翻译设置、AI 密钥或第三方插件数据。',
+        buttons: ['备份并恢复', '取消'],
+        defaultId: 1,
+        cancelId: 1,
+        noLink: true,
+      }))
+      return result.response === 0
+    },
+  })
+  registerWindowIpcHandlers(ipcMain, {
+    isManagerMainFrame: context => isCurrentWindowMainFrame(context, managerWindow),
+    markManagerRendererReady,
+    acknowledgeNativeManagerIntent,
+    performManagerWindowAction: async action => {
+      const window = managerWindow
+      if (!window || window.isDestroyed()) return { ok: false, error: { code: 'MANAGER_WINDOW_UNAVAILABLE', message: 'Manager 窗口当前不可用。' } }
+      if (action === 'escape') {
+        pluginWindows?.handleEscape(window)
+        return { ok: true, data: { maximized: !window.isDestroyed() && window.isMaximized() } }
+      }
+      if (action === 'toggle-detach') {
+        return pluginWindows?.toggleManagerDetached(window)
+          ? { ok: true, data: { maximized: window.isMaximized(), pinned: window.isAlwaysOnTop() } }
+          : { ok: false, error: { code: 'MANAGER_WINDOW_MODE_FAILED', message: 'Manager 窗口模式切换失败。' } }
+      }
+      if (action === 'toggle-pin') {
+        window.setAlwaysOnTop(!window.isAlwaysOnTop())
+        return { ok: true, data: { maximized: window.isMaximized(), pinned: window.isAlwaysOnTop() } }
+      }
+      if (action === 'exit-background') {
+        const exited = await pluginWindows?.exitManagerToBackground(window) ?? false
+        return exited
+          ? { ok: true, data: { maximized: window.isMaximized() } }
+          : { ok: false, error: { code: 'MANAGER_BACKGROUND_FAILED', message: 'Manager 暂时无法退出到后台。' } }
+      }
+      if (action === 'end-run') {
+        const ended = await pluginWindows?.endManagerRun(window) ?? false
+        return ended
+          ? { ok: true, data: { maximized: false } }
+          : { ok: false, error: { code: 'MANAGER_CLOSE_FAILED', message: 'Manager 暂时无法结束运行。' } }
+      }
+      if (action === 'minimize') window.minimize()
+      else if (action === 'toggle-maximize') {
+        if (window.isMaximized()) window.unmaximize()
+        else window.maximize()
+      } else window.close()
+      return { ok: true, data: { maximized: !window.isDestroyed() && window.isMaximized() } }
+    },
+  })
+  registerWebsiteIpcHandlers(ipcMain, { isManagerMainFrame: context => isCurrentWindowMainFrame(context, managerWindow), websiteService, websiteMetadata, bookmarkService, onWebsitesChanged: syncNativeWebsiteProjection })
+  registerSettingsIpcHandlers(ipcMain, {
+    dataStore,
+    isManagerMainFrame: (context) => isCurrentWindowMainFrame(context, managerWindow),
+    cancelTranslations: () => cancelActiveAIRequests(true),
+    getSettings: currentSettings,
+    updateNativeLauncherSettings: nativeManaged ? updateNativeLauncherSettings : undefined,
+    onThemePreferenceChanged: () => pluginTheme?.refresh(),
+    getSuperPanelSettings: () => requestSuperPanelSettings('super-panel-settings-get', {}),
+    updateSuperPanelSettings: settings => requestSuperPanelSettings('super-panel-settings-update', settings),
+  })
+
+  if (nativeManaged && process.env.WEBTOOLS_INITIAL_SURFACE === 'manager') {
+    awaitingInitialNativeManagerIntent = true
+    createWindow()
+  }
+
   if (nativeManaged) {
     const connectOutcome = await nativeConnectTask
     if (connectOutcome && 'error' in connectOutcome) {
       if (!nativeLauncherState) {
+        resolvePluginCatalogReady()
         dialog.showErrorBox('WebTools Native Host 连接失败', connectOutcome.error instanceof Error ? connectOutcome.error.message : '无法连接常驻启动器。')
         app.quit()
         return
@@ -905,7 +1072,7 @@ app.whenReady().then(async () => {
   webPluginRuntime = createFeatureRuntime(() => managerWindow)
   pluginWindows = new PluginWindowManager({ createRuntime: createFeatureRuntime, theme: pluginTheme,
     defaultIcon: brandResourcePath('app.ico'), chromePreload: join(__dirname, '../preload/plugin-window-chrome.js'), onSurfacesChanged: maybeQuitIdleElectronHost,
-    warmPoolTtlMs: Math.min(45_000, idleGraceMs),
+    warmPoolTtlMs: Math.min(20_000, idleGraceMs),
     hasPendingHostDialogs: window => pluginRuntimeSession.hasPendingHostDialogs(window), returnToLauncher: returnToNativeLauncher, focusLauncher: refocusNativeLauncher,
     prepareLauncherFocus: prepareNativeLauncherFocus,
     presentWindow: presentPluginWindow, startupStage: traceWindowStartup,
@@ -1340,9 +1507,21 @@ app.whenReady().then(async () => {
       if (!nativeManagerClient?.supportsClipboardHistoryV1) {
         throw Object.assign(new Error('Native clipboard history service unavailable'), { code: 'NOT_AVAILABLE' })
       }
-      const meta = await nativeManagerClient.request<{ fileName: string | null; imagesDir?: string | null }>('plugin-clipboard-history-image-file-v1', { seq }, 5000)
+      const meta = await nativeManagerClient.request<{ fileName: string | null; thumbFileName?: string | null; imagesDir?: string | null }>('plugin-clipboard-history-image-file-v1', { seq }, 5000)
+      const userDataDir = app.getPath('userData')
+      // 缩略图请求优先零解码直读 Rust 宿主预生成的 280px `.thumb.png`（严格走同一 5 重文件安全校验）
+      if (thumbnail && typeof meta.thumbFileName === 'string' && meta.thumbFileName) {
+        const thumbBytes = await readSafeClipboardHistoryImageBytes(
+          { fileName: meta.thumbFileName, imagesDir: meta.imagesDir },
+          userDataDir,
+        )
+        if (thumbBytes) {
+          const thumbDataUrl = `data:image/png;base64,${thumbBytes.toString('base64')}`
+          if (thumbDataUrl.length <= 14_500_000) return thumbDataUrl
+        }
+      }
       // 严守纯数字 PNG 文件名、lstat 非符号链接、realpath 目录归属、12MB 体积上限与 PNG 8 字节魔数校验
-      const bytes = await readSafeClipboardHistoryImageBytes(meta, app.getPath('userData'))
+      const bytes = await readSafeClipboardHistoryImageBytes(meta, userDataDir)
       if (!bytes) return null
       if (thumbnail) {
         const image = nativeImage.createFromBuffer(bytes)
@@ -1455,6 +1634,11 @@ app.whenReady().then(async () => {
     if (!featureActivation) throw new Error('Feature activation unavailable')
     await featureActivation.activate({ ref, surface: 'manager' })
   }, async () => { await translationWindow!.open(null) })
+  resolvePluginCatalogReady()
+  if (managerWindow && !managerWindow.isDestroyed()) {
+    const prebuiltWindow = managerWindow
+    pluginWindows?.registerManagerWindow(prebuiltWindow, () => closeManagerWindow(prebuiltWindow))
+  }
   featureInvocationService = new FeatureInvocationService({
     isConnected: () => nativeManagerClient?.isConnected === true,
     isTranslationEnabled: () => builtinTranslationLifecycle?.isEnabled() ?? false,
@@ -1516,26 +1700,6 @@ app.whenReady().then(async () => {
       },
     )
   }
-  disposeCatalogHandlers = registerPluginCatalogIpcHandlers(ipcMain, {
-    getCatalog: () => pluginCatalog,
-    onCatalogChanged: syncNativePluginProjection,
-    isManagerMainFrame: context => isCurrentWindowMainFrame(context, managerWindow),
-    confirmBuiltinStateRecovery: async () => {
-      const window = managerWindow
-      if (!window || window.isDestroyed()) return false
-      const result = await pluginRuntimeSession.withHostDialog(window, () => dialog.showMessageBox(window, {
-        type: 'warning',
-        title: '恢复内置翻译状态',
-        message: 'WebTools 将先备份无法读取的状态文件，再恢复翻译为启用状态。',
-        detail: '原文件会保留在内置插件状态目录中。此操作不会修改翻译设置、AI 密钥或第三方插件数据。',
-        buttons: ['备份并恢复', '取消'],
-        defaultId: 1,
-        cancelId: 1,
-        noLink: true,
-      }))
-      return result.response === 0
-    },
-  })
   disposePluginHandlers = registerPluginIpcHandlers(ipcMain, {
     getManager: () => pluginManager,
     onCatalogChanged: syncNativePluginProjection,
@@ -1556,62 +1720,7 @@ app.whenReady().then(async () => {
       return result
     },
   })
-  const bookmarkService = new BookmarkService(dataStore)
-  const websiteService = new WebsiteService(dataStore)
-  const websiteMetadata = new WebsiteMetadataService()
   const everything = new EverythingClient(() => currentSettings().everythingEsPath)
-
-  registerWindowIpcHandlers(ipcMain, {
-    isManagerMainFrame: context => isCurrentWindowMainFrame(context, managerWindow),
-    markManagerRendererReady,
-    acknowledgeNativeManagerIntent,
-    performManagerWindowAction: async action => {
-      const window = managerWindow
-      if (!window || window.isDestroyed()) return { ok: false, error: { code: 'MANAGER_WINDOW_UNAVAILABLE', message: 'Manager 窗口当前不可用。' } }
-      if (action === 'escape') {
-        pluginWindows?.handleEscape(window)
-        return { ok: true, data: { maximized: !window.isDestroyed() && window.isMaximized() } }
-      }
-      if (action === 'toggle-detach') {
-        return pluginWindows?.toggleManagerDetached(window)
-          ? { ok: true, data: { maximized: window.isMaximized(), pinned: window.isAlwaysOnTop() } }
-          : { ok: false, error: { code: 'MANAGER_WINDOW_MODE_FAILED', message: 'Manager 窗口模式切换失败。' } }
-      }
-      if (action === 'toggle-pin') {
-        window.setAlwaysOnTop(!window.isAlwaysOnTop())
-        return { ok: true, data: { maximized: window.isMaximized(), pinned: window.isAlwaysOnTop() } }
-      }
-      if (action === 'exit-background') {
-        const exited = await pluginWindows?.exitManagerToBackground(window) ?? false
-        return exited
-          ? { ok: true, data: { maximized: window.isMaximized() } }
-          : { ok: false, error: { code: 'MANAGER_BACKGROUND_FAILED', message: 'Manager 暂时无法退出到后台。' } }
-      }
-      if (action === 'end-run') {
-        const ended = await pluginWindows?.endManagerRun(window) ?? false
-        return ended
-          ? { ok: true, data: { maximized: false } }
-          : { ok: false, error: { code: 'MANAGER_CLOSE_FAILED', message: 'Manager 暂时无法结束运行。' } }
-      }
-      if (action === 'minimize') window.minimize()
-      else if (action === 'toggle-maximize') {
-        if (window.isMaximized()) window.unmaximize()
-        else window.maximize()
-      } else window.close()
-      return { ok: true, data: { maximized: !window.isDestroyed() && window.isMaximized() } }
-    },
-  })
-  registerWebsiteIpcHandlers(ipcMain, { isManagerMainFrame: context => isCurrentWindowMainFrame(context, managerWindow), websiteService, websiteMetadata, bookmarkService, onWebsitesChanged: syncNativeWebsiteProjection })
-  registerSettingsIpcHandlers(ipcMain, {
-    dataStore,
-    isManagerMainFrame: (context) => isCurrentWindowMainFrame(context, managerWindow),
-    cancelTranslations: () => cancelActiveAIRequests(true),
-    getSettings: currentSettings,
-    updateNativeLauncherSettings: nativeManaged ? updateNativeLauncherSettings : undefined,
-    onThemePreferenceChanged: () => pluginTheme?.refresh(),
-    getSuperPanelSettings: () => requestSuperPanelSettings('super-panel-settings-get', {}),
-    updateSuperPanelSettings: settings => requestSuperPanelSettings('super-panel-settings-update', settings),
-  })
   registerScheduledTasksIpc(ipcMain, {
     isManagerMainFrame: context => isCurrentWindowMainFrame(context, managerWindow),
     list: async () => {
@@ -1654,21 +1763,11 @@ app.whenReady().then(async () => {
       startNativeReconnect()
       await reconnectingNativeHost
     }
-    // 4 项全量投影与 MCP 目录同步放到 electron-host-ready 接单之后后台并行执行，不阻塞首窗弹出。
+    notifyNativeManagerRendererReady()
+    deliverPendingNativeIntent()
+    // 4 项全量投影与插件包水合延后至首窗呈现完成后执行（纯预热会话 400ms 兜底），避免与首窗渲染抢占 CPU/I/O。
     if (!quitting) {
-      setTimeout(() => {
-        if (quitting) return
-        void syncNativeWebsiteProjection().catch(() => console.warn('[native-websites] Startup projection sync unavailable.'))
-        void (async () => {
-          await pluginManager?.hydrateInstalledPackages().catch(() => console.warn('[plugins] Background package hydration failed.'))
-          if (quitting) return
-          await Promise.all([
-            syncNativeMcpTools().catch(() => console.warn('[mcp] Tool catalog synchronization unavailable.')),
-            syncNativePluginProjection(),
-            refreshFeatureRegistry().catch(() => console.warn('[native-features] Startup feature refresh unavailable.')),
-          ])
-        })()
-      }, 0)
+      schedulePostStartupBackgroundWork('idle-fallback')
     }
   } else {
     void refreshFeatureRegistry().catch(() => {})
@@ -1686,6 +1785,10 @@ app.on('window-all-closed', maybeQuitIdleElectronHost)
 
 app.on('before-quit', event => {
   idleQuitController.cancel()
+  if (startupBackgroundFallbackTimer) {
+    clearTimeout(startupBackgroundFallbackTimer)
+    startupBackgroundFallbackTimer = null
+  }
   nativeMcpGateway?.close()
   if (webPluginRuntime && !runtimeQuitPrepared) {
     event.preventDefault()

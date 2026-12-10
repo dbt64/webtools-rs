@@ -442,8 +442,8 @@ export class PluginManager {
       return { id, name: current.name, description: current.description, author: current.author, api: current.api, source: 'local-unsigned', manifestVersion: current.manifestVersion, runtimeKind: current.runtimeKind, requested: current.requested, current: current.identity, versions: versions.map(v => v.identity), enabled: false, granted: [], status: 'installed-disabled', errorCode: 'REGISTRY_RECOVERED' }
     }) }
   }
-  async list(): Promise<PluginSummary[]> {
-    await this.ensureHydrated()
+  async list(options?: { hydrate?: boolean }): Promise<PluginSummary[]> {
+    if (options?.hydrate !== false) await this.ensureHydrated()
     return this.data.plugins.map(p => ({ id: p.id, name: p.name, version: p.current.version, hash: p.current.hash, manifestVersion: p.manifestVersion ?? 1, ...(p.runtimeKind ? { runtimeKind: p.runtimeKind } : {}), enabled: p.enabled, status: this.intents.get(p.id)?.blocked ? 'stopping' : this.runtimes.get(p.id)?.invoking ? 'invoking' : p.status, requested: p.requested.slice(), granted: p.granted.slice(), installedVersions: [...new Set(p.versions.map(v => v.version))], source: 'local-unsigned', ...(p.manifestVersion === 3 ? { mcpToolCount: (this.webFeatureMetadata.get(p.id) ?? []).filter(feature => feature.mcpTool).length, webFeatures: this.presentWebFeatures(p), unsupportedCapabilities: p.requested.filter(cap => !isWebCapabilityImplemented(cap as never, { manifestVersion: p.manifestVersion ?? 1, configuration: this.configuredWebPackages.has(p.id) ? true : undefined })) } : {}), ...(p.description !== undefined ? { description: p.description } : {}), ...(p.author ? { author: structuredClone(p.author) } : {}), ...(p.api ? { api: structuredClone(p.api) } : {}), ...(this.runtimes.get(p.id)?.iconDataUrl ? { iconDataUrl: this.runtimes.get(p.id)?.iconDataUrl } : {}), ...(p.errorCode ? { errorCode: p.errorCode } : {}) }))
   }
   private presentWebFeatures(p: PluginRecord): NonNullable<PluginSummary['webFeatures']> {

@@ -2,12 +2,19 @@ import { spawn } from 'node:child_process'
 import { rename, rm } from 'node:fs/promises'
 import { dirname, join, resolve } from 'node:path'
 import { randomUUID } from 'node:crypto'
-import ffmpeg from 'ffmpeg-static'
 import { BridgeWireError } from 'webtools-plugin-sdk/internal/web/protocol.mjs'
 import type { MediaTranscode } from 'webtools-plugin-sdk/internal/web/capability-methods.mjs'
 
+let ffmpegPathPromise: Promise<string | null> | null = null
+/** 按需解析 ffmpeg 可执行文件路径，避免在主进程冷启动阶段同步引入 ffmpeg-static。 */
+function resolveFfmpegPath(): Promise<string | null> {
+  return ffmpegPathPromise ??= import('ffmpeg-static').then(mod => (typeof mod.default === 'string' ? mod.default : null))
+}
+
 /** Write a sibling temporary file; failed/cancelled jobs never replace an existing destination. */
 export async function transcodeMedia(input: MediaTranscode, destination: string, signal: AbortSignal): Promise<{ path: string }> {
+  if (signal.aborted) throw new BridgeWireError('CANCELLED')
+  const ffmpeg = await resolveFfmpegPath()
   if (signal.aborted) throw new BridgeWireError('CANCELLED')
   if (!ffmpeg) throw new BridgeWireError('NOT_AVAILABLE')
   if (resolve(input.inputPath).toLowerCase() === resolve(destination).toLowerCase()) throw new BridgeWireError('INVALID_REQUEST')

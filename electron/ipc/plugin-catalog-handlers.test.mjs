@@ -79,3 +79,43 @@ test('catalog IPC rechecks current sender and registration disposes every handle
   const dispose = registerPluginCatalogIpcHandlers({ handle: channel => registered.push(channel), removeHandler: channel => removed.push(channel) }, dependencies(catalog))
   dispose(); assert.deepEqual(registered, removed); assert.equal(registered.length, 4)
 })
+
+test('catalog IPC supports preferFastList without redundant projection sync and waits for delayed catalog readiness', async () => {
+  const listCalls = []
+  let catalog = null
+  let resolveReady
+  const ready = new Promise(resolve => { resolveReady = resolve })
+  let catalogChanges = 0
+  const fakeCore = {
+    session: 'core-1',
+    isSession: s => s === 'core-1',
+    list: async options => { listCalls.push(options ?? {}); return [] },
+    getPages: async () => { throw new Error('unused') },
+    setEnabled: async () => { throw new Error('unused') },
+    authorizeWebFeature: async () => { throw new Error('unused') },
+  }
+  let fast = true
+  const handlers = createPluginCatalogHandlers({
+    getCatalog: () => catalog,
+    waitUntilReady: () => ready,
+    preferFastList: () => fast,
+    onCatalogChanged: async () => { catalogChanges += 1 },
+    isManagerMainFrame: () => true,
+    confirmBuiltinStateRecovery: async () => false,
+  })
+  const pending = handlers[IPC_CHANNELS.pluginCatalogList]({})
+  catalog = new PluginCatalog('0.1.0', () => fakeCore, createBuiltinPort())
+  resolveReady()
+  const fastResult = await pending
+  assert.equal(fastResult.ok, true)
+  assert.equal(listCalls.length, 1)
+  assert.equal(listCalls[0].hydrate, false)
+  assert.equal(catalogChanges, 0)
+
+  fast = false
+  const fullResult = await handlers[IPC_CHANNELS.pluginCatalogList]({})
+  assert.equal(fullResult.ok, true)
+  assert.equal(listCalls.length, 2)
+  assert.equal(listCalls[1].hydrate, undefined)
+  assert.equal(catalogChanges, 1)
+})

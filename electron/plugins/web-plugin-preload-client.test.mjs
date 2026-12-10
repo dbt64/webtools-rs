@@ -108,3 +108,19 @@ test('late SDK connection receives the current enter and visibility, with no rep
   api.lifecycle.onEnter(() => assert.fail('closed runtime must not replay retained state'))
   assert.equal(h.disposed(), true)
 })
+
+test('preload allowlists lifecycle.prepareShow without retaining stale replay state', async () => {
+  const { encodeMessage } = await import('webtools-plugin-sdk/internal/web/protocol.mjs')
+  const h = harness()
+  h.deliver('{"type":"ready","protocolMajor":1,"accepted":true}')
+  const seen = []
+  const off = h.facade.onEvent('lifecycle.prepareShow', payload => seen.push(payload))
+  const payload = { prepareId: 'prep-1', featureId: 'clipboard', generation: 2, entryCount: 1 }
+  h.deliver(encodeMessage({ type: 'event', protocolMajor: 1, event: 'lifecycle.prepareShow', payload }, 'host'))
+  assert.deepEqual(seen, [payload])
+  // 后注册的监听器不得收到已过期的单次 prepareShow 回放
+  const late = []
+  const offLate = h.facade.onEvent('lifecycle.prepareShow', value => late.push(value))
+  assert.deepEqual(late, [])
+  off(); offLate(); h.facade.dispose()
+})

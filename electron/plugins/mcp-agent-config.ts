@@ -1,7 +1,12 @@
 import { readFile, writeFile, copyFile, rename, mkdir, stat } from 'node:fs/promises'
 import { join, dirname } from 'node:path'
 import { homedir } from 'node:os'
-import { parse, stringify } from 'smol-toml'
+
+let tomlModulePromise: Promise<typeof import('smol-toml')> | null = null
+/** 按需加载 TOML 解析器，避免在主进程冷启动路径同步解析外部依赖。 */
+function loadTomlModule(): Promise<typeof import('smol-toml')> {
+  return tomlModulePromise ??= import('smol-toml')
+}
 
 export interface McpAgent { id: string; name: string; path: string; configured: boolean }
 export class McpAgentConfig {
@@ -22,7 +27,7 @@ export class McpAgentConfig {
         let configured = false
         try {
           const text = await readFile(agent.path, 'utf8')
-          const data: any = agent.format === 'toml' ? parse(text) : JSON.parse(text)
+          const data: any = agent.format === 'toml' ? (await loadTomlModule()).parse(text) : JSON.parse(text)
           const entry = (agent.format === 'toml' ? data.mcp_servers : data.mcpServers)?.webtools
           configured = entry?.url === url && (entry.http_headers ?? entry.headers)?.Authorization === `Bearer ${token}`
         } catch { /* An invalid config remains visible; installation reports the parse error without overwriting it. */ }
@@ -37,14 +42,15 @@ export class McpAgentConfig {
     let original: string | undefined
     try { original = await readFile(agent.path, 'utf8') }
     catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error }
-    const data: any = original === undefined ? {} : agent.format === 'toml' ? parse(original) : JSON.parse(original)
+    const toml = agent.format === 'toml' ? await loadTomlModule() : null
+    const data: any = original === undefined ? {} : toml ? toml.parse(original) : JSON.parse(original)
     const key = agent.format === 'toml' ? 'mcp_servers' : 'mcpServers'
     if (data[key] !== undefined && (typeof data[key] !== 'object' || data[key] === null || Array.isArray(data[key]))) throw new Error('Agent MCP 配置格式无效。')
     data[key] ??= {}
     data[key].webtools = agent.format === 'toml'
       ? { url, http_headers: { Authorization: `Bearer ${token}` }, enabled: true }
       : { type: 'http', url, headers: { Authorization: `Bearer ${token}` } }
-    const text = agent.format === 'toml' ? stringify(data) : JSON.stringify(data, null, 2) + '\n'
+    const text = toml ? toml.stringify(data) : JSON.stringify(data, null, 2) + '\n'
     // Preserve all other config values, and retain the original bytes as a backup before replacing.
     if (original !== undefined) await copyFile(agent.path, agent.path + `.webtools-backup-${Date.now()}`)
     await mkdir(dirname(agent.path), { recursive: true })

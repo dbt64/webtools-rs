@@ -64,7 +64,7 @@ export function createPluginPreloadFacade(port: Port, capabilityNamespaces: read
       return () => { listeners.delete(listener) }
     },
     onEvent: (event: string, listener: (payload: unknown) => void) => {
-      if (typeof listener !== 'function' || !['tasks.trigger', 'subInput.change', 'search.result-selected', 'context.changed', 'lifecycle.changed', 'window.message', 'window.closed', 'clipboard.changed', 'ai.stream'].includes(event)) throw new TypeError('Invalid plugin event listener')
+      if (typeof listener !== 'function' || !['tasks.trigger', 'subInput.change', 'search.result-selected', 'context.changed', 'lifecycle.changed', 'lifecycle.prepareShow', 'window.message', 'window.closed', 'clipboard.changed', 'ai.stream'].includes(event)) throw new TypeError('Invalid plugin event listener')
       if (closed) return () => {}
       const subscriptions = eventListeners.get(event) ?? new Set()
       if (subscriptions.size >= 8) throw new Error('Search event listener limit reached')

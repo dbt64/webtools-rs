@@ -447,7 +447,7 @@ pub fn set_files(paths: &[String]) -> bool {
 pub fn read_files() -> Option<Vec<String>> {
     use windows_sys::Win32::UI::Shell::DragQueryFileW;
     unsafe {
-        if OpenClipboard(std::ptr::null_mut()) == 0 { return None; }
+        if !open_clipboard_with_retry() { return None; }
         let handle = GetClipboardData(CF_HDROP);
         if handle.is_null() { CloseClipboard(); return Some(Vec::new()); }
         let count = DragQueryFileW(handle as _, u32::MAX, std::ptr::null_mut(), 0);
@@ -818,12 +818,12 @@ fn encode_rgba_as_png(width: u32, height: u32, rgba: &[u8]) -> Option<Vec<u8>> {
     Some(png)
 }
 
-/// 使用 WIC 解码原始图像字节流，无损写入 PNG 文件并生成 280px 缩略图 RGBA 像素
-pub(crate) fn decode_and_save_png(
+/// 使用 WIC 解码原始图像字节流，无损写入 PNG 文件、生成 280px 缩略图 RGBA 像素并同时产出 PNG 缩略图字节
+pub(crate) fn decode_and_save_png_with_thumb(
     raw_bytes: &[u8],
     already_png: bool,
     output_path: &std::path::Path,
-) -> Option<CapturedImage> {
+) -> Option<(CapturedImage, Option<Vec<u8>>)> {
     use windows::Win32::{
         Graphics::Imaging::*,
         System::Com::*,
@@ -906,19 +906,34 @@ pub(crate) fn decode_and_save_png(
             .CopyPixels(std::ptr::null(), preview_width * 4, &mut preview_rgba)
             .ok()?;
 
+        // 使用既有纯 Rust PNG 编码器直接将 280px 缩略图 RGBA 编码为标准 PNG（免去 Electron 打开窗口时现解码缩放）
+        let thumb_png = encode_rgba_as_png(preview_width, preview_height, &preview_rgba);
+
         let byte_len = std::fs::metadata(output_path)
             .map(|meta| meta.len())
             .unwrap_or(0);
-        Some(CapturedImage {
-            png_path: output_path.to_string_lossy().into_owned(),
-            width,
-            height,
-            preview_rgba,
-            preview_width,
-            preview_height,
-            byte_len,
-        })
+        Some((
+            CapturedImage {
+                png_path: output_path.to_string_lossy().into_owned(),
+                width,
+                height,
+                preview_rgba,
+                preview_width,
+                preview_height,
+                byte_len,
+            },
+            thumb_png,
+        ))
     }
+}
+
+/// 使用 WIC 解码原始图像字节流，无损写入 PNG 文件并生成 280px 缩略图 RGBA 像素
+pub(crate) fn decode_and_save_png(
+    raw_bytes: &[u8],
+    already_png: bool,
+    output_path: &std::path::Path,
+) -> Option<CapturedImage> {
+    decode_and_save_png_with_thumb(raw_bytes, already_png, output_path).map(|(img, _)| img)
 }
 
 fn prune_capture_temp_dir(dir: &std::path::Path) {
@@ -1105,22 +1120,174 @@ pub(crate) fn truncate_captured_text(raw: &str) -> String {
     out
 }
 
-fn capture_sender() -> &'static std::sync::OnceLock<std::sync::mpsc::Sender<u32>> {
-    static SENDER: std::sync::OnceLock<std::sync::mpsc::Sender<u32>> = std::sync::OnceLock::new();
-    &SENDER
+#[derive(Debug, Default)]
+struct CaptureWorkerState {
+    pending_seq: u32,
+    pending_since: Option<std::time::Instant>,
+    flush_requested: bool,
+    in_flight_seq: u32,
+    processed_seq: u32,
+    shutdown: bool,
+}
+
+/// 剪贴板后台采集协调器：常规更新合并防抖（空闲 0% CPU），查询前按需唤醒跳过剩余防抖并有界等待落盘。
+struct CaptureCoordinator {
+    state: std::sync::Mutex<CaptureWorkerState>,
+    cv: std::sync::Condvar,
+}
+
+impl CaptureCoordinator {
+    fn new() -> Self {
+        Self {
+            state: std::sync::Mutex::new(CaptureWorkerState::default()),
+            cv: std::sync::Condvar::new(),
+        }
+    }
+
+    fn notify(&self, seq: u32) {
+        if seq == 0 {
+            return;
+        }
+        let Ok(mut state) = self.state.lock() else {
+            return;
+        };
+        if seq == state.processed_seq || seq == state.in_flight_seq || seq == state.pending_seq {
+            return;
+        }
+        state.pending_seq = seq;
+        state.pending_since = Some(std::time::Instant::now());
+        self.cv.notify_all();
+    }
+
+    /// 查询剪贴板历史前按需冲刷挂起采集：
+    /// - 若无待采/采集中任务且 `current_seq` 已追平（或处于静默期），0 ms 直接返回 `true`；
+    /// - 若存在待采或正在采集，立即跳过剩余防抖并最多等待 `timeout`，超时安全放行返回 `false`。
+    fn flush(&self, current_seq: u32, muted: bool, timeout: std::time::Duration) -> bool {
+        let mut state = match self.state.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        if !muted
+            && current_seq != 0
+            && current_seq != state.processed_seq
+            && current_seq != state.in_flight_seq
+            && current_seq != state.pending_seq
+        {
+            state.pending_seq = current_seq;
+            state.pending_since = Some(std::time::Instant::now());
+        }
+        if state.pending_seq == 0 && state.in_flight_seq == 0 {
+            return true;
+        }
+        state.flush_requested = true;
+        self.cv.notify_all();
+        if timeout.is_zero() {
+            return false;
+        }
+        let deadline = std::time::Instant::now() + timeout;
+        while state.pending_seq != 0 || state.in_flight_seq != 0 {
+            let Some(remaining) = deadline.checked_duration_since(std::time::Instant::now()) else {
+                return false;
+            };
+            if remaining.is_zero() {
+                return false;
+            }
+            let (guard, wait_res) = match self.cv.wait_timeout(state, remaining) {
+                Ok(pair) => pair,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            state = guard;
+            if wait_res.timed_out() && (state.pending_seq != 0 || state.in_flight_seq != 0) {
+                return false;
+            }
+        }
+        true
+    }
+
+    #[cfg(test)]
+    fn shutdown(&self) {
+        if let Ok(mut state) = self.state.lock() {
+            state.shutdown = true;
+            self.cv.notify_all();
+        }
+    }
+
+    fn run_loop<F>(&self, debounce: std::time::Duration, mut capture_fn: F)
+    where
+        F: FnMut(u32) -> u32,
+    {
+        let mut state = match self.state.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        loop {
+            while state.pending_seq == 0 && !state.shutdown {
+                state = match self.cv.wait(state) {
+                    Ok(guard) => guard,
+                    Err(poisoned) => poisoned.into_inner(),
+                };
+            }
+            if state.shutdown && state.pending_seq == 0 {
+                break;
+            }
+            while !state.flush_requested && !state.shutdown {
+                let since = state.pending_since.unwrap_or_else(std::time::Instant::now);
+                let elapsed = since.elapsed();
+                if elapsed >= debounce {
+                    break;
+                }
+                let remaining = debounce - elapsed;
+                let (guard, _) = match self.cv.wait_timeout(state, remaining) {
+                    Ok(pair) => pair,
+                    Err(poisoned) => poisoned.into_inner(),
+                };
+                state = guard;
+            }
+            if state.shutdown && state.pending_seq == 0 {
+                break;
+            }
+            let seq = state.pending_seq;
+            state.pending_seq = 0;
+            state.pending_since = None;
+            state.flush_requested = false;
+            if seq == 0 || seq == state.processed_seq {
+                self.cv.notify_all();
+                continue;
+            }
+            state.in_flight_seq = seq;
+            drop(state);
+
+            let done_seq = capture_fn(seq);
+
+            state = match self.state.lock() {
+                Ok(guard) => guard,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            state.in_flight_seq = 0;
+            state.processed_seq = if done_seq != 0 { done_seq } else { seq };
+            self.cv.notify_all();
+        }
+    }
+}
+
+fn capture_coordinator() -> &'static std::sync::OnceLock<std::sync::Arc<CaptureCoordinator>> {
+    static COORDINATOR: std::sync::OnceLock<std::sync::Arc<CaptureCoordinator>> =
+        std::sync::OnceLock::new();
+    &COORDINATOR
 }
 
 /// 启动常驻后台剪贴板历史采集线程（事件驱动，空闲 0% CPU），并采集开机初始剪贴板快照。
 fn ensure_capture_worker(initial_seq: u32) {
-    let tx = capture_sender().get_or_init(|| {
-        let (tx, rx) = std::sync::mpsc::channel::<u32>();
+    let coordinator = capture_coordinator().get_or_init(|| {
+        let coord = std::sync::Arc::new(CaptureCoordinator::new());
+        let worker_coord = std::sync::Arc::clone(&coord);
         let _ = std::thread::Builder::new()
             .name("wt-clipboard-history".into())
-            .spawn(move || run_capture_worker(rx));
-        tx
+            .spawn(move || run_capture_worker(worker_coord));
+        coord
     });
     if initial_seq != 0 {
-        let _ = tx.send(initial_seq);
+        coordinator.notify(initial_seq);
     }
 }
 
@@ -1128,9 +1295,19 @@ fn notify_capture_worker(seq: u32) {
     if seq == 0 {
         return;
     }
-    if let Some(tx) = capture_sender().get() {
-        let _ = tx.send(seq);
+    if let Some(coordinator) = capture_coordinator().get() {
+        coordinator.notify(seq);
     }
+}
+
+/// 供历史查询路径在读取前按需冲刷尚未落盘的剪贴板采集（无新内容时 0 ms 返回，有更新时有界等待 `timeout`）。
+pub fn flush_pending_capture(timeout: std::time::Duration) -> bool {
+    let Some(coordinator) = capture_coordinator().get() else {
+        return true;
+    };
+    let current_seq = sequence_number();
+    let muted = is_capture_muted();
+    coordinator.flush(current_seq, muted, timeout)
 }
 
 fn read_clipboard_image_raw() -> Option<(Vec<u8>, bool)> {
@@ -1212,9 +1389,10 @@ fn capture_current_clipboard_into_history(seq: u32, last_signature: &mut Option<
             "wt-clip-cap-{}-{stem}.png.tmp",
             std::process::id()
         ));
-        if let Some(captured) = decode_and_save_png(&raw_bytes, already_png, &tmp_png) {
+        if let Some((captured, thumb_png)) = decode_and_save_png_with_thumb(&raw_bytes, already_png, &tmp_png) {
             let stored_png = crate::clipboard_history::record_captured_image(
                 &tmp_png,
+                thumb_png.as_deref(),
                 captured.width,
                 captured.height,
                 unix_ms,
@@ -1245,25 +1423,15 @@ fn capture_current_clipboard_into_history(seq: u32, last_signature: &mut Option<
     }
 }
 
-fn run_capture_worker(rx: std::sync::mpsc::Receiver<u32>) {
-    let mut last_seq = 0u32;
+fn run_capture_worker(coordinator: std::sync::Arc<CaptureCoordinator>) {
     let mut last_signature: Option<u64> = None;
-    while let Ok(mut seq) = rx.recv() {
-        // 防抖合并短时间内连续触发的剪贴板更新
-        std::thread::sleep(CAPTURE_DEBOUNCE);
-        while let Ok(newer) = rx.try_recv() {
-            seq = newer;
-        }
-        if seq == 0 || seq == last_seq {
-            continue;
-        }
+    coordinator.run_loop(CAPTURE_DEBOUNCE, |seq| {
         if is_capture_muted() {
-            last_seq = sequence_number();
-            continue;
+            return sequence_number();
         }
-        last_seq = seq;
         capture_current_clipboard_into_history(seq, &mut last_signature);
-    }
+        seq
+    });
 }
 
 #[cfg(test)]
@@ -1350,13 +1518,15 @@ mod tests {
         ));
         let _ = std::fs::remove_file(&temp_path);
 
-        let captured = decode_and_save_png(&bmp, false, &temp_path)
+        let (captured, thumb_png) = super::decode_and_save_png_with_thumb(&bmp, false, &temp_path)
             .expect("WIC should decode BMP stream and write PNG");
         assert_eq!(captured.width, 4);
         assert_eq!(captured.height, 4);
         assert_eq!(captured.preview_width, 4);
         assert_eq!(captured.preview_height, 4);
         assert_eq!(captured.preview_rgba.len(), 4 * 4 * 4);
+        let thumb_bytes = thumb_png.expect("pre-encoded PNG thumbnail should be produced");
+        assert!(thumb_bytes.starts_with(b"\x89PNG\r\n\x1a\n"));
         let written = std::fs::read(&temp_path).expect("PNG file should exist");
         assert!(written.starts_with(b"\x89PNG\r\n\x1a\n"));
 
@@ -1463,5 +1633,92 @@ mod tests {
         assert_eq!(cleaned[0], r"C:\files\item-0.txt");
         assert_eq!(cleaned[255], r"C:\files\item-255.txt");
         assert!(cleaned.iter().all(|p| p.len() <= 4096));
+    }
+
+    #[test]
+    fn capture_coordinator_flush_returns_immediately_when_idle() {
+        use super::CaptureCoordinator;
+        use std::time::{Duration, Instant};
+
+        let coord = CaptureCoordinator::new();
+        let start = Instant::now();
+        // muted 或 seq == 0 且无挂起采集时应 0ms 立即返回
+        assert!(coord.flush(0, false, Duration::from_millis(120)));
+        assert!(coord.flush(5, true, Duration::from_millis(120)));
+        assert!(start.elapsed() < Duration::from_millis(20));
+    }
+
+    #[test]
+    fn capture_coordinator_flush_bypasses_debounce_and_waits_for_completion() {
+        use super::CaptureCoordinator;
+        use std::sync::{Arc, Mutex};
+        use std::time::{Duration, Instant};
+
+        let coord = Arc::new(CaptureCoordinator::new());
+        let captured = Arc::new(Mutex::new(Vec::<u32>::new()));
+        let worker_coord = Arc::clone(&coord);
+        let worker_captured = Arc::clone(&captured);
+        let handle = std::thread::spawn(move || {
+            // 故意设置 500ms 长防抖，验证 flush 能立即跳过剩余防抖
+            worker_coord.run_loop(Duration::from_millis(500), |seq| {
+                worker_captured.lock().unwrap().push(seq);
+                seq
+            });
+        });
+
+        coord.notify(11);
+        let start = Instant::now();
+        assert!(coord.flush(11, false, Duration::from_millis(150)));
+        assert!(
+            start.elapsed() < Duration::from_millis(120),
+            "flush should skip 500ms debounce, elapsed={:?}",
+            start.elapsed()
+        );
+        assert_eq!(*captured.lock().unwrap(), vec![11]);
+
+        // 未经过 notify 直接 flush 携带新 current_seq（模拟 WM_CLIPBOARDUPDATE 尚未调度到达）也应立刻补采
+        let start2 = Instant::now();
+        assert!(coord.flush(12, false, Duration::from_millis(150)));
+        assert!(start2.elapsed() < Duration::from_millis(120));
+        assert_eq!(*captured.lock().unwrap(), vec![11, 12]);
+
+        // 追平后再次 flush 同 seq 应 0ms 直返且不重复采集
+        let start3 = Instant::now();
+        assert!(coord.flush(12, false, Duration::from_millis(150)));
+        assert!(start3.elapsed() < Duration::from_millis(20));
+        assert_eq!(*captured.lock().unwrap(), vec![11, 12]);
+
+        coord.shutdown();
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn capture_coordinator_flush_respects_timeout_without_blocking() {
+        use super::CaptureCoordinator;
+        use std::sync::Arc;
+        use std::time::{Duration, Instant};
+
+        let coord = Arc::new(CaptureCoordinator::new());
+        let worker_coord = Arc::clone(&coord);
+        let handle = std::thread::spawn(move || {
+            worker_coord.run_loop(Duration::from_millis(500), |seq| {
+                std::thread::sleep(Duration::from_millis(120));
+                seq
+            });
+        });
+
+        coord.notify(21);
+        let start = Instant::now();
+        assert!(!coord.flush(21, false, Duration::from_millis(25)));
+        let elapsed = start.elapsed();
+        assert!(
+            elapsed < Duration::from_millis(90),
+            "timed-out flush should return promptly, elapsed={elapsed:?}"
+        );
+
+        // 等待后台慢采集最终落盘后再校验再次 flush 成功
+        assert!(coord.flush(21, false, Duration::from_millis(250)));
+        coord.shutdown();
+        handle.join().unwrap();
     }
 }

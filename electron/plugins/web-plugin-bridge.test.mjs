@@ -321,3 +321,34 @@ test('completion revalidates current identity after held dispatch and never retu
     assert.equal(h.sent.filter(x => x.type === 'response').length, 0)
   } finally { work.resolve(null); await h.bridge.revoke() }
 })
+
+test('Bridge publishes validated lifecycle.prepareShow events and admits prepareSubscribe/prepareComplete', async () => {
+  const received = []
+  const h = harness(undefined, {
+    dispatchCapability: async req => { received.push(req); return null },
+  })
+  await h.handshake()
+  try {
+    h.receive('{"type":"request","protocolMajor":1,"requestId":"1","method":"lifecycle.prepareSubscribe","payload":null}')
+    await flush()
+    assert.equal(h.sent.at(-1).ok, true)
+    h.bridge.publishEvent('lifecycle.prepareShow', { prepareId: 'prep-7', featureId: 'clipboard', generation: 1, entryCount: 2 })
+    assert.deepEqual(h.sent.at(-1), {
+      type: 'event',
+      protocolMajor: 1,
+      event: 'lifecycle.prepareShow',
+      payload: { prepareId: 'prep-7', featureId: 'clipboard', generation: 1, entryCount: 2 },
+    })
+    h.receive('{"type":"request","protocolMajor":1,"requestId":"2","method":"lifecycle.prepareComplete","payload":{"prepareId":"prep-7"}}')
+    await flush()
+    assert.equal(h.sent.at(-1).ok, true)
+    h.receive('{"type":"request","protocolMajor":1,"requestId":"3","method":"lifecycle.prepareComplete","payload":{"prepareId":""}}')
+    await flush()
+    assert.equal(h.sent.at(-1).ok, false)
+    assert.equal(h.sent.at(-1).error.code, 'INVALID_REQUEST')
+    assert.deepEqual(received, [
+      { method: 'lifecycle.prepareSubscribe', payload: null },
+      { method: 'lifecycle.prepareComplete', payload: { prepareId: 'prep-7' } },
+    ])
+  } finally { await h.bridge.revoke() }
+})

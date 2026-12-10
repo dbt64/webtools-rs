@@ -32,10 +32,20 @@ pub struct ClipboardHistoryRecord {
     /// 仅保存在宿主内部索引与内部解析，不直接暴露给插件。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub image_file: Option<String>,
+    /// 宿主采集时预生成的 280px 压缩缩略图相对文件名（`<seq:010>.thumb.png`），不直接暴露给插件。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thumb_file: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub image_bytes: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hash: Option<u64>,
+}
+
+/// 按 seq 解析出的托管原图与预生成缩略图安全文件名。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ResolvedImageFiles {
+    pub file_name: String,
+    pub thumb_file_name: Option<String>,
 }
 
 impl ClipboardHistoryRecord {
@@ -170,6 +180,7 @@ impl ClipboardHistoryStore {
             width: None,
             height: None,
             image_file: None,
+            thumb_file: None,
             image_bytes: None,
             hash: Some(hash),
         };
@@ -198,16 +209,38 @@ impl ClipboardHistoryStore {
             width: None,
             height: None,
             image_file: None,
+            thumb_file: None,
             image_bytes: None,
             hash: Some(hash),
         };
         self.push_and_persist(record)
     }
 
-    /// 记录图像条目：先将源 PNG 原子复制/落盘至 `images/<seq:010>.png`，再更新索引并执行配额回收。
+    /// 记录图像条目：先将源 PNG 原子复制/落盘至 `images/<seq:010>.png`，可选同步落盘预生成 280px 缩略图 `images/<seq:010>.thumb.png`，再更新索引并执行配额回收。
     pub fn record_image_from_png_file(
         &mut self,
         source_png: &Path,
+        width: u32,
+        height: u32,
+        captured_at: u64,
+        source_app: Option<String>,
+        hash: u64,
+    ) -> Option<ClipboardHistoryRecord> {
+        self.record_image_from_png_file_with_thumb(
+            source_png,
+            None,
+            width,
+            height,
+            captured_at,
+            source_app,
+            hash,
+        )
+    }
+
+    pub fn record_image_from_png_file_with_thumb(
+        &mut self,
+        source_png: &Path,
+        thumb_png: Option<&[u8]>,
         width: u32,
         height: u32,
         captured_at: u64,
@@ -233,7 +266,25 @@ impl ClipboardHistoryStore {
             let _ = std::fs::remove_file(&tmp_path);
             return None;
         }
-        let image_bytes = std::fs::metadata(&final_path).map(|m| m.len()).unwrap_or(0);
+        let mut image_bytes = std::fs::metadata(&final_path).map(|m| m.len()).unwrap_or(0);
+
+        let mut thumb_file = None;
+        if let Some(bytes) = thumb_png.filter(|b| b.starts_with(b"\x89PNG\r\n\x1a\n")) {
+            let thumb_name = format!("{seq:010}.thumb.png");
+            let thumb_tmp = images_dir.join(format!("{thumb_name}.tmp"));
+            let thumb_final = images_dir.join(&thumb_name);
+            if std::fs::write(&thumb_tmp, bytes).is_ok() {
+                if std::fs::rename(&thumb_tmp, &thumb_final).is_ok() {
+                    image_bytes = image_bytes.saturating_add(bytes.len() as u64);
+                    thumb_file = Some(thumb_name);
+                } else {
+                    let _ = std::fs::remove_file(&thumb_tmp);
+                }
+            } else {
+                let _ = std::fs::remove_file(&thumb_tmp);
+            }
+        }
+
         let record = ClipboardHistoryRecord {
             seq,
             kind: "image".into(),
@@ -244,6 +295,7 @@ impl ClipboardHistoryStore {
             width: Some(width),
             height: Some(height),
             image_file: Some(file_name),
+            thumb_file,
             image_bytes: Some(image_bytes),
             hash: Some(hash),
         };
@@ -304,20 +356,35 @@ impl ClipboardHistoryStore {
         }
     }
 
-    /// 根据 seq 解析托管图片的安全相对文件名（仅纯 `<digits>.png`，无路径分隔符）。
-    pub fn resolve_image_file(&self, seq: u64) -> Option<String> {
-        let file = self
+    /// 根据 seq 解析托管原图与预生成缩略图的安全相对文件名（仅纯 `<digits>.png` / `<digits>.thumb.png`）。
+    pub fn resolve_image_file_with_thumb(&self, seq: u64) -> Option<ResolvedImageFiles> {
+        let entry = self
             .index
             .entries
             .iter()
-            .find(|e| e.seq == seq && e.kind == "image")?
-            .image_file
-            .as_deref()?;
+            .find(|e| e.seq == seq && e.kind == "image")?;
+        let file = entry.image_file.as_deref()?;
         if !is_safe_image_file_name(file) {
             return None;
         }
-        let full = self.images_dir().join(file);
-        full.is_file().then(|| file.to_owned())
+        let images_dir = self.images_dir();
+        if !images_dir.join(file).is_file() {
+            return None;
+        }
+        let thumb_file_name = entry
+            .thumb_file
+            .as_deref()
+            .filter(|name| is_safe_image_file_name(name) && images_dir.join(name).is_file())
+            .map(ToOwned::to_owned);
+        Some(ResolvedImageFiles {
+            file_name: file.to_owned(),
+            thumb_file_name,
+        })
+    }
+
+    /// 根据 seq 解析托管图片的安全相对文件名（仅纯 `<digits>.png`，无路径分隔符）。
+    pub fn resolve_image_file(&self, seq: u64) -> Option<String> {
+        self.resolve_image_file_with_thumb(seq).map(|r| r.file_name)
     }
 
     fn alloc_seq(&mut self) -> u64 {
@@ -381,6 +448,9 @@ impl ClipboardHistoryStore {
         if let Some(name) = entry.image_file.as_deref().filter(|n| is_safe_image_file_name(n)) {
             let _ = std::fs::remove_file(self.images_dir().join(name));
         }
+        if let Some(thumb) = entry.thumb_file.as_deref().filter(|n| is_safe_image_file_name(n)) {
+            let _ = std::fs::remove_file(self.images_dir().join(thumb));
+        }
     }
 
     fn prune_orphan_images(&self) {
@@ -388,12 +458,15 @@ impl ClipboardHistoryStore {
         let Ok(read_dir) = std::fs::read_dir(&dir) else {
             return;
         };
-        let referenced: HashSet<&str> = self
-            .index
-            .entries
-            .iter()
-            .filter_map(|e| e.image_file.as_deref())
-            .collect();
+        let mut referenced: HashSet<&str> = HashSet::new();
+        for entry in &self.index.entries {
+            if let Some(name) = entry.image_file.as_deref() {
+                referenced.insert(name);
+            }
+            if let Some(thumb) = entry.thumb_file.as_deref() {
+                referenced.insert(thumb);
+            }
+        }
         for item in read_dir.flatten() {
             let path = item.path();
             let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
@@ -439,10 +512,14 @@ fn sanitize_source_app(app: Option<String>) -> Option<String> {
 }
 
 pub fn is_safe_image_file_name(name: &str) -> bool {
-    name.len() > 4
-        && name.len() <= 24
-        && name.ends_with(".png")
-        && name[..name.len() - 4].bytes().all(|b| b.is_ascii_digit())
+    let stem = if let Some(prefix) = name.strip_suffix(".thumb.png") {
+        prefix
+    } else if let Some(prefix) = name.strip_suffix(".png") {
+        prefix
+    } else {
+        return false;
+    };
+    !stem.is_empty() && stem.len() <= 20 && stem.bytes().all(|b| b.is_ascii_digit())
 }
 
 pub fn history_dir() -> PathBuf {
@@ -529,10 +606,25 @@ pub fn record_captured_files(paths: Vec<String>, captured_at: u64, hash: u64) {
     }
 }
 
-pub fn record_captured_image(source_png: &Path, width: u32, height: u32, captured_at: u64, hash: u64) -> Option<PathBuf> {
+pub fn record_captured_image(
+    source_png: &Path,
+    thumb_png: Option<&[u8]>,
+    width: u32,
+    height: u32,
+    captured_at: u64,
+    hash: u64,
+) -> Option<PathBuf> {
     let source_app = current_foreground_process_name();
     let mut store = global_store().lock().ok()?;
-    let rec = store.record_image_from_png_file(source_png, width, height, captured_at, source_app, hash)?;
+    let rec = store.record_image_from_png_file_with_thumb(
+        source_png,
+        thumb_png,
+        width,
+        height,
+        captured_at,
+        source_app,
+        hash,
+    )?;
     let stored_path = rec.image_file.as_deref().map(|name| store.images_dir().join(name));
     enqueue_change_if_subscribed(&rec);
     stored_path
@@ -553,11 +645,11 @@ pub fn query_global_history(
         })
 }
 
-pub fn resolve_global_image_file(seq: u64) -> Option<String> {
+pub fn resolve_global_image_file_with_thumb(seq: u64) -> Option<ResolvedImageFiles> {
     global_store()
         .lock()
         .ok()
-        .and_then(|store| store.resolve_image_file(seq))
+        .and_then(|store| store.resolve_image_file_with_thumb(seq))
 }
 
 #[cfg(test)]
@@ -659,11 +751,59 @@ mod tests {
     #[test]
     fn is_safe_image_file_name_rejects_empty_prefix_and_accepts_digits() {
         assert!(!is_safe_image_file_name(".png"));
+        assert!(!is_safe_image_file_name(".thumb.png"));
         assert!(!is_safe_image_file_name(""));
         assert!(!is_safe_image_file_name("../1.png"));
+        assert!(!is_safe_image_file_name("../1.thumb.png"));
+        assert!(!is_safe_image_file_name("1.thumb.thumb.png"));
         assert!(!is_safe_image_file_name("abc.png"));
+        assert!(!is_safe_image_file_name("abc.thumb.png"));
         assert!(is_safe_image_file_name("1.png"));
         assert!(is_safe_image_file_name("0001.png"));
+        assert!(is_safe_image_file_name("0001.thumb.png"));
+    }
+
+    #[test]
+    fn image_thumbnails_are_persisted_resolved_evicted_and_pruned() {
+        let dir = temp_dir("img-thumb");
+        let mut fake_png = b"\x89PNG\r\n\x1a\n".to_vec();
+        fake_png.resize(600, 0x11);
+        let src_png = dir.join("src.png");
+        std::fs::write(&src_png, &fake_png).unwrap();
+
+        let mut thumb_bytes = b"\x89PNG\r\n\x1a\n".to_vec();
+        thumb_bytes.resize(120, 0x22);
+
+        let mut store = ClipboardHistoryStore::open_with_limits(dir.clone(), 10, 5, 1000);
+        let r1 = store
+            .record_image_from_png_file_with_thumb(&src_png, Some(&thumb_bytes), 800, 600, 100, None, 10)
+            .expect("first image saved");
+        assert!(r1.to_public_json().get("thumbFile").is_none());
+        let resolved1 = store.resolve_image_file_with_thumb(r1.seq).expect("resolved r1");
+        let r1_thumb_name = resolved1.thumb_file_name.clone().expect("r1 thumb present");
+        assert!(r1_thumb_name.ends_with(".thumb.png"));
+        assert!(store.images_dir().join(&r1_thumb_name).is_file());
+
+        // 第二张图使总字节 > 1000，应同时淘汰 r1 的原图与 .thumb.png
+        let r2 = store
+            .record_image_from_png_file_with_thumb(&src_png, Some(&thumb_bytes), 1024, 768, 200, None, 20)
+            .expect("second image saved");
+        assert!(store.resolve_image_file_with_thumb(r1.seq).is_none());
+        assert!(!store.images_dir().join(r1.image_file.unwrap()).exists());
+        assert!(!store.images_dir().join(&r1_thumb_name).exists());
+
+        let resolved2 = store.resolve_image_file_with_thumb(r2.seq).expect("resolved r2");
+        let r2_thumb_name = resolved2.thumb_file_name.expect("r2 thumb present");
+        assert!(store.images_dir().join(&r2_thumb_name).is_file());
+
+        // 制造孤立缩略图，重新打开时应被清理且不误删被引用的 r2 缩略图
+        let orphan_thumb = store.images_dir().join("8888888888.thumb.png");
+        std::fs::write(&orphan_thumb, &thumb_bytes).unwrap();
+        let reopened = ClipboardHistoryStore::open_with_limits(dir.clone(), 10, 5, 1000);
+        assert!(!orphan_thumb.exists());
+        assert!(reopened.images_dir().join(&r2_thumb_name).is_file());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

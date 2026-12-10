@@ -83,6 +83,7 @@ let catalogRevision = -1
 let disposed = false
 let pluginRefreshGeneration = 0
 let pluginPageGeneration = 0
+let pluginCenterFullRefreshRequested = false
 let removeNativeManagerIntentListener: (() => void) | undefined
 let removeWebRuntimeListener: (() => void) | undefined
 let removeManagerMaximizedListener: (() => void) | undefined
@@ -283,6 +284,11 @@ function showPluginCenter(): void {
   pluginPageError.value = ''
   pluginPageGeneration += 1
   activeSection.value = 'plugins'
+  // 首屏若走轻量快速快照，首次进入插件管理页时静默补刷一次完整列表以获取完整 webFeatures 与校验状态。
+  if (!pluginCenterFullRefreshRequested) {
+    pluginCenterFullRefreshRequested = true
+    void refreshPlugins({ silent: true })
+  }
 }
 
 function selectPluginDetail(ref: PluginRef): void {
@@ -295,17 +301,22 @@ function selectPluginDetail(ref: PluginRef): void {
   pluginPageError.value = ''
   pluginCenterSelection.value = { ...ref }
   activeSection.value = 'plugins'
+  if (!pluginCenterFullRefreshRequested) {
+    pluginCenterFullRefreshRequested = true
+    void refreshPlugins({ silent: true })
+  }
 }
 
-async function refreshPlugins(): Promise<boolean> {
+async function refreshPlugins(options?: { silent?: boolean }): Promise<boolean> {
+  const silent = options?.silent === true
   const generation = ++pluginRefreshGeneration
-  pluginsLoading.value = true
+  if (!silent) pluginsLoading.value = true
   pluginsError.value = ''
   try {
     const result = await window.desktop.pluginCatalog.list()
     if (disposed || generation !== pluginRefreshGeneration) return false
     if (!result.ok) { pluginsError.value = result.error.message; return false }
-    if (result.data.revision < catalogRevision) return false
+    if (silent ? result.data.revision <= catalogRevision : result.data.revision < catalogRevision) return false
     catalogRevision = result.data.revision
     catalogEntries.value = result.data.entries
     if (pluginCenterSelection.value && !result.data.entries.some(entry => catalogKey(entry) === catalogKey(pluginCenterSelection.value!))) {
@@ -315,7 +326,7 @@ async function refreshPlugins(): Promise<boolean> {
     if (activeSection.value === 'plugin-page' && catalogShouldReturnToCenter(activePluginRef.value, result.data.entries)) returnToPluginCenter()
     return true
   } catch { if (!disposed && generation === pluginRefreshGeneration) pluginsError.value = '无法读取插件目录，请重试。'; return false }
-  finally { if (!disposed && generation === pluginRefreshGeneration) pluginsLoading.value = false }
+  finally { if (!silent && !disposed && generation === pluginRefreshGeneration) pluginsLoading.value = false }
 }
 
 async function openPluginPage(ref: PluginRef): Promise<boolean> {

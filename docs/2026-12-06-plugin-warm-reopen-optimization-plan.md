@@ -134,9 +134,9 @@
   - 关键设计硬约束：
     1. **计入 `hasSurfaces`**：暖池中隐藏待命的插件窗口必须计入 [PluginWindowManager.hasSurfaces](file:///D:/SystemDefault/Desktop/webtools-rs/electron/plugins/plugin-window-manager.ts#L102)，防止 `IdleQuitController` 在池仍有窗口时提前 `app.quit()`。
     2. **严格有限容量与联动短 TTL（方案 A：随 `idleGraceMs` 联动裁剪）**：
-       - 仅保留最近退出的少量插件（默认单槽位 `1` 个），有效池驻留时长取 `effectivePoolTtlMs = Math.min(defaultPoolTtlMs, idleGraceMs)`（其中默认池上限 `defaultPoolTtlMs` 为 `30–45s`，`idleGraceMs` 取自 [idle-quit-controller.ts#L63-L67](file:///D:/SystemDefault/Desktop/webtools-rs/electron/services/idle-quit-controller.ts#L63-L67) 的 `parseIdleGraceMs(process.env.WEBTOOLS_IDLE_GRACE_MS)`）；
+       - 仅保留最近退出的少量插件（默认单槽位 `1` 个），有效池驻留时长取 `effectivePoolTtlMs = Math.min(defaultPoolTtlMs, idleGraceMs)`（当前默认池上限 `defaultPoolTtlMs` 为 `20s`，`idleGraceMs` 取自 [idle-quit-controller.ts#L63-L67](file:///D:/SystemDefault/Desktop/webtools-rs/electron/services/idle-quit-controller.ts#L63-L67) 的 `parseIdleGraceMs(process.env.WEBTOOLS_IDLE_GRACE_MS)`）；
        - **当 `idleGraceMs === 0`（Electron 未注入该环境变量时的默认行为，或用户显式设 `managerGracePeriodSeconds = 0`）**：`effectivePoolTtlMs = 0`，不入池，直接 `closeEntry()` 并按 `grace = 0` 立即 `app.quit()`（保证每次关闭零额外进程驻留；同会话切换复用即“方案 B”另行立项）；
-       - **当 `idleGraceMs > 0`（如 Rust 宿主 [config.rs#L102](file:///D:/SystemDefault/Desktop/webtools-rs/prototype/slint-launcher/src/config.rs#L102) 默认传入 `180s`）**：在 `effectivePoolTtlMs` 内隐藏复用；TTL 到期立即调用 `closeEntry()` 彻底销毁并通知 `onSurfacesChanged()`，让 Electron 按既定宽限期正常退回 `0` 进程。
+       - **当 `idleGraceMs > 0`（如 Rust 宿主 [config.rs#L102](file:///D:/SystemDefault/Desktop/webtools-rs/prototype/slint-launcher/src/config.rs#L102) 默认传入 `90s`）**：在 `effectivePoolTtlMs` 内隐藏复用；TTL 到期立即调用 `closeEntry()` 彻底销毁并通知 `onSurfacesChanged()`，让 Electron 按既定宽限期正常退回 `0` 进程。
     3. **全链路抢占淘汰**：插件升级、禁用、卸载、开发重载、用户显式点“结束运行”、或 NativeHost 下发关闭时，必须先于业务逻辑清空并销毁池中条目。
     4. **隐藏期权限定界（26 项 `V3_CAPABILITIES` 逐项约束，[plugin-registry.ts#L13](file:///D:/SystemDefault/Desktop/webtools-rs/electron/plugins/plugin-registry.ts#L13) + [web-host-capabilities.ts#L204-L683](file:///D:/SystemDefault/Desktop/webtools-rs/electron/plugins/web-host-capabilities.ts#L204-L683) + [web-plugin-runtime.ts#L379-L480](file:///D:/SystemDefault/Desktop/webtools-rs/electron/plugins/web-plugin-runtime.ts#L379-L480)）**：
        - **默认采用“强隔离全吊销（Zero-Authority Pool）”方案（推荐）**：进入暖池隐藏期立即吊销当前活跃 `WebFeatureAuthority`，同步退订 `clipboard.subscribe` 事件流并关闭活跃的 `system.browser` 自动化会话；暖池期间 **全部 26 项能力一律拒绝（`STALE_RUNTIME` / `PERMISSION_DENIED`）**；仅当用户再次激活命中暖池时，完成实时 `.wtplugin` SHA-256 与权限重验后再签发新的 `WebFeatureAuthority` 并派发 `notifyEnter()` / `notifyVisibility(true)`。
@@ -151,7 +151,7 @@
        - 插件应先保留并立即渲染内存中的既有列表快照，再将异步拉回的增量结果合并进列表；
        - 禁止在 `onEnter` / 唤醒时“清空列表 → 等待异步拉取 → 再渲染”（避免窗口已经可见但列表区域短暂空白）。
 
-- [x] **4.2 实施限时暖池并补全生命周期与空闲退出测试**（全仓 `746/746` 用例 + `typecheck` + `build` 全绿；双口径打包实测完成：`grace=0` 关窗即毁并于 `209 ms` 退出归 `0`；`grace=180s` 下 `warm_reopen_ms` P50 `28.32 ms` / P90 `32.84 ms`、`browser-window-created` / `webview-created` / `runtime-bridge-ready` 均为 `0`，其中实时防篡改重校验 `authorize_ms` P50 占 `23.45 ms`、`present` 仅 `5.42 ms`——不降级防篡改红线故超出 `25 ms` 目标 `3.32 ms`；`45s` TTL 到期毁窗而进程在 `180s` 宽限期内继续驻留；新版剪贴板无阻塞空白遮罩、首帧保留旧列表、焦点回归 `#cb-search-input`）
+- [x] **4.2 实施限时暖池并补全生命周期与空闲退出测试**（全仓 `749/749` 用例 + `typecheck` + `build` 全绿；暖池命中跳过重复落盘 `materialize` 校验并保留 `.wtplugin` SHA-256、registry 授权及目录存在性校验，实测 `warm_reopen_ms` P50 降至 **`15.93 ms`** / P90 **`19.48 ms`**、`browser-window-created` / `webview-created` / `runtime-bridge-ready` / `plugin-materialize-verify-done` 均为 `0`，`present` 仅 `4.99 ms`；并将默认暖池上限由 `45s` 收紧至 **`20s`**、Rust 宿主默认空闲宽限期由 `180s` 收紧至 **`90s`**；新版剪贴板无阻塞空白遮罩、首帧保留旧列表、焦点回归 `#cb-search-input`）
   - 文件：`electron/plugins/plugin-window-manager.ts`、`electron/plugins/web-plugin-runtime.ts`、`electron/plugins/web-host-capabilities.ts`、`electron/main.ts`、`electron/plugins/plugin-window-manager.test.mjs`、`electron/services/idle-quit-controller.test.mjs`
   - 验证：覆盖 `grace = 0` 下不入池滞留（关窗即毁即退归 `0`）、`grace > 0` 下命中暖池秒开（`≤ 25 ms` 且无重建事件）、TTL 到期销毁并在归零前计入 `hasSurfaces`、禁用/升级清池、隐藏期全能力/5 类无手势高危能力阻断、关闭主进程时零残留等用例；并验证命中暖池时，窗口出现后列表不为空（沿用池前内存快照），增量数据在可接受时间内合并，不出现白列表闪变。
 
@@ -168,12 +168,12 @@
 2. **真机对照测量（`WEBTOOLS_STARTUP_TRACE_DIR`，按生产一致双口径）**：
    - 取消随意放大为 `300s` 的采样前提，按与生产配置对齐的两个显式口径分别采集并标明环境：
      - **口径 1（`WT_MANAGER_GRACE_PERIOD_SECONDS=0`，对齐 Electron 默认 `grace = 0`）**：核验关闭最后插件窗口时按方案 A 立即归 `0`、无额外 `TTL` 滞留，以及多窗口/同进程活跃期间的切换行为；
-     - **口径 2（`WT_MANAGER_GRACE_PERIOD_SECONDS=180`，对齐 Rust 宿主默认配置 [config.rs#L102](file:///D:/SystemDefault/Desktop/webtools-rs/prototype/slint-launcher/src/config.rs#L102)）**：对照相同机器、相同真实插件集下的 `Switch` / `Reopen` 端到端阶段耗时，核对是否达到 Phase 4 量化目标：`warm_reopen_ms ≤ 25 ms` 且 `browser-window-created` / `webview-created` / `runtime-bridge-ready` 触发次数均为 `0`。
+     - **口径 2（`WT_MANAGER_GRACE_PERIOD_SECONDS=90` [原 `180`]，对齐 Rust 宿主默认配置 [config.rs#L102](file:///D:/SystemDefault/Desktop/webtools-rs/prototype/slint-launcher/src/config.rs#L102)）**：对照相同机器、相同真实插件集下的 `Switch` / `Reopen` 端到端阶段耗时，核对是否达到 Phase 4 量化目标：`warm_reopen_ms ≤ 25 ms` 且 `browser-window-created` / `webview-created` / `runtime-bridge-ready` 触发次数均为 `0`；对注册了 `lifecycle.onPrepareShow` 的插件，通过新增 `plugin-prepare-show-start` / `plugin-prepare-show-done` 阶段拆分 `prepare_show_ms`，端到端含最新数据首帧直出总耗时 `< 40 ms`（硬超时封顶 `180 ms`）。
 3. **人工桌面验收清单**：
    - 冷启动后后台 `WebTools.exe` 进程数为 `0`（不变量未破坏）；
    - 打开插件 A → 切开剪贴板 / 关闭剪贴板重开：确认加载体感、通用等待态平滑过渡、无报错；
    - 空闲超过宽限期后检查 `WebTools.exe` 正常退出归 `0`；
-   - `grace = 180s` 下关最后一个插件窗口，确认 `WebTools.exe` 驻留满 `180s` 后再退出，且暖池 `45s` 到期时窗口被销毁、进程仍驻留。
+   - 默认宽限期（`90s`）下关最后一个插件窗口，确认暖池 `20s` 到期时窗口被销毁、`WebTools.exe` 满 `90s` 后彻底退出。
 
 ---
 

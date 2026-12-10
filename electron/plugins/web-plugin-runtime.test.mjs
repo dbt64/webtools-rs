@@ -1019,3 +1019,94 @@ test('Zero-Authority warm pool revokes all capabilities during hide, aborts auto
   assert.equal(responseFor('31').ok, true, JSON.stringify(responseFor('31')))
   assert.equal(notifyCount, 1)
 })
+
+test('prepareForShow handles skipped, completed, mismatched prepareId, timeout, waitForSubscribe, and pool/close abort', async t => {
+  const { PluginManager } = await import('./plugin-manager.ts')
+  const { mkdtemp, rm } = await import('node:fs/promises'); const { tmpdir } = await import('node:os')
+  const root = await mkdtemp(join(tmpdir(), 'webtools-prepare-show-')); t.after(() => rm(root, { recursive: true, force: true }))
+  const manager = new PluginManager({ userData: root, hostVersion: '0.1.0', confirm: async () => true, externalOpen: async () => {}, clipboardWrite() {},
+    ai: { complete: async () => ({ text: '' }), getDefaultProviderInfo: async () => ({ providerName: 'test', model: 'test' }) } })
+  await manager.initialize(); t.after(() => manager.close())
+  const manifest = runtimeV3Manifest()
+  await manager.install(runtimeV3Package(manifest), manager.session)
+  await manager.setEnabled(manifest.id, true, manager.session)
+
+  const h = harness(true, true, undefined, () => ({
+    store: manager.store,
+    effects: {
+      confirm: async () => true,
+      hasForegroundGesture: () => false,
+      isAIConfigured: async () => false,
+      completeAI: async () => ({ text: '' }),
+      clipboardWrite() {},
+    },
+  }))
+  t.after(() => h.runtime.close())
+
+  let firstAuthority = null
+  const ticket1 = await manager.authorizeWebFeature({ pluginId: manifest.id, featureId: 'hello' }, null, async a => {
+    firstAuthority = a
+    await h.runtime.openAuthority(a)
+  })
+  await ticket1.completion
+  const contents = h.views[0].webContents
+  const sendReq = (id, method, payload = null) => h.ipcMain.emit(
+    PLUGIN_BRIDGE_CLIENT_ROUTE,
+    { sender: contents, senderFrame: contents.mainFrame },
+    encodeMessage({ type: 'request', protocolMajor: 1, requestId: id, method, payload }, 'client'),
+  )
+  const responseFor = id => contents.sent.map(item => item.message).find(msg => msg.type === 'response' && msg.requestId === id)
+  const prepareEvents = () => contents.sent.map(item => item.message).filter(msg => msg.type === 'event' && msg.event === 'lifecycle.prepareShow')
+
+  // 1) 未订阅时零等待直接 skipped
+  assert.equal(await h.runtime.prepareForShow(), 'skipped')
+  assert.equal(prepareEvents().length, 0)
+
+  // 2) waitForSubscribeMs 窗口内收到 lifecycle.prepareSubscribe 立刻进入握手并等待匹配 prepareId 回执
+  h.runtime.notifyEnter()
+  const waitingCold = h.runtime.prepareForShow(200, { waitForSubscribeMs: 80 })
+  sendReq('1', 'lifecycle.prepareSubscribe', null)
+  await waitUntil(() => prepareEvents().length === 1)
+  const firstPrepare = prepareEvents()[0].payload
+  assert.equal(firstPrepare.featureId, 'hello')
+  assert.equal(firstPrepare.entryCount, 1)
+
+  // 过期或错误的 prepareId 不得误放行
+  let coldDone = false
+  waitingCold.then(() => { coldDone = true })
+  sendReq('2', 'lifecycle.prepareComplete', { prepareId: 'wrong-prepare-id' })
+  await waitUntil(() => Boolean(responseFor('2')))
+  await new Promise(resolve => setTimeout(resolve, 15))
+  assert.equal(coldDone, false)
+
+  sendReq('3', 'lifecycle.prepareComplete', { prepareId: firstPrepare.prepareId })
+  assert.equal(await waitingCold, 'completed')
+
+  // 3) 插件不回执时按有界超时兜底放行
+  assert.equal(await h.runtime.prepareForShow(30), 'timeout')
+  assert.equal(prepareEvents().length, 2)
+
+  // 4) 等待期间 suspendToPool 立即 aborted，且 POOLED 态拒绝 prepareSubscribe/prepareComplete
+  const waitingPool = h.runtime.prepareForShow(500)
+  await waitUntil(() => prepareEvents().length === 3)
+  assert.equal(h.runtime.suspendToPool(), true)
+  assert.equal(await waitingPool, 'aborted')
+  sendReq('4', 'lifecycle.prepareSubscribe', null)
+  sendReq('5', 'lifecycle.prepareComplete', { prepareId: 'prep-stale' })
+  await waitUntil(() => Boolean(responseFor('4')) && Boolean(responseFor('5')))
+  assert.equal(responseFor('4').error.code, 'STALE_RUNTIME')
+  assert.equal(responseFor('5').error.code, 'STALE_RUNTIME')
+
+  // 5) 暖池唤醒后等待期间 authority.revoke 立即 aborted
+  let secondAuthority = null
+  const ticket2 = await manager.authorizeWebFeature({ pluginId: manifest.id, featureId: 'hello' }, null, async a => {
+    secondAuthority = a
+    h.runtime.resumeFromPool(a)
+  })
+  await ticket2.completion
+  assert.equal(firstAuthority.isCurrent(), false)
+  const waitingRevoke = h.runtime.prepareForShow(500)
+  await waitUntil(() => prepareEvents().length === 4)
+  secondAuthority.revoke()
+  assert.equal(await waitingRevoke, 'aborted')
+})
