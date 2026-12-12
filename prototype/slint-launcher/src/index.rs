@@ -33,6 +33,17 @@ pub struct AppEntry {
     search: SearchFields,
 }
 
+impl AppEntry {
+    pub fn recent_key(&self) -> String {
+        format!("webtools.apps/{}/{}", self.id, self.name)
+    }
+
+    // 缓存只在 search.entry 持久化标记，避免两份值不同步。
+    pub fn is_over(&self) -> bool {
+        crate::search::is_over(&self.search.entry)
+    }
+}
+
 // LauncherState and existing Manager clients store 16 hexadecimal characters.
 // Native discovery supplies provider/path IDs instead. Normalize at admission,
 // including old native caches, so a successful launch can actually be learned.
@@ -49,46 +60,18 @@ fn stable_app_id(id: &str) -> String {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct SearchFields {
-    normalized_name: String,
-    normalized_aliases: Vec<String>,
-    normalized_text: String,
-    name_tokens: Vec<String>,
-    pinyin: String,
-    initials: String,
-    alias_full_pinyin: Vec<String>,
-    alias_initials: Vec<String>,
+    entry: crate::search::PreparedEntry,
 }
 
 impl SearchFields {
-    fn new(name: &str, aliases: &[String], extra: &str) -> Self {
-        let normalized_aliases = aliases
-            .iter()
-            .map(|alias| normalize_search_text(alias))
-            .collect::<Vec<_>>();
-        let combined = format!("{name} {} {extra}", aliases.join(" "));
-        let (pinyin, initials) = pinyin_keys(name);
-        let alias_readings = aliases
-            .iter()
-            .filter(|alias| contains_cjk(alias))
-            .take(16)
-            .map(|alias| pinyin_keys(&trim_runes(alias, 128)))
-            .collect::<Vec<_>>();
+    fn new(name: &str, aliases: &[String], over: bool) -> Self {
         Self {
-            normalized_name: normalize_search_text(name),
-            normalized_aliases,
-            normalized_text: normalize_search_text(&combined),
-            name_tokens: search_tokens(name),
-            pinyin,
-            initials,
-            alias_full_pinyin: alias_readings
-                .iter()
-                .map(|reading| reading.0.clone())
-                .collect(),
-            alias_initials: alias_readings
-                .into_iter()
-                .map(|reading| reading.1)
-                .collect(),
+            entry: crate::search::PreparedEntry::new(name, &[], aliases, "").with_over(over),
         }
+    }
+
+    fn normalized_name(&self) -> &str {
+        self.entry.normalized_name()
     }
 }
 
@@ -96,6 +79,11 @@ impl SearchFields {
 pub struct Hit {
     pub index: usize,
     pub score: i32,
+    pub recent_rank: usize,
+}
+
+pub fn recent_rank(keys: &[String], key: &str) -> usize {
+    keys.iter().position(|item| item == key).unwrap_or(usize::MAX)
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -126,6 +114,8 @@ fn list_or_default<'de, D: serde::Deserializer<'de>>(
 
 #[derive(Deserialize)]
 struct CatalogApp {
+    #[serde(default)]
+    pub over: bool,
     #[serde(default, deserialize_with = "string_or_default")]
     id: String,
     #[serde(default, deserialize_with = "string_or_default")]
@@ -170,85 +160,6 @@ struct Target {
         deserialize_with = "string_or_default"
     )]
     working_directory: String,
-}
-
-// ---------------------------------------------------------------- pinyin table
-
-static READINGS: OnceLock<Vec<(u32, &'static str)>> = OnceLock::new();
-
-fn readings() -> &'static Vec<(u32, &'static str)> {
-    READINGS.get_or_init(|| {
-        let text = include_str!("../assets/pinyin-map.txt");
-        let mut table: Vec<(u32, &'static str)> = Vec::with_capacity(24_000);
-        for line in text.lines() {
-            if let Some((hex, reading)) = line.split_once('\t') {
-                if let Ok(codepoint) = u32::from_str_radix(hex.trim(), 16) {
-                    table.push((codepoint, reading.trim()));
-                }
-            }
-        }
-        table.sort_unstable_by_key(|entry| entry.0);
-        table
-    })
-}
-
-fn syllable(ch: char) -> Option<&'static str> {
-    let table = readings();
-    table
-        .binary_search_by_key(&(ch as u32), |entry| entry.0)
-        .ok()
-        .map(|position| table[position].1)
-}
-
-const PHRASES: &[(&str, &[&str])] = &[
-    ("重庆", &["chong", "qing"]),
-    ("银行", &["yin", "hang"]),
-    ("音乐", &["yin", "yue"]),
-    ("长安", &["chang", "an"]),
-    ("重复", &["chong", "fu"]),
-];
-
-/// Full pinyin and first letters using the phrase overrides shared with WPF.
-fn pinyin_keys(text: &str) -> (String, String) {
-    let mut syllables = Vec::<String>::new();
-    let mut offset = 0;
-    while offset < text.len() {
-        if let Some((phrase, readings)) = PHRASES
-            .iter()
-            .find(|(phrase, _)| text[offset..].starts_with(phrase))
-        {
-            syllables.extend(readings.iter().map(|reading| (*reading).to_string()));
-            offset += phrase.len();
-            continue;
-        }
-        let ch = text[offset..].chars().next().unwrap();
-        syllables.push(
-            syllable(ch)
-                .map(str::to_string)
-                .unwrap_or_else(|| ch.to_string()),
-        );
-        offset += ch.len_utf8();
-    }
-    let full = syllables.concat();
-    let initials = syllables
-        .iter()
-        .filter_map(|reading| reading.chars().next())
-        .collect::<String>();
-    (
-        normalize_search_text(&full),
-        normalize_search_text(&initials),
-    )
-}
-
-fn contains_cjk(value: &str) -> bool {
-    value.chars().any(|ch| {
-        matches!(ch as u32,
-        0x3400..=0x4DBF | 0x4E00..=0x9FFF | 0xF900..=0xFAFF | 0x20000..=0x2FA1F)
-    })
-}
-
-fn trim_runes(value: &str, limit: usize) -> String {
-    value.chars().take(limit).collect()
 }
 
 // ---------------------------------------------------------------------- load
@@ -562,6 +473,7 @@ fn system_apps() -> Vec<CatalogApp> {
     ]
     .into_iter()
     .map(|(id, name, aliases)| CatalogApp {
+        over: false,
         id: format!("system:{id}"),
         name: name.into(),
         aliases: aliases.iter().map(|value| (*value).into()).collect(),
@@ -580,6 +492,7 @@ fn system_apps() -> Vec<CatalogApp> {
             .strip_prefix("ms-settings:")
             .unwrap_or(setting.uri);
         CatalogApp {
+            over: false,
             id: format!("system:windows-setting:{id}"),
             name: setting.commands[0].into(),
             aliases: setting
@@ -700,6 +613,7 @@ fn append_registered_apps(apps: &mut Vec<CatalogApp>) {
                     continue;
                 }
                 apps.push(CatalogApp {
+                    over: false,
                     id: format!("app-path:{executable}"),
                     name: name.into(),
                     aliases: vec![subkey],
@@ -760,6 +674,7 @@ fn discover_windows_apps() -> Option<Snapshot> {
                     continue;
                 }
                 apps.push(CatalogApp {
+                    over: false,
                     id: format!("apps-folder:{app_id}"),
                     name,
                     aliases: Vec::new(),
@@ -807,6 +722,7 @@ fn discover_windows_apps() -> Option<Snapshot> {
                         }
                         let path = path.to_string_lossy().into_owned();
                         apps.push(CatalogApp {
+                            over: false,
                             id: format!("desktop:{path}"),
                             name: name.into(),
                             aliases: Vec::new(),
@@ -893,7 +809,7 @@ impl Index {
             .into_iter()
             .filter(|app| !app.name.trim().is_empty())
         {
-            let search = SearchFields::new(&app.name, &app.aliases, "");
+            let search = SearchFields::new(&app.name, &app.aliases, app.over);
             let launch = match app.target.kind.as_str() {
                 "packaged" if !app.target.app_id.is_empty() => {
                     Launch::Packaged(app.target.app_id.clone())
@@ -947,23 +863,43 @@ impl Index {
     }
 
     pub fn search(&self, query: &str, limit: usize) -> Vec<Hit> {
-        let needle = normalize_search_text(query.trim());
-        if needle.is_empty() {
+        let Some(prepared) = crate::search::PreparedQuery::new(query) else {
             return Vec::new();
-        }
-        let tokens = search_tokens(query);
+        };
+        self.search_prepared(&prepared, limit, &[])
+    }
+
+    pub fn search_prepared(
+        &self,
+        query: &crate::search::PreparedQuery,
+        limit: usize,
+        recent_cmd_keys: &[String],
+    ) -> Vec<Hit> {
         let mut hits: Vec<Hit> = Vec::new();
+        let mut over = Vec::new();
         for (index, app) in self.apps.iter().enumerate() {
             if !launchable(app) {
                 continue;
             }
+            if app.is_over() {
+                if over.len() < limit && crate::search::over_allowed(&app.search.entry, query) {
+                    over.push(Hit { index, score: 0, recent_rank: usize::MAX });
+                }
+                continue;
+            }
             if app.source == "start-apps"
-                && is_broad_vs_tool_match(&app.search.normalized_name, &needle)
+                && !query.normalized.is_empty()
+                && is_broad_vs_tool_match(app.search.normalized_name(), &query.normalized)
             {
                 continue;
             }
-            if let Some(score) = score_fields(&app.search, &needle, &tokens) {
-                hits.push(Hit { index, score });
+            if let Some(score) = crate::search::score_prepared(&app.search.entry, query) {
+                let recent_rank = if recent_cmd_keys.is_empty() {
+                    usize::MAX
+                } else {
+                    recent_rank(recent_cmd_keys, &app.recent_key())
+                };
+                hits.push(Hit { index, score, recent_rank });
             }
         }
         hits.sort_by(|left, right| {
@@ -971,7 +907,11 @@ impl Index {
                 compare_names_zh(&self.apps[left.index].name, &self.apps[right.index].name)
             })
         });
+        if !recent_cmd_keys.is_empty() {
+            hits.sort_by_key(|hit| hit.recent_rank);
+        }
         hits.truncate(limit);
+        hits.extend(over.into_iter().take(limit.saturating_sub(hits.len())));
         hits
     }
 }
@@ -1136,26 +1076,29 @@ struct SearchWord {
 }
 
 fn title_words(title: &str) -> Vec<SearchWord> {
-    let mut words = Vec::new();
-    let mut word: Option<SearchWord> = None;
-    for (offset, ch) in title.char_indices() {
-        if ch.is_alphanumeric() {
-            let word = word.get_or_insert_with(|| SearchWord {
+    crate::search::split_words_with_spans(title)
+        .into_iter()
+        .filter_map(|span| {
+            let mut word = SearchWord {
                 text: String::new(),
                 characters: Vec::new(),
-            });
-            let start = word.text.len();
-            word.text.extend(ch.to_lowercase());
-            word.characters
-                .push((start..word.text.len(), offset..offset + ch.len_utf8()));
-        } else if let Some(word) = word.take() {
-            words.push(word);
-        }
-    }
-    if let Some(word) = word {
-        words.push(word);
-    }
-    words
+            };
+            for (local_offset, ch) in span.text.char_indices() {
+                let normalized = normalize_search_text(&ch.to_string());
+                if normalized.is_empty() {
+                    continue;
+                }
+                let start = word.text.len();
+                word.text.push_str(&normalized);
+                let original_start = span.range.start + local_offset;
+                word.characters.push((
+                    start..word.text.len(),
+                    original_start..original_start + ch.len_utf8(),
+                ));
+            }
+            (!word.text.is_empty()).then_some(word)
+        })
+        .collect()
 }
 
 fn word_match_ranges(
@@ -1209,11 +1152,16 @@ fn word_match_ranges(
 
 /// Map the same visible-title matches used by search back to UTF-8 title ranges.
 pub fn match_highlight_ranges(title: &str, query: &str) -> Vec<std::ops::Range<usize>> {
-    let needle = normalize_search_text(query.trim());
+    let trimmed = query.trim();
+    if trimmed.is_empty() {
+        return Vec::new();
+    }
+    let needle = normalize_search_text(trimmed);
     if needle.is_empty() {
         return Vec::new();
     }
 
+    // 1. 优先精确/原文可见文本匹配（包含 NFKD 去重音容错）
     let mut direct = MappedSearchText::default();
     for (offset, ch) in title.char_indices() {
         direct.push(&ch.to_string(), offset..offset + ch.len_utf8());
@@ -1221,46 +1169,78 @@ pub fn match_highlight_ranges(title: &str, query: &str) -> Vec<std::ops::Range<u
     if let Some(ranges) = direct.find(&needle) {
         return ranges;
     }
+    if trimmed.chars().count() > crate::search::MAX_FUZZY_QUERY_CHARS {
+        return Vec::new();
+    }
 
-    let tokens = search_tokens(query);
+    // 2. 驼峰/分词多词前缀与英文首字母匹配（如 `dsh` -> `DeepSeek Harness`, `pc` -> `PyCharm`）
+    let tokens = search_tokens(trimmed);
+    let words = title_words(title);
     if !tokens.is_empty() {
-        if let Some(ranges) = word_match_ranges(&tokens, &title_words(title), 0, 0) {
+        if let Some(ranges) = word_match_ranges(&tokens, &words, 0, 0) {
             return merge_highlight_ranges(ranges);
         }
     }
-
-    let mut full = MappedSearchText::default();
-    let mut initials = MappedSearchText::default();
-    let mut offset = 0;
-    while offset < title.len() {
-        if let Some((phrase, readings)) = PHRASES
-            .iter()
-            .find(|(phrase, _)| title[offset..].starts_with(phrase))
-        {
-            for ((position, ch), reading) in phrase.char_indices().zip(readings.iter()) {
-                let original = offset + position..offset + position + ch.len_utf8();
-                full.push(reading, original.clone());
-                if let Some(first) = reading.chars().next() {
-                    initials.push(&first.to_string(), original);
+    // 支持非前缀的英文首字母窗口命中（如 `sc` -> `Visual Studio Code` 中的 `S`/`C`）
+    if tokens.len() == 1 && needle.len() >= 2 && needle.len() < 10 && words.len() >= 2 {
+        let mut en_initials = MappedSearchText::default();
+        for word in &words {
+            if let Some((_, first_range)) = word.characters.first() {
+                if let Some(first_ch) = word.text.chars().next() {
+                    if first_ch.is_ascii_alphanumeric() {
+                        en_initials.push(&first_ch.to_string(), first_range.clone());
+                    }
                 }
             }
-            offset += phrase.len();
+        }
+        if let Some(ranges) = en_initials.find(&needle) {
+            return ranges;
+        }
+    }
+
+    // 3. 拼音音节起点对齐匹配与拼音/混合首字母匹配（杜绝 `PingAn` 误高亮 `gan`）
+    let atoms = crate::search::extract_pinyin_atoms(title);
+    if atoms.is_empty() {
+        return Vec::new();
+    }
+    let mut full = MappedSearchText::default();
+    let mut atom_starts: Vec<usize> = Vec::with_capacity(atoms.len());
+    let mut initials = MappedSearchText::default();
+    for atom in &atoms {
+        atom_starts.push(full.text.len());
+        full.push(&atom.reading, atom.original.clone());
+        if let Some(first) = atom.reading.chars().next() {
+            let first_original = if atom.from_cjk {
+                atom.original.clone()
+            } else {
+                let first_len = title[atom.original.clone()]
+                    .chars()
+                    .next()
+                    .map_or(0, char::len_utf8);
+                atom.original.start..(atom.original.start + first_len)
+            };
+            initials.push(&first.to_string(), first_original);
+        }
+    }
+
+    for (start_pos, _) in full.text.match_indices(&needle) {
+        if !atom_starts.contains(&start_pos) {
             continue;
         }
-        let ch = title[offset..].chars().next().unwrap();
-        let reading = syllable(ch)
-            .map(str::to_string)
-            .unwrap_or_else(|| ch.to_string());
-        let original = offset..offset + ch.len_utf8();
-        full.push(&reading, original.clone());
-        if let Some(first) = reading.chars().next() {
-            initials.push(&first.to_string(), original);
+        let end_pos = start_pos + needle.len();
+        let ranges = merge_highlight_ranges(
+            full.spans
+                .iter()
+                .filter(|(normalized, _)| normalized.start < end_pos && normalized.end > start_pos)
+                .map(|(_, original)| original.clone())
+                .collect(),
+        );
+        if !ranges.is_empty() {
+            return ranges;
         }
-        offset += ch.len_utf8();
     }
-    full.find(&needle)
-        .or_else(|| initials.find(&needle))
-        .unwrap_or_default()
+
+    initials.find(&needle).unwrap_or_default()
 }
 
 fn add_alias(aliases: &mut Vec<String>, value: &str) {
@@ -1274,6 +1254,7 @@ fn add_alias(aliases: &mut Vec<String>, value: &str) {
 }
 
 fn merge_duplicate(existing: &mut AppEntry, incoming: AppEntry) {
+    let over = existing.is_over() || incoming.is_over();
     let preferred_is_incoming =
         source_priority(&incoming.source) > source_priority(&existing.source);
     let mut aliases = existing.aliases.clone();
@@ -1290,113 +1271,34 @@ fn merge_duplicate(existing: &mut AppEntry, incoming: AppEntry) {
     } else {
         existing.aliases = aliases;
     }
-    existing.search = SearchFields::new(&existing.name, &existing.aliases, "");
+    existing.search = SearchFields::new(&existing.name, &existing.aliases, over);
 }
 
-fn matches_word_initials(
-    query: &[String],
-    name: &[String],
-    query_index: usize,
-    name_index: usize,
-) -> bool {
-    if query_index == query.len() {
-        return true;
-    }
-    if name_index >= name.len() {
-        return false;
-    }
-    let token = &query[query_index];
-    if name[name_index].starts_with(token)
-        && matches_word_initials(query, name, query_index + 1, name_index + 1)
-    {
-        return true;
-    }
-
-    let mut initials = String::new();
-    for end in name_index..name.len() {
-        if let Some(first) = name[end].chars().next() {
-            initials.push(first);
-        }
-        if initials == *token && matches_word_initials(query, name, query_index + 1, end + 1) {
-            return true;
-        }
-        if initials.len() >= token.len() {
-            break;
-        }
-    }
-    false
-}
-
-/// Scores website and feature entries with the same name, alias and pinyin
-/// matching used for local applications.
+/// Scores website and feature entries with the same 6-bucket matching used for local applications.
+#[cfg(test)]
 pub fn score_entry(name: &str, aliases: &[String], extra: &str, needle: &str) -> Option<i32> {
-    let normalized_needle = normalize_search_text(needle);
-    if normalized_needle.is_empty() {
-        return None;
-    }
-    let fields = SearchFields::new(name, aliases, extra);
-    score_fields(&fields, &normalized_needle, &search_tokens(needle))
+    let query = crate::search::PreparedQuery::new(needle)?;
+    score_entry_prepared(name, &[], aliases, extra, &query)
 }
 
-fn score_fields(fields: &SearchFields, needle: &str, tokens: &[String]) -> Option<i32> {
-    let rank = if fields.normalized_name == needle {
-        0
-    } else if fields.normalized_name.starts_with(needle) {
-        1
-    } else if fields
-        .normalized_aliases
-        .iter()
-        .any(|alias| alias == needle)
-    {
-        2
-    } else if matches_word_initials(tokens, &fields.name_tokens, 0, 0) {
-        3
-    } else if fields.normalized_name.contains(needle) {
-        4
-    } else if fields
-        .normalized_aliases
-        .iter()
-        .any(|alias| alias.starts_with(needle))
-    {
-        5
-    } else if fields.pinyin.starts_with(needle) {
-        6
-    } else if fields.pinyin.contains(needle) {
-        7
-    } else if fields.initials.starts_with(needle) {
-        8
-    } else if fields.initials.contains(needle) {
-        9
-    } else if fields
-        .alias_full_pinyin
-        .iter()
-        .any(|alias| alias.starts_with(needle))
-    {
-        10
-    } else if fields
-        .alias_full_pinyin
-        .iter()
-        .any(|alias| alias.contains(needle))
-    {
-        11
-    } else if fields
-        .alias_initials
-        .iter()
-        .any(|alias| alias.starts_with(needle))
-    {
-        12
-    } else if fields
-        .alias_initials
-        .iter()
-        .any(|alias| alias.contains(needle))
-    {
-        13
-    } else if fields.normalized_text.contains(needle) {
-        14
-    } else {
-        return None;
-    };
-    Some(1000 - rank * 50)
+/// 使用预解析查询对网址或插件功能打分（支持独立高权重的插件 `commands` 列表）。
+pub fn score_entry_prepared(
+    name: &str,
+    commands: &[String],
+    aliases: &[String],
+    extra: &str,
+    query: &crate::search::PreparedQuery,
+) -> Option<i32> {
+    if query.is_long {
+        // 未缓存的网址和插件只需归一化主名及描述，无需构造拼音和别名键。
+        return crate::search::score_long_query(
+            &normalize_search_text(name),
+            &normalize_search_text(extra),
+            &query.normalized,
+        );
+    }
+    let entry = crate::search::PreparedEntry::new(name, commands, aliases, extra);
+    crate::search::score_prepared(&entry, query)
 }
 
 /// Uses the same zh-CN collation as the WPF launcher for equal-rank results.
@@ -1575,7 +1477,15 @@ pub(crate) fn refresh_shortcuts() -> bool {
             let Some(name) = path.file_stem().and_then(|value| value.to_str()) else { continue };
             let name = name.to_string();
             let path = path.to_string_lossy().into_owned();
-            found.push(AppEntry { id: stable_app_id(&format!("desktop:{path}")), name: name.clone(), aliases: Vec::new(), source: "start-apps".into(), launch: Launch::Shortcut { path, arguments: String::new(), working_directory: String::new() }, icon_reference: String::new(), search: SearchFields::new(&name, &[], "") });
+            found.push(AppEntry {
+                id: stable_app_id(&format!("desktop:{path}")),
+                name: name.clone(),
+                aliases: Vec::new(),
+                source: "start-apps".into(),
+                launch: Launch::Shortcut { path, arguments: String::new(), working_directory: String::new() },
+                icon_reference: String::new(),
+                search: SearchFields::new(&name, &[], false),
+            });
         }
     }
     let current: std::collections::HashSet<String> = found.iter().map(|entry| entry.name.to_lowercase()).collect();
@@ -1609,7 +1519,7 @@ pub fn try_global() -> Option<Arc<Index>> {
 }
 
 pub fn load_and_refresh(profile: &std::path::Path, mut ready: impl FnMut()) {
-    let path = profile.join("rust-app-index-v1.json");
+    let path = profile.join("rust-app-index-v2.json");
     let cached = std::fs::read(&path).ok()
         .and_then(|data| serde_json::from_slice::<Index>(&data).ok())
         .map(|mut index| {
@@ -1643,7 +1553,7 @@ fn refresh_catalog(profile: &std::path::Path) -> bool {
         }
         if let Some(data) = data {
             let _ = std::fs::create_dir_all(profile);
-            let _ = std::fs::write(profile.join("rust-app-index-v1.json"), data);
+            let _ = std::fs::write(profile.join("rust-app-index-v2.json"), data);
         }
         return true;
     }
@@ -1735,6 +1645,79 @@ mod tests {
     }
 
     #[test]
+    fn recent_search_precedes_weight_and_limit_but_never_adds_nonmatches() {
+        let index = catalog_fixture("recentCatalog");
+        let q = crate::search::PreparedQuery::new("trans").unwrap();
+        let plain = index.search_prepared(&q, 8, &[]);
+        assert_eq!(plain.iter().map(|h| h.index).collect::<Vec<_>>(), [0, 1, 3]);
+        assert!(plain[0].score > plain[1].score);
+        let recent = [3, 2, 1, 0].map(|i| index.apps[i].recent_key());
+        let hits = index.search_prepared(&q, 1, &recent);
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].index, 1);
+        assert_eq!(hits[0].score, plain[1].score);
+        let hits = index.search_prepared(&q, 8, &recent);
+        assert_eq!(hits.iter().map(|h| h.index).collect::<Vec<_>>(), [1, 0, 3]);
+    }
+
+    #[test]
+    fn over_search_appends_after_normal_matches() {
+        let index = over_fixture();
+        let hits = index.search("dsh", 8);
+        assert_eq!(hits.iter().map(|h| index.apps[h.index].name.as_str()).collect::<Vec<_>>(),
+                   ["DeepSeek Harness", "翻译", "文件搜索"]);
+        assert!(hits[0].score > 0);
+        assert!(hits[1..].iter().all(|h| h.score == 0));
+    }
+
+    fn catalog_fixture(name: &str) -> Index {
+        let fixtures: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../tests/fixtures/launcher-parity.json"
+        )).unwrap();
+        Index::from_json(&fixtures[name].to_string(), "test").unwrap()
+    }
+
+    fn over_fixture() -> Index {
+        catalog_fixture("overCatalog")
+    }
+
+    #[test]
+    fn over_search_returns_only_launchable_fallbacks_without_matches() {
+        let index = over_fixture();
+        for query in ["zzzz", "翻译", "文件搜索", &"x".repeat(81)] {
+            let hits = index.search(query, 8);
+            assert_eq!(hits.iter().map(|h| index.apps[h.index].name.as_str()).collect::<Vec<_>>(),
+                       ["翻译", "文件搜索"]);
+            assert!(hits.iter().all(|h| h.score == 0));
+        }
+        assert!(index.search("   ", 8).is_empty());
+    }
+
+    #[test]
+    fn over_search_uses_only_remaining_slots() {
+        let index = over_fixture();
+        let hits = index.search("d", 3);
+        assert_eq!(hits.len(), 3);
+        assert!(hits[..2].iter().all(|h| h.score > 0));
+        assert_eq!(index.apps[hits[2].index].name, "翻译");
+        assert!(index.search("d", 2).iter().all(|h| h.score > 0));
+        assert!(index.search("zzzz", 0).is_empty());
+    }
+
+    #[test]
+    fn over_search_cache_defaults_to_false_for_legacy_entries() {
+        let mut cache = serde_json::to_value(over_fixture()).unwrap();
+        let restored: Index = serde_json::from_value(cache.clone()).unwrap();
+        assert_eq!(restored.search("zzzz", 8).len(), 2);
+        for app in cache["apps"].as_array_mut().unwrap() {
+            app["search"]["entry"].as_object_mut().unwrap().remove("over");
+        }
+        let legacy: Index = serde_json::from_value(cache).unwrap();
+        assert!(legacy.search("zzzz", 8).is_empty());
+        assert_eq!(legacy.search("翻译", 8).len(), 1);
+    }
+
+    #[test]
     fn cached_catalog_preserves_search_and_launch_data() {
         let source = Index::from_json(r#"{"schemaVersion":1,"apps":[{"id":"demo","name":"微信","source":"desktop","aliases":[],"target":{"kind":"executable","path":"C:\\demo.exe"}}]}"#, "test").unwrap();
         let bytes = serde_json::to_vec(&source).unwrap();
@@ -1780,6 +1763,56 @@ mod tests {
         assert_eq!(highlighted("📁 Café 设置", "cafe"), vec!["Café"]);
         assert_eq!(highlighted("翻译", "unrelated"), Vec::<&str>::new());
         assert_eq!(highlighted("Google Chrome", ""), Vec::<&str>::new());
+    }
+
+    #[test]
+    fn highlight_supports_camel_initials_mixed_scripts_and_syllable_boundaries() {
+        assert_eq!(highlighted("DeepSeek Harness", "dsh"), vec!["D", "S", "H"]);
+        assert_eq!(highlighted("PyCharm", "pc"), vec!["P", "C"]);
+        assert_eq!(highlighted("微信 WeChat", "wxwc"), vec!["微信", "W", "C"]);
+        assert_eq!(highlighted("平安", "gan"), Vec::<&str>::new());
+        assert_eq!(highlighted("平安", "an"), vec!["安"]);
+    }
+
+    #[test]
+    fn index_search_keeps_long_normalized_substrings() {
+        let query = "document viewer ".repeat(6);
+        let name = format!("My {}Tool", "Document-Viewer ".repeat(6));
+        let snapshot = serde_json::json!({
+            "schemaVersion": 1,
+            "apps": [{
+                "id": "viewer", "name": name, "aliases": [], "source": "start-apps",
+                "target": {"kind": "executable", "path": "C:\\viewer.exe"}
+            }]
+        });
+        let index = Index::from_json(&snapshot.to_string(), "test").unwrap();
+        let hits = index.search(&query, 8);
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].score, 20);
+        assert_eq!(highlighted(&name, &query).concat(), "DocumentViewer".repeat(6));
+    }
+
+    #[test]
+    fn index_search_ranks_camel_initials_above_infix_and_respects_polyphonic_phrases() {
+        let snapshot = r#"{
+            "schemaVersion": 1,
+            "apps": [
+                {"id":"a1","name":"Spreadsheet Compare 2013","aliases":[],"source":"start-apps","target":{"kind":"executable","path":"C:\\a.exe"}},
+                {"id":"a2","name":"DeepSeek Harness","aliases":[],"source":"start-apps","target":{"kind":"executable","path":"C:\\b.exe"}},
+                {"id":"a3","name":"平安银行","aliases":[],"source":"start-apps","target":{"kind":"executable","path":"C:\\c.exe"}},
+                {"id":"a4","name":"系统还原","aliases":[],"source":"system","target":{"kind":"executable","path":"C:\\d.exe"}}
+            ]
+        }"#;
+        let index = Index::from_json(snapshot, "test").unwrap();
+        let restored: Index = serde_json::from_slice(&serde_json::to_vec(&index).unwrap()).unwrap();
+
+        let dsh = restored.search("dsh", 8);
+        assert_eq!(dsh.len(), 2);
+        assert_eq!(restored.apps[dsh[0].index].name, "DeepSeek Harness");
+        assert_eq!(restored.apps[dsh[1].index].name, "Spreadsheet Compare 2013");
+
+        assert!(restored.search("gan", 8).is_empty());
+        assert_eq!(restored.apps[restored.search("xthy", 8)[0].index].name, "系统还原");
     }
 
     #[test]
@@ -1867,6 +1900,7 @@ mod tests {
             .iter()
             .enumerate()
             .map(|(i, name)| CatalogApp {
+                over: false,
                 id: format!("test-{i}"),
                 name: (*name).to_string(),
                 aliases: Vec::new(),

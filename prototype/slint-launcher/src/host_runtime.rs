@@ -37,6 +37,7 @@ pub enum HostEvent {
     },
     TemporaryWindowToggleHandled(bool),
     Websites(serde_json::Value),
+    FeatureLaunched { plugin: String, feature: String },
     Result {
         request_id: String,
         plugin: String,
@@ -602,9 +603,17 @@ mod tests {
             );
             let (events, receiver) = mpsc::channel();
             run(command, &mut session, &ownership, &events).unwrap();
+            if accepted {
+                assert!(matches!(
+                    receiver.recv().unwrap(),
+                    HostEvent::FeatureLaunched { plugin, feature }
+                        if plugin == "test.plugin" && feature == "open"
+                ));
+            }
             assert!(
                 matches!(receiver.recv().unwrap(), HostEvent::SessionEnded(id) if id == previous)
             );
+            assert!(receiver.try_recv().is_err());
             assert!(
                 ownership.has_owners(),
                 "reopened native surface must still own Manager"
@@ -839,6 +848,83 @@ fn graceful_shutdown_link(link: &mut Link) {
     link.host.kill();
 }
 
+/// 当所有权已归零或重试彻底耗尽时，清理作废的待执行命令并释放其绑定的会话所有权，
+/// 避免监管循环空转、误重放旧命令或泄漏 UI 层的 pending_handoff。
+fn discard_pending_command(
+    command: HostCommand,
+    ownership: &webtools_ipc::HostOwnership,
+    events: &Sender<HostEvent>,
+    reason: &str,
+) {
+    match command {
+        HostCommand::Shutdown | HostCommand::SyncOwnership | HostCommand::McpWake => {}
+        HostCommand::ToggleCurrentTemporaryWindow { .. } => {
+            let _ = events.send(HostEvent::TemporaryWindowToggleHandled(false));
+        }
+        HostCommand::OpenPage {
+            end_session_after, ..
+        }
+        | HostCommand::Invoke {
+            end_session_after, ..
+        }
+        | HostCommand::Translation {
+            end_session_after, ..
+        } => {
+            if let Some(id) = end_session_after {
+                ownership.end_session(&id);
+                let _ = events.send(HostEvent::SessionEnded(id));
+            }
+        }
+        HostCommand::CancelResult { session_id, .. } => {
+            ownership.end_session(&session_id);
+            let _ = events.send(HostEvent::SessionEnded(session_id));
+        }
+        HostCommand::ScheduledTask { task, store, owner } => {
+            let _ = store.lock().unwrap().record_result(
+                &task.plugin_id,
+                &task.code,
+                Some(reason.to_string()),
+            );
+            ownership.end_session(&owner);
+        }
+        HostCommand::PreviewTranslation { request_id, .. } => {
+            let _ = events.send(HostEvent::PreviewFinished {
+                request_id,
+                status: "failed".into(),
+                reason: reason.into(),
+            });
+        }
+        HostCommand::AIConsentDecision { .. } => {}
+    }
+}
+
+/// 在冷启动 spawn Electron 前，把队列头部多余的 `SyncOwnership` 折叠掉，
+/// 尽量取到紧随其后的首条真实业务命令，以便推导 `WEBTOOLS_INITIAL_SURFACE`。
+/// 若遇到 `Shutdown` 返回 `true` 通知外层退出。
+fn coalesce_pending_before_spawn(
+    pending: &mut Option<HostCommand>,
+    rx: &Receiver<HostCommand>,
+    events: &Sender<HostEvent>,
+) -> bool {
+    while pending.is_none() || matches!(pending.as_ref(), Some(HostCommand::SyncOwnership)) {
+        match rx.try_recv() {
+            Ok(HostCommand::Shutdown) => return true,
+            Ok(HostCommand::SyncOwnership) => {
+                *pending = Some(HostCommand::SyncOwnership);
+            }
+            Ok(HostCommand::ToggleCurrentTemporaryWindow { .. }) => {
+                let _ = events.send(HostEvent::TemporaryWindowToggleHandled(false));
+            }
+            Ok(command) => {
+                *pending = Some(command);
+                break;
+            }
+            Err(_) => break,
+        }
+    }
+    false
+}
+
 /// 判定冷启动命令是否适合提示 Electron 边建连边预建隐藏 Manager 窗口。
 pub(crate) fn initial_surface_hint_for_command(command: &HostCommand) -> Option<&'static str> {
     if matches!(
@@ -883,20 +969,27 @@ fn supervise(
         }
         if matches!(pending.as_ref(), Some(HostCommand::Shutdown)) { return; }
         if !ownership.has_owners() {
-            match pending
-                .take()
-                .or_else(|| wait_for_command(&rx, &ownership, &cancelled, &events))
-            {
+            if let Some(stale) = pending.take() {
+                if matches!(stale, HostCommand::Shutdown) {
+                    return;
+                }
+                discard_pending_command(stale, &ownership, &events, "session-cancelled");
+            }
+            match wait_for_command(&rx, &ownership, &cancelled, &events) {
                 Some(HostCommand::Shutdown) | None => return,
                 Some(HostCommand::SyncOwnership) if !ownership.has_owners() => continue,
                 Some(HostCommand::ToggleCurrentTemporaryWindow { .. }) => {
                     let _ = events.send(HostEvent::TemporaryWindowToggleHandled(false));
                     continue;
                 }
-                Some(command) => pending = Some(command),
-            }
-            if !ownership.has_owners() {
-                continue;
+                Some(command) => {
+                    if ownership.has_owners() {
+                        pending = Some(command);
+                    } else {
+                        discard_pending_command(command, &ownership, &events, "session-cancelled");
+                        continue;
+                    }
+                }
             }
         }
         if attempt > 0 {
@@ -909,11 +1002,24 @@ fn supervise(
                 if !ownership.has_owners() { break; }
                 std::thread::sleep(Duration::from_millis(5));
             }
-            if !ownership.has_owners() { attempt=0; continue; }
+            if !ownership.has_owners() {
+                if let Some(stale) = pending.take() {
+                    if matches!(stale, HostCommand::Shutdown) {
+                        return;
+                    }
+                    discard_pending_command(stale, &ownership, &events, "session-cancelled");
+                }
+                attempt = 0;
+                continue;
+            }
         }
-        let surface_hint = initial_surface_hint
-            .take()
-            .or_else(|| pending.as_ref().and_then(initial_surface_hint_for_command));
+        if coalesce_pending_before_spawn(&mut pending, &rx, &events) {
+            return;
+        }
+        let surface_hint = pending
+            .as_ref()
+            .and_then(initial_surface_hint_for_command)
+            .or_else(|| initial_surface_hint.take());
         // 只要真正开始拉起 Electron，就立即中止后台缓存预读线程，避免抢盘。
         prefetch_cancelled.store(true, Ordering::Relaxed);
         let Some(mut link) = open_link(
@@ -931,8 +1037,14 @@ fn supervise(
             mcp_handler.clone(),
         ) else {
             connected.store(false, Ordering::SeqCst);
-        crate::clipboard_history::set_subscription_enabled(false);
+            crate::clipboard_history::set_subscription_enabled(false);
             if !ownership.has_owners() {
+                if let Some(stale) = pending.take() {
+                    if matches!(stale, HostCommand::Shutdown) {
+                        return;
+                    }
+                    discard_pending_command(stale, &ownership, &events, "session-cancelled");
+                }
                 attempt = 0;
                 continue;
             }
@@ -940,16 +1052,26 @@ fn supervise(
             if attempt >= MAX_ATTEMPTS {
                 if mcp_dispatch.lock().unwrap().has_work() {
                     mcp_dispatch.lock().unwrap().disconnect();
-                    if matches!(pending.as_ref(),Some(HostCommand::McpWake)) { pending=None; }
-                    attempt=0; continue;
+                    if matches!(pending.as_ref(), Some(HostCommand::McpWake)) {
+                        pending = None;
+                    }
+                    attempt = 0;
+                    continue;
                 }
                 eprintln!("host: manager never started after {MAX_ATTEMPTS} attempts");
-                let _ = events.send(HostEvent::Disconnected("manager did not start".into()));
-                if matches!(pending.as_ref(), Some(HostCommand::ScheduledTask { .. })) {
-                    if let Some(HostCommand::ScheduledTask { task, store, owner }) = pending.take() {
-                        let _ = store.lock().unwrap().record_result(&task.plugin_id, &task.code, Some("Electron Host did not start after bounded retries".into()));
-                        ownership.end_session(&owner);
+                if let Some(failed) = pending.take() {
+                    if matches!(failed, HostCommand::Shutdown) {
+                        return;
                     }
+                    discard_pending_command(
+                        failed,
+                        &ownership,
+                        &events,
+                        "Electron Host did not start after bounded retries",
+                    );
+                }
+                let _ = events.send(HostEvent::Disconnected("manager did not start".into()));
+                if !ownership.has_owners() {
                     attempt = 0;
                     continue;
                 }
@@ -995,10 +1117,16 @@ fn supervise(
         if !lost.is_empty() {
             electron_pid.store(0, Ordering::SeqCst);
             connected.store(false, Ordering::SeqCst);
-        crate::clipboard_history::set_subscription_enabled(false);
+            crate::clipboard_history::set_subscription_enabled(false);
             link.host.kill();
             mcp_dispatch.lock().unwrap().disconnect();
             if !ownership.has_owners() {
+                if let Some(stale) = pending.take() {
+                    if matches!(stale, HostCommand::Shutdown) {
+                        return;
+                    }
+                    discard_pending_command(stale, &ownership, &events, "session-cancelled");
+                }
                 attempt = 0;
                 continue;
             }
@@ -1110,14 +1238,16 @@ fn supervise(
         if manager_requested_exit {
             // An ownership-sync acknowledgement may announce exiting before
             // Electron's before-quit handler asks us to acknowledge closing.
-            // Keep servicing that handshake while it completes its normal exit.
-            while link.host.is_running() {
+            // Keep servicing that handshake while it completes its normal exit,
+            // with a strict upper bound so a hung Electron process cannot stall supervision.
+            let exit_deadline = Instant::now() + Duration::from_secs(3);
+            while link.host.is_running() && Instant::now() < exit_deadline {
                 if link.session.pump(Duration::from_millis(20)).is_err() {
                     break;
                 }
             }
-            if let Err(error) = link.host.wait_for_exit() {
-                eprintln!("host: Manager exit wait failed: {error}");
+            if let Err(error) = link.host.wait_for_exit_timeout(Duration::from_secs(2)) {
+                eprintln!("host: Manager exit wait timed out or failed: {error}");
             }
         }
         link.host.kill();
@@ -1126,7 +1256,14 @@ fn supervise(
         } else { mcp_dispatch.lock().unwrap().disconnect(); }
         if manager_requested_exit || !ownership.has_owners() {
             attempt = 0;
-            if matches!(pending.as_ref(), Some(HostCommand::SyncOwnership)) {
+            if !ownership.has_owners() {
+                if let Some(stale) = pending.take() {
+                    if matches!(stale, HostCommand::Shutdown) {
+                        return;
+                    }
+                    discard_pending_command(stale, &ownership, &events, "session-cancelled");
+                }
+            } else if matches!(pending.as_ref(), Some(HostCommand::SyncOwnership)) {
                 pending = None;
             }
             continue;
@@ -1136,9 +1273,24 @@ fn supervise(
         attempt += 1;
         if attempt >= MAX_ATTEMPTS {
             eprintln!("host: reconnect attempts exhausted");
+            if let Some(failed) = pending.take() {
+                if matches!(failed, HostCommand::Shutdown) {
+                    return;
+                }
+                discard_pending_command(
+                    failed,
+                    &ownership,
+                    &events,
+                    "reconnect attempts exhausted",
+                );
+            }
             let _ = events.send(HostEvent::Disconnected(
                 "reconnect attempts exhausted".into(),
             ));
+            if !ownership.has_owners() {
+                attempt = 0;
+                continue;
+            }
             return;
         }
     }
@@ -1159,8 +1311,11 @@ fn wait_for_command(
             Ok(HostCommand::ToggleCurrentTemporaryWindow { .. }) => {
                 let _ = events.send(HostEvent::TemporaryWindowToggleHandled(false));
             }
+            Ok(HostCommand::SyncOwnership) if !ownership.has_owners() => {}
             Ok(command) if ownership.has_owners() => return Some(command),
-            Ok(_) => {}
+            Ok(command) => {
+                discard_pending_command(command, ownership, events, "session-cancelled");
+            }
             Err(RecvTimeoutError::Timeout) => {}
             Err(RecvTimeoutError::Disconnected) => return None,
         }
@@ -1193,16 +1348,28 @@ fn open_link(
         digits[digits.len().saturating_sub(10)..].to_string()
     );
     let temp_root = crate::config::profile_root().join("runtime");
-    std::fs::create_dir_all(&temp_root).ok()?;
+    if let Err(error) = std::fs::create_dir_all(&temp_root) {
+        eprintln!("host: failed to create runtime dir {}: {error}", temp_root.display());
+        return None;
+    }
     let pipe = format!("WebTools.NativeHost.Manager.v1.Phase4E.{run_id}");
     let profile = temp_root.join("wt-manager-profile");
-    std::fs::create_dir_all(&profile).ok()?;
+    if let Err(error) = std::fs::create_dir_all(&profile) {
+        eprintln!("host: failed to create manager profile dir {}: {error}", profile.display());
+        return None;
+    }
 
-    let server = webtools_ipc::PipeServer::bind(&pipe).ok()?;
+    let server = match webtools_ipc::PipeServer::bind(&pipe) {
+        Ok(server) => server,
+        Err(error) => {
+            eprintln!("host: failed to bind pipe {pipe}: {error}");
+            return None;
+        }
+    };
     let options = webtools_ipc::HostOptions {
         exe: exe.into(),
         args: args.to_vec(),
-        pipe,
+        pipe: pipe.clone(),
         token: None,
         profile,
         trace_dir: None,
@@ -1210,14 +1377,29 @@ fn open_link(
         idle_grace_ms: Some(idle_grace.as_millis() as u64),
         initial_surface_hint,
     };
-    let mut host = webtools_ipc::HostProcess::launch(&options).ok()?;
+    let mut host = match webtools_ipc::HostProcess::launch(&options) {
+        Ok(host) => host,
+        Err(error) => {
+            eprintln!("host: failed to launch Manager {}: {error}", options.exe.display());
+            return None;
+        }
+    };
     let spawned = started.elapsed();
-    let Ok(connection) = server.accept_until_with_tick(cancelled, Duration::from_secs(20), || {
+    let connection = match server.accept_until_with_tick(cancelled, Duration::from_secs(20), || {
         mcp_dispatch.lock().unwrap().tick(Instant::now());
         ownership.has_owners()
-    }) else {
-        host.kill();
-        return None;
+    }) {
+        Ok(connection) => connection,
+        Err(error) => {
+            eprintln!(
+                "host: pipe accept failed after {:?} (pipe={pipe}, has_owners={}, cancelled={}): {error}",
+                started.elapsed(),
+                ownership.has_owners(),
+                cancelled.load(Ordering::SeqCst)
+            );
+            host.kill();
+            return None;
+        }
     };
     if connection.client_process_id().ok() != Some(host.pid()) {
         eprintln!("host: rejecting unexpected Manager pipe client");
@@ -1602,6 +1784,12 @@ fn run(
                 let outcome = ack.result.as_ref().and_then(|value| {
                     webtools_ipc::contract::parse_invoke_result(value, &request_id)
                 });
+                if ack.ok && outcome.as_ref().is_some_and(|o| o.accepted() || o.completed()) {
+                    let _ = events.send(HostEvent::FeatureLaunched {
+                        plugin: plugin.clone(),
+                        feature: feature.clone(),
+                    });
+                }
                 match outcome {
                     Some(outcome) => eprintln!(
                         "host: invoke({plugin}:{feature}) status={} reason={} dismiss={} in {:?}",
@@ -1632,6 +1820,12 @@ fn run(
         } => {
             let started = Instant::now();
             let ack = session.translation_prefill(&request_id, &text, source)?;
+            if ack.ok {
+                let _ = events.send(HostEvent::FeatureLaunched {
+                    plugin: "webtools.translation".into(),
+                    feature: "translate-text".into(),
+                });
+            }
             eprintln!(
                 "host: translation-prefill ok={} in {:?}",
                 ack.ok,
@@ -1717,5 +1911,129 @@ mod surface_hint_tests {
             initial_surface_hint_for_command(&HostCommand::SyncOwnership),
             None
         );
+    }
+
+    #[test]
+    fn coalesce_pending_skips_sync_ownership_and_surfaces_manager_hint() {
+        let (tx, rx) = mpsc::channel();
+        let (events, event_rx) = mpsc::channel();
+        tx.send(HostCommand::SyncOwnership).unwrap();
+        tx.send(HostCommand::ToggleCurrentTemporaryWindow {
+            connection_generation: 1,
+        })
+        .unwrap();
+        tx.send(HostCommand::open_page("favorites")).unwrap();
+
+        let mut pending = Some(HostCommand::SyncOwnership);
+        assert!(!coalesce_pending_before_spawn(&mut pending, &rx, &events));
+        assert_eq!(
+            pending.as_ref().and_then(initial_surface_hint_for_command),
+            Some("manager")
+        );
+        assert!(matches!(
+            event_rx.try_recv(),
+            Ok(HostEvent::TemporaryWindowToggleHandled(false))
+        ));
+
+        let mut pending_shutdown = None;
+        tx.send(HostCommand::Shutdown).unwrap();
+        assert!(coalesce_pending_before_spawn(
+            &mut pending_shutdown,
+            &rx,
+            &events
+        ));
+    }
+
+    #[test]
+    fn discard_pending_command_releases_session_and_notifies_events() {
+        let ownership = webtools_ipc::HostOwnership::default();
+        let (events, rx) = mpsc::channel();
+
+        ownership.begin_session("s-open");
+        let cmd = HostCommand::open_page("settings").with_request_ownership(Some("s-open".into()));
+        discard_pending_command(cmd, &ownership, &events, "session-cancelled");
+        assert!(!ownership.has_owners());
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(HostEvent::SessionEnded(id)) if id == "s-open"
+        ));
+
+        let preview = HostCommand::preview_translation("hello".into(), "req-preview".into());
+        discard_pending_command(preview, &ownership, &events, "manager-unavailable");
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(HostEvent::PreviewFinished { request_id, status, reason })
+                if request_id == "req-preview" && status == "failed" && reason == "manager-unavailable"
+        ));
+    }
+
+    #[test]
+    fn failed_launch_retries_release_session_and_keep_supervisor_recoverable() {
+        let ownership = webtools_ipc::HostOwnership::default();
+        let (events, rx) = mpsc::channel();
+        let runtime = HostRuntime::start(
+            r"Z:\nonexistent-webtools-manager-for-test.exe".into(),
+            vec![],
+            Duration::from_secs(30),
+            events,
+            ownership.clone(),
+            Arc::new(Mutex::new(webtools_ipc::state::LauncherStateStore::memory())),
+            webtools_ipc::projection_cache::ProjectionCache::memory(),
+        );
+
+        // 第一轮：触发启动失败并耗尽 MAX_ATTEMPTS，验证所有权自动释放且监管线程不退出。
+        ownership.begin_session("s1");
+        runtime
+            .handle()
+            .send(HostCommand::open_page("favorites").with_request_ownership(Some("s1".into())))
+            .unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(12);
+        let mut s1_ended = false;
+        let mut s1_disconnected = false;
+        while Instant::now() < deadline && !(s1_ended && s1_disconnected) {
+            match rx.recv_timeout(Duration::from_millis(50)) {
+                Ok(HostEvent::SessionEnded(id)) if id == "s1" => s1_ended = true,
+                Ok(HostEvent::Disconnected(reason)) if reason == "manager did not start" => {
+                    s1_disconnected = true;
+                }
+                _ => {}
+            }
+        }
+        assert!(s1_ended, "exhausted launch must emit SessionEnded(s1)");
+        assert!(
+            s1_disconnected,
+            "exhausted launch must emit Disconnected(manager did not start)"
+        );
+        assert!(
+            !ownership.has_owners(),
+            "exhausted launch must release pending session ownership"
+        );
+        assert!(
+            !runtime.is_finished(),
+            "supervisor must stay alive and return to idle after releasing failed session"
+        );
+
+        // 第二轮：再发新请求 s2，验证监管线程完全可恢复且绝不重放 s1。
+        ownership.begin_session("s2");
+        runtime
+            .handle()
+            .send(HostCommand::open_page("settings").with_request_ownership(Some("s2".into())))
+            .unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(12);
+        let mut s2_ended = false;
+        let mut replayed_s1 = false;
+        while Instant::now() < deadline && !s2_ended {
+            match rx.recv_timeout(Duration::from_millis(50)) {
+                Ok(HostEvent::SessionEnded(id)) if id == "s2" => s2_ended = true,
+                Ok(HostEvent::SessionEnded(id)) if id == "s1" => replayed_s1 = true,
+                _ => {}
+            }
+        }
+        runtime.shutdown();
+        assert!(!replayed_s1, "stale session s1 must never be replayed");
+        assert!(s2_ended, "second request s2 must be processed cleanly");
+        assert!(!ownership.has_owners());
     }
 }

@@ -31,6 +31,7 @@ export interface BuiltInResolvedFeature extends ResolvedFeatureBase {
 }
 
 export interface RuntimeResolvedFeature {
+  readonly over?: boolean
   readonly ref: FeatureRef
   readonly sourceKind: 'runtime-v3'
   readonly title: string

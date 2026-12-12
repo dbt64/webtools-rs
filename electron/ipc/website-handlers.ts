@@ -44,6 +44,17 @@ export function registerWebsiteIpcHandlers(ipc: ManagerInvokeRegistry, deps: { i
     if (typeof url !== 'string') return fail('INVALID_URL', '网址格式不正确。')
     try { return { ok: true, data: await deps.websiteMetadata.fetch(url) } } catch (error) { return fail('FETCH_METADATA_FAILED', error instanceof Error ? error.message : '无法获取网站信息。') }
   })
+  managerIpc.handle('websites:cache-metadata', async (_event, id: unknown, metadata: unknown) => {
+    if (typeof id !== 'string' || !isRecord(metadata) || (metadata.title !== undefined && typeof metadata.title !== 'string') || (metadata.favicon !== undefined && typeof metadata.favicon !== 'string')) {
+      return fail('INVALID_METADATA', '网站图标或标题信息无效。')
+    }
+    const result = await deps.websiteService.cacheMetadata(id, {
+      title: metadata.title as string | undefined,
+      favicon: metadata.favicon as string | undefined,
+    })
+    if (result.ok) await deps.onWebsitesChanged()
+    return result
+  })
   managerIpc.handle('websites:open', async (_event, id: unknown) => typeof id === 'string' ? deps.websiteService.open(id) : fail('INVALID_ID', '网址编号无效。'))
   managerIpc.handle('bookmarks:list-folders', () => deps.bookmarkService.listFolders())
   managerIpc.handle('bookmarks:save-folder', async (_event, input: unknown): Promise<IpcResult<Awaited<ReturnType<BookmarkService['saveFolder']>>>> => {

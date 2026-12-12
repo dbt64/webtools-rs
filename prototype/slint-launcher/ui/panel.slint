@@ -1535,13 +1535,15 @@ export component SuperPanel inherits Window {
             }
 
             // 9.5 Explorer Same-Frame Overlay & Slide-Up Drawer (over the 3x3 board)
+            // 当底部存在状态/报错提示条时主动预留其高度与间距，避免抽屉最后一项与 status-box 重叠错位
             if !root.is-capturing && root.explorer-toggle-visible: Rectangle {
+                private property <length> status-reserve: root.status-text == "" ? 0px : (root.status-height + root.pad-bot - 4px);
                 x: 1px;
                 y: root.pad-top + root.hdr-h + 2px;
                 width: parent.width - 2px;
-                height: max(0px, parent.height - (root.pad-top + root.hdr-h + 3px));
-                border-bottom-left-radius: PanelColors.r-card - 1px;
-                border-bottom-right-radius: PanelColors.r-card - 1px;
+                height: max(0px, parent.height - (root.pad-top + root.hdr-h + 3px) - self.status-reserve);
+                border-bottom-left-radius: root.status-text == "" ? PanelColors.r-card - 1px : 0px;
+                border-bottom-right-radius: root.status-text == "" ? PanelColors.r-card - 1px : 0px;
                 clip: true;
 
                 // 半透明雾化遮罩：覆盖在底层九宫格上方，隐约透出底层九宫格，点击任意空白处平滑收起

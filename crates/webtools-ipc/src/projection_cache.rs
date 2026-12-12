@@ -125,6 +125,7 @@ mod tests {
                 plugin_name: "翻译".into(),
                 title: "翻译".into(),
                 commands: vec!["translate".into()],
+                over: false,
                 accepted_contexts: vec![AcceptedContext {
                     min_items: None,
                     kind: ContextKind::Text,
@@ -140,6 +141,23 @@ mod tests {
                 window_filter: None,
             }],
         }
+    }
+
+    #[test]
+    fn legacy_projection_without_over_loads_and_enabled_flag_survives_reload() {
+        let root = root();
+        let cache = ProjectionCache::new(&root);
+        let mut legacy = crate::projection::projection_cache_value(&projection());
+        legacy["features"][0].as_object_mut().unwrap().remove("over");
+        fs::write(root.join("projection.json"), legacy.to_string()).unwrap();
+        let mut loaded = cache.load().projection.unwrap();
+        assert!(!loaded.features[0].over);
+        loaded.features[0].over = true;
+        cache.save(&loaded).unwrap();
+        assert_eq!(cache.load().projection, Some(loaded));
+        legacy["features"][0]["over"] = serde_json::json!("true");
+        assert!(crate::projection::parse_projection(&legacy).is_none());
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

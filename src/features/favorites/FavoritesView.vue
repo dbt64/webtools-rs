@@ -1,9 +1,10 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
-import { ChevronDown, ChevronRight, FolderInput, LayoutGrid, List, MoreVertical, Pencil, Plus, Trash2 } from '@lucide/vue'
+import { ChevronDown, ChevronRight, FolderInput, LayoutGrid, List, MoreVertical, Pencil, Plus, RefreshCw, Trash2 } from '@lucide/vue'
 import type { BookmarkFolder, WebsiteCollection, WebsiteEntry, WebsiteOrderByCollection, WebsiteSaveInput } from '@/shared/domain'
 import BookmarkDialog from '../bookmarks/BookmarkDialog.vue'
 import Favicon from '../bookmarks/Favicon.vue'
+import { resolveFaviconDataUrl } from '../bookmarks/favicon-rasterizer'
 import EntryEditor from '../entries/EntryEditor.vue'
 import DeleteConfirmationDialog from './DeleteConfirmationDialog.vue'
 import FolderNameDialog from './FolderNameDialog.vue'
@@ -47,6 +48,7 @@ const websiteEditorOpen = ref(false)
 const editingWebsite = ref<WebsiteEntry | null>(null)
 const savingWebsite = ref(false)
 const websiteError = ref('')
+const refreshingWebsiteId = ref<string | null>(null)
 const moving = ref<{ website: WebsiteEntry; collection: string } | null>(null)
 const savingMove = ref(false)
 const moveError = ref('')
@@ -199,6 +201,34 @@ async function openWebsite(website: WebsiteEntry, event: MouseEvent): Promise<vo
     if (!result.ok) errorMessage.value = result.error.message
   } catch {
     errorMessage.value = '打开网址失败，请重试。'
+  }
+}
+
+async function refreshWebsiteFavicon(website: WebsiteEntry): Promise<void> {
+  if (refreshingWebsiteId.value) return
+  refreshingWebsiteId.value = website.id
+  errorMessage.value = ''
+  try {
+    const metadata = await window.desktop.fetchWebsiteMetadata(website.url)
+    if (!metadata.ok) {
+      errorMessage.value = metadata.error.message
+      return
+    }
+    const favicon = await resolveFaviconDataUrl(metadata.data)
+    if (!favicon) {
+      errorMessage.value = `未能获取「${website.name}」的网站图标，请确认网络或代理状态后重试。`
+      return
+    }
+    const saved = await window.desktop.cacheWebsiteMetadata(website.id, { favicon })
+    if (!saved.ok) {
+      errorMessage.value = saved.error.message
+      return
+    }
+    await refresh()
+  } catch {
+    errorMessage.value = '重新获取网站图标失败，请重试。'
+  } finally {
+    refreshingWebsiteId.value = null
   }
 }
 
@@ -447,6 +477,7 @@ onBeforeUnmount(() => {
               <details class="favorite-site-menu" name="favorite-site-actions" @keydown.esc.stop.prevent="closeWebsiteMenu">
                 <summary :aria-label="'更多' + website.name + '的操作'" title="更多操作"><MoreVertical :size="15" /></summary>
                 <div class="favorite-site-menu-pop">
+                  <button type="button" :disabled="refreshingWebsiteId === website.id" @click="closeWebsiteMenu($event); refreshWebsiteFavicon(website)"><RefreshCw :size="13" />{{ refreshingWebsiteId === website.id ? '获取图标中…' : '重新获取图标' }}</button>
                   <button type="button" @click="closeWebsiteMenu($event); showWebsiteEditor(website)"><Pencil :size="13" />编辑网址</button>
                   <button type="button" @click="closeWebsiteMenu($event); openMoveDialog(website, group.id)"><FolderInput :size="13" />移至收藏夹</button>
                   <button class="favorite-danger" type="button" @click="closeWebsiteMenu($event); prepareDeletion({ kind: 'website', website })"><Trash2 :size="13" />删除网址</button>

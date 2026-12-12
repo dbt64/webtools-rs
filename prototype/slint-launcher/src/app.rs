@@ -311,6 +311,10 @@ fn target_identity_matches(left: &visual::Target, right: &visual::Target) -> boo
             .get(*left_idx)
             .zip(right_catalog.apps.get(*right_idx))
             .is_some_and(|(a, b)| a.id == b.id),
+        (
+            visual::Target::SavedWebsite { recent_key: a, .. },
+            visual::Target::SavedWebsite { recent_key: b, .. },
+        ) => a == b,
         (visual::Target::Website(a), visual::Target::Website(b))
         | (visual::Target::WebSearch(a), visual::Target::WebSearch(b))
         | (visual::Target::FilePath(a), visual::Target::FilePath(b))
@@ -760,17 +764,34 @@ impl NativeApp {
             });
         });
     }
+    fn record_recent(&self, key: String) {
+        if let Err(error) = self.launcher_state.lock().unwrap().record_recent(key) {
+            eprintln!("search memory: failed to save recent command: {error}");
+        }
+    }
+
+    fn open_launcher_url(&self, url: &str, recent_key: Option<String>) {
+        if crate::shell::open_url(url) {
+            if let Some(key) = recent_key {
+                self.record_recent(key);
+            }
+            self.hide();
+        } else {
+            self.launcher.set_status_is_error(true);
+            self.launcher.set_status("无法打开该网址".into());
+        }
+    }
+
     fn activate_target(&self, target: Option<visual::Target>) {
         match target {
             Some(visual::Target::Application(catalog, index)) => {
                 match catalog.launch(index) {
                     Ok(_) => {
                         let query = self.launcher.get_query().to_string();
-                        let app_id = &catalog.apps[index].id;
-                        if let Err(error) =
-                            self.launcher_state.lock().unwrap().remember(&query, app_id)
-                        {
-                            eprintln!("search memory: failed to remember query: {error}");
+                        let app = &catalog.apps[index];
+                        if let Err(error) = self.launcher_state.lock().unwrap()
+                            .record_app_launch(&query, &app.id, app.recent_key()) {
+                            eprintln!("search memory: failed to record launch: {error}");
                         }
                         self.hide();
                     }
@@ -781,13 +802,11 @@ impl NativeApp {
                     }
                 }
             }
+            Some(visual::Target::SavedWebsite { url, recent_key }) => {
+                self.open_launcher_url(&url, Some(recent_key));
+            }
             Some(visual::Target::Website(url) | visual::Target::WebSearch(url)) => {
-                if crate::shell::open_url(&url) {
-                    self.hide();
-                } else {
-                    self.launcher.set_status_is_error(true);
-                    self.launcher.set_status("无法打开该网址".into());
-                }
+                self.open_launcher_url(&url, None);
             }
             Some(visual::Target::FilePath(path)) => {
                 match crate::file_search::perform_file_operation(&path, 0) {
@@ -846,6 +865,7 @@ impl NativeApp {
             }
             Some(visual::Target::Translation(text)) => self.open_translation(text),
             Some(visual::Target::SearchFiles(query)) => {
+                self.record_recent("webtools.files/search/文件搜索".into());
                 self.clear_clipboard_capsule(false);
                 let file_query = format!("file:{query}");
                 self.launcher.set_query(file_query.clone().into());
@@ -1161,14 +1181,20 @@ impl NativeApp {
         } else {
             None
         };
-        let remembered_app = self.launcher_state.lock().unwrap().remembered(text);
-        let (rows, targets) = visual::build_with_engine(
+        let (remembered_app, recent_apps, recent_cmd_keys) = {
+            let state = self.launcher_state.lock().unwrap();
+            (state.remembered(text), state.recent_app_ids(50), state.recent_cmd_keys().to_vec())
+        };
+        let (rows, targets) = visual::build_with_memory(
             text,
+            crate::index::try_global(),
             &websites,
             &features,
             &settings,
             &self.launcher_icons.borrow(),
             remembered_app.as_deref(),
+            &recent_apps,
+            &recent_cmd_keys,
             engine_override.as_deref(),
         );
         let selected = if preserve_selection {
@@ -1299,14 +1325,19 @@ impl NativeApp {
         eprintln!("app: surface=hidden");
     }
     fn begin_manager_session(&self) -> String {
+        self.begin_manager_session_with_sync(true)
+    }
+    fn begin_manager_session_with_sync(&self, notify_runtime: bool) -> String {
         if let Some(id) = self.active_session.borrow().clone() {
             return id;
         }
         let id = webtools_ipc::new_request_id();
         self.ownership.begin_session(&id);
         self.active_session.replace(Some(id.clone()));
-        if let Some(runtime) = self.runtime.borrow().as_ref() {
-            let _ = runtime.handle().send(HostCommand::SyncOwnership);
+        if notify_runtime {
+            if let Some(runtime) = self.runtime.borrow().as_ref() {
+                let _ = runtime.handle().send(HostCommand::SyncOwnership);
+            }
         }
         id
     }
@@ -1869,7 +1900,7 @@ impl NativeApp {
     }
     fn command(&self, command: HostCommand) -> bool {
         let temporary_session = if self.active_session.borrow().is_none() {
-            Some(self.begin_manager_session())
+            Some(self.begin_manager_session_with_sync(false))
         } else {
             None
         };
@@ -1908,13 +1939,22 @@ impl NativeApp {
         if source == Surface::Launcher {
             self.launcher.set_plugin_loading(true);
         }
-        let session = self.begin_manager_session();
+        // 不提前发送 SyncOwnership，避免在冷启动时抢占队列头部导致
+        // initial_surface_hint_for_command 读不到 OpenPage 而使并行预建窗失效；
+        // 若已有前一个未完成的交接请求，为本次请求分配独立所有权会话，防止前序 SessionEnded 误伤本次交接。
+        let session = if self.pending_handoff.borrow().is_some() {
+            let id = webtools_ipc::new_request_id();
+            self.ownership.begin_session(&id);
+            id
+        } else {
+            self.begin_manager_session_with_sync(false)
+        };
         let command = command.with_request_ownership(Some(session.clone()));
         let request_id = command.request_id().unwrap_or_default().to_owned();
         if !request_id.is_empty() {
             self.pending_handoff.replace(Some(PendingWindowHandoff {
                 request_id,
-                session_id: session,
+                session_id: session.clone(),
                 source,
             }));
             match source {
@@ -1947,7 +1987,11 @@ impl NativeApp {
             if source == Surface::Launcher {
                 self.launcher.set_plugin_loading(false);
             }
-            self.end_manager_session();
+            if self.active_session.borrow().as_deref() == Some(session.as_str()) {
+                self.end_manager_session();
+            } else {
+                self.ownership.end_session(&session);
+            }
             match source {
                 Surface::Launcher => {
                     self.launcher.set_status_is_error(true);
@@ -1982,10 +2026,14 @@ impl NativeApp {
         else {
             return false;
         };
-        let source = match pending.source {
-            Surface::Launcher => crate::window_by_title("WebTools Launcher"),
-            Surface::Panel => crate::window_by_title("WebTools Super Panel"),
-            Surface::Hidden => 0,
+        let source = if self.state.borrow().active == pending.source {
+            match pending.source {
+                Surface::Launcher => crate::window_by_title("WebTools Launcher"),
+                Surface::Panel => crate::window_by_title("WebTools Super Panel"),
+                Surface::Hidden => 0,
+            }
+        } else {
+            0
         };
         if !visual::show_target_and_hide_surface(handle, process_id, source) {
             if pending.source == Surface::Launcher {
@@ -2393,7 +2441,13 @@ impl NativeApp {
                     self.query_preserving_selection(&query);
                 }
             }
-            AppEvent::Dismiss => self.hide(),
+            AppEvent::Dismiss => {
+                if self.pending_handoff.borrow().is_some() {
+                    self.hide_preserving_manager_session();
+                } else {
+                    self.hide();
+                }
+            }
             AppEvent::Escape => self.escape(),
             AppEvent::Quit => {
                 self.quitting.set(true);
@@ -2729,6 +2783,16 @@ impl NativeApp {
                             self.query_preserving_selection(&query);
                         }
                     }
+                    HostEvent::FeatureLaunched { plugin, feature } => {
+                        let rows = self.rows.borrow();
+                        if let Some(row) = rows.iter().find(|row| {
+                            row.plugin_id == plugin && row.feature_id == feature
+                        }) {
+                            self.record_recent(row.recent_key());
+                        } else if plugin == "webtools.translation" && feature == "translate-text" {
+                            self.record_recent("webtools.translation/translate-text/翻译".into());
+                        }
+                    }
                     HostEvent::Websites(websites) => {
                         self.settings.borrow_mut()["websites"] = websites;
                         self.refresh_shortcuts();
@@ -2854,6 +2918,35 @@ impl NativeApp {
                     HostEvent::Disconnected(reason) => {
                         eprintln!("app: Manager disconnected {reason}");
                         self.fallback_pending_focus_to_launcher();
+                        if matches!(
+                            reason.as_str(),
+                            "manager did not start" | "reconnect attempts exhausted"
+                        ) {
+                            self.end_manager_session();
+                            if let Some(pending) = self.pending_handoff.borrow_mut().take() {
+                                if pending.source == Surface::Launcher {
+                                    self.launcher.set_plugin_loading(false);
+                                }
+                                if self.state.borrow().active == pending.source {
+                                    match pending.source {
+                                        Surface::Launcher => {
+                                            self.launcher.set_status_is_error(true);
+                                            self.launcher
+                                                .set_status("窗口未能打开，请重试。".into());
+                                        }
+                                        Surface::Panel => {
+                                            if let Some(panel) = self.panel.borrow().as_ref() {
+                                                panel.ui.set_status_is_error(true);
+                                                panel.ui.set_status_text(
+                                                    "窗口未能打开，请重试。".into(),
+                                                );
+                                            }
+                                        }
+                                        Surface::Hidden => {}
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -3092,7 +3185,11 @@ pub fn run(panel_first: bool) -> Result<(), Box<dyn std::error::Error>> {
                 && app.state.borrow().active == Surface::Launcher
                 && !app.launcher_focus_pending.get()
             {
-                app.hide();
+                if app.pending_handoff.borrow().is_some() {
+                    app.hide_preserving_manager_session();
+                } else {
+                    app.hide();
+                }
             }
             was_active = active;
         },

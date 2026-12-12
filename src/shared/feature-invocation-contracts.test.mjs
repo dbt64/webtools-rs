@@ -61,3 +61,76 @@ test('Feature invocation response has bounded status-specific reason codes and e
     { requestId, status: 'accepted', reasonCode: 'accepted', message: 'extra' },
   ]) assert.equal(parseFeatureInvocationResult(value), null)
 })
+
+test('activeWindow accepts optional currentFolder and currentBrowserUrl while rejecting malformed or forged fields', () => {
+  const baseWindow = {
+    processName: 'explorer.exe',
+    className: 'CabinetWClass',
+    title: '新建文件夹',
+    pid: 4242,
+    rect: { x: 100, y: 120, width: 1280, height: 800 },
+  }
+  const dirContext = {
+    type: 'directories',
+    source: 'explorer-selection',
+    items: [{ kind: 'directory', path: 'D:\\SystemDefault\\Desktop\\新建文件夹' }],
+    capturedAtUnixMs: 123456,
+  }
+  const filesContext = {
+    type: 'files',
+    source: 'explorer-selection',
+    items: [
+      { kind: 'file', path: 'D:\\SystemDefault\\Desktop\\新建文件夹\\1.txt' },
+      { kind: 'file', path: 'D:\\SystemDefault\\Desktop\\新建文件夹\\1 - 副本.txt' },
+    ],
+    capturedAtUnixMs: 123456,
+  }
+
+  // 资源管理器空白处（目录上下文 + activeWindow.currentFolder）
+  const explorerEmptyReq = {
+    requestId,
+    ref,
+    source: 'super-panel',
+    context: dirContext,
+    activeWindow: { ...baseWindow, currentFolder: 'D:\\SystemDefault\\Desktop\\新建文件夹' },
+  }
+  assert.deepEqual(parseFeatureInvocationRequest(explorerEmptyReq), explorerEmptyReq)
+
+  // 资源管理器多选文件（文件上下文 + activeWindow.currentFolder）
+  const explorerFilesReq = {
+    requestId,
+    ref,
+    source: 'super-panel',
+    context: filesContext,
+    activeWindow: { ...baseWindow, currentFolder: 'D:\\SystemDefault\\Desktop\\新建文件夹' },
+  }
+  assert.deepEqual(parseFeatureInvocationRequest(explorerFilesReq), explorerFilesReq)
+
+  // 浏览器前景窗口（带已脱敏无 query/hash 的 currentBrowserUrl）
+  const browserReq = {
+    requestId,
+    ref,
+    source: 'super-panel',
+    activeWindow: {
+      ...baseWindow,
+      processName: 'msedge.exe',
+      className: 'Chrome_WidgetWin_1',
+      title: 'Docs',
+      currentBrowserUrl: 'https://example.com/docs/guide',
+    },
+  }
+  assert.deepEqual(parseFeatureInvocationRequest(browserReq), browserReq)
+
+  // 拒绝越界、带 query/hash、控制字符、未知字段
+  for (const badWindow of [
+    { ...baseWindow, currentFolder: 123 },
+    { ...baseWindow, currentFolder: 'D:\\bad\npath' },
+    { ...baseWindow, currentFolder: 'a'.repeat(1025) },
+    { ...baseWindow, currentBrowserUrl: 'https://example.com/docs?token=secret' },
+    { ...baseWindow, currentBrowserUrl: 'https://example.com/docs#section' },
+    { ...baseWindow, currentBrowserUrl: 'https://example.com/' + 'a'.repeat(2040) },
+    { ...baseWindow, unexpected: true },
+  ]) {
+    assert.equal(parseFeatureInvocationRequest({ requestId, ref, source: 'super-panel', activeWindow: badWindow }), null)
+  }
+})

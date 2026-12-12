@@ -36,6 +36,7 @@ export interface FeatureProjectionWindowFilterV2 {
 }
 
 export interface FeatureProjectionRowV2 {
+  readonly over?: boolean
   readonly ref: FeatureRef
   readonly pluginName: string
   readonly title: string
@@ -214,8 +215,9 @@ function readProjectionWindowFilter(value: unknown): FeatureProjectionWindowFilt
 
 function readProjectionRow(value: unknown): FeatureProjectionRowV2 | null {
   if (typeof value !== 'object' || value === null) return null
-  const extra = ['description', 'presentation', 'iconDataUrl', 'windowFilter'].filter(key => Object.hasOwn(value, key))
+  const extra = ['description', 'presentation', 'iconDataUrl', 'windowFilter', 'over'].filter(key => Object.hasOwn(value, key))
   if (!hasExactDataFields(value, ['ref', 'pluginName', 'title', 'commands', 'acceptedContexts', 'iconToken', 'featureKind', 'group', ...extra])) return null
+  if (extra.includes('over') && typeof value.over !== 'boolean') return null
   if (!isFeatureRef(value.ref)) return null
   const pluginName = normalizeFeatureText(value.pluginName, FEATURE_TITLE_MAX_SCALARS)
   const title = normalizeFeatureText(value.title, FEATURE_TITLE_MAX_SCALARS)
@@ -256,6 +258,7 @@ function readProjectionRow(value: unknown): FeatureProjectionRowV2 | null {
     iconToken: value.iconToken as FeatureProjectionIconToken,
     featureKind: value.featureKind as FeatureProjectionKind,
     group: 'plugin-features',
+    ...(extra.includes('over') ? { over: value.over as boolean } : {}),
     ...(description ? { description } : {}),
     ...(extra.includes('presentation') ? { presentation: value.presentation as 'window' | 'command' } : {}),
     ...(extra.includes('iconDataUrl') ? { iconDataUrl: value.iconDataUrl as string } : {}),

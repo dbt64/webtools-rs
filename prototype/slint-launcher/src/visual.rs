@@ -5,6 +5,7 @@ use webtools_ipc::projection::FeatureRow;
 #[derive(Clone)]
 pub(crate) enum Target {
     Application(std::sync::Arc<index::Index>, usize),
+    SavedWebsite { url: String, recent_key: String },
     Website(String),
     Feature {
         plugin: String,
@@ -23,17 +24,70 @@ pub(crate) enum Target {
     RevealFile(String),
 }
 
+pub(crate) fn website_recent_key(site: &Value) -> String {
+    let id = site["id"].as_str().unwrap_or_default();
+    let name = site["name"].as_str().unwrap_or_default();
+    format!("webtools.websites/{id}/{name}")
+}
+
+// 内置动作需要原始输入，不能当作 Windows 可执行文件启动。
+struct BuiltinCommand {
+    entry: crate::search::PreparedEntry,
+    subtitle: &'static str,
+    badge: &'static str,
+    icon: &'static str,
+    target: fn(String) -> Target,
+}
+
+fn builtin_commands() -> &'static [BuiltinCommand] {
+    use crate::search::PreparedEntry;
+    static COMMANDS: std::sync::OnceLock<[BuiltinCommand; 2]> = std::sync::OnceLock::new();
+    COMMANDS.get_or_init(|| [
+        BuiltinCommand {
+            entry: PreparedEntry::new("翻译", &[], &[], "").with_over(true),
+            subtitle: "使用 Translation 2.0 翻译",
+            badge: "Ctrl+↵",
+            icon: "translate",
+            target: Target::Translation,
+        },
+        BuiltinCommand {
+            entry: PreparedEntry::new("文件搜索", &[], &[], "").with_over(true),
+            subtitle: "使用 Everything 搜索",
+            badge: "file:",
+            icon: "folder",
+            target: Target::SearchFiles,
+        },
+    ])
+}
+
 // Strong application matches should compete with direct website-name matches in
 // the general launcher, including Chinese pinyin initials such as "wx".
+#[cfg(test)]
 fn local_rank(score: i32, application: bool, remembered: bool) -> i32 {
+    local_rank_with_recency(score, application, remembered, None)
+}
+
+fn local_rank_with_recency(
+    score: i32,
+    application: bool,
+    remembered: bool,
+    recent_position: Option<usize>,
+) -> i32 {
     let source_bonus = if application {
-        if score >= 600 { 400 } else { 100 }
+        if score >= 6000 { 4000 } else { 1000 }
     } else {
         0
     };
-    // The exact query's successful selection may cross one 50-point match tier,
-    // while weak aliases/metadata still cannot displace a direct name match.
-    score + source_bonus + if remembered { 75 } else { 0 }
+    // 精确查询记忆可跨越相邻主名/前缀档位；最近使用列表提供最多 +50 的轻量同档近因加权，
+    // 既让常用应用在同分候选中自然置顶，又不会让弱匹配反超直接命中。
+    let recency_bonus = if application {
+        recent_position
+            .and_then(|pos| 50usize.checked_sub(pos))
+            .unwrap_or(0) as i32
+    } else {
+        0
+    };
+    score + source_bonus + if remembered { 750 } else { 0 } + recency_bonus
 }
 
 #[cfg(test)]
@@ -70,6 +124,146 @@ mod ranking_tests {
         let website = index::score_entry("wx.mail.qq.com", &[], "", "wx.mail.qq.com").unwrap();
         let app = index::score_entry("工具", &[], "wx.mail.qq.com", "wx.mail.qq.com").unwrap();
         assert!(local_rank(website, false, false) > local_rank(app, true, false));
+    }
+
+    #[test]
+    fn recency_breaks_equal_tier_ties_without_overriding_stronger_matches() {
+        let vs_code = index::score_entry("Visual Studio Code", &[], "", "vs").unwrap();
+        let vs_2022 = index::score_entry("Visual Studio 2022", &[], "", "vs").unwrap();
+        assert_eq!(vs_code, vs_2022);
+        assert!(
+            super::local_rank_with_recency(vs_code, true, false, Some(0))
+                > super::local_rank_with_recency(vs_2022, true, false, None)
+        );
+        // 近因加权不能让弱子串反超前缀命中
+        let infix = index::score_entry("Spreadsheet Compare 2013", &[], "", "dsh").unwrap();
+        let camel = index::score_entry("DeepSeek Harness", &[], "", "dsh").unwrap();
+        assert!(
+            super::local_rank_with_recency(camel, true, false, None)
+                > super::local_rank_with_recency(infix, true, false, Some(0))
+        );
+    }
+
+    #[test]
+    fn over_search_builtin_actions_preserve_query_and_prefix_modes() {
+        let empty = serde_json::json!([]);
+        let settings = serde_json::json!({});
+        let icons = std::collections::HashMap::new();
+        let build = |query: &str| super::build(query, &empty, &[], &settings, &icons, None);
+        for input in ["zzzz", "翻译", "文件搜索", &"!".repeat(81)] {
+            let (rows, targets) = build(input);
+            assert_eq!(rows.iter().map(|row| row.title.as_str()).collect::<Vec<_>>(), ["翻译", "文件搜索"]);
+            assert!(matches!(
+                targets.as_slice(),
+                [super::Target::Translation(t), super::Target::SearchFiles(f)] if t == input && f == input
+            ));
+        }
+        for input in ["", " ", "/zzzz", "file:zzzz"] {
+            assert!(build(input).1.is_empty());
+        }
+        assert!(matches!(build("?zzzz").1.as_slice(), [super::Target::WebSearch(_)]));
+    }
+
+    #[test]
+    fn over_search_projection_keeps_normal_hits_first_and_translation_unique() {
+        let projection = webtools_ipc::projection::parse_projection(&serde_json::json!({
+            "projectionVersion": 2, "hostSessionId": "test", "revision": 1,
+            "features": [
+                { "ref": {"pluginId":"webtools.translation", "featureId":"translate-text"},
+                  "pluginName":"翻译", "title":"翻译", "commands":["dsh"], "over":true,
+                  "acceptedContexts":[], "featureKind":"built-in", "iconToken":"translate" },
+                { "ref": {"pluginId":"org.example.tools", "featureId":"send"},
+                  "pluginName":"工具", "title":"发送文本", "commands":["dsh"], "over":true,
+                  "acceptedContexts":[{"type":"text","sources":["launcher-input"]}],
+                  "featureKind":"runtime-v3", "iconToken":"plugin" },
+                { "ref": {"pluginId":"org.example.tools", "featureId":"open"},
+                  "pluginName":"工具", "title":"DeepSeek Harness", "commands":[],
+                  "acceptedContexts":[], "featureKind":"runtime-v3", "iconToken":"plugin" }
+            ]
+        })).unwrap();
+        let (rows, targets) = super::build(
+            "dsh", &serde_json::json!([]), &projection.features, &serde_json::json!({}),
+            &std::collections::HashMap::new(), None,
+        );
+        assert_eq!(rows.iter().map(|r| r.title.as_str()).collect::<Vec<_>>(),
+                   ["DeepSeek Harness", "翻译", "文件搜索", "发送文本"]);
+        assert!(matches!(
+            targets.as_slice(),
+            [super::Target::Feature { .. }, super::Target::Translation(_), super::Target::SearchFiles(_),
+             super::Target::Feature { launcher_text: Some(text), .. }] if text == "dsh"
+        ));
+    }
+
+    #[test]
+    fn recent_search_promotes_plugin_before_group_limits_and_keeps_actions_aligned() {
+        let mut features: Vec<_> = (0..6).map(|i| serde_json::json!({
+            "ref": {"pluginId":"plugin", "featureId":format!("other-{i}")},
+            "pluginName":"Tools", "title":format!("Trans{i}"), "commands":[],
+            "acceptedContexts":[], "featureKind":"runtime-v3", "iconToken":"plugin"
+        })).collect();
+        features.push(serde_json::json!({
+            "ref": {"pluginId":"plugin","featureId":"feature"},
+            "pluginName":"Tools", "title":"Translate", "commands":[],
+            "acceptedContexts":[], "featureKind":"runtime-v3", "iconToken":"plugin"
+        }));
+        let projection = webtools_ipc::projection::parse_projection(&serde_json::json!({
+            "projectionVersion":2,"hostSessionId":"test","revision":1,"features":features
+        })).unwrap();
+        let sites = serde_json::json!([{"id":"s","name":"Trans","url":"https://example.test/"}]);
+        let build = |keys: &[String]| super::build_with_memory(
+            "trans", None, &sites, &projection.features, &serde_json::json!({}),
+            &std::collections::HashMap::new(), None, &[], keys, None,
+        );
+        let (before, _) = build(&[]);
+        assert_eq!(before[0].title.as_str(), "Trans");
+        assert!(!before.iter().any(|row| row.title.as_str() == "Translate"));
+        let mut store = webtools_ipc::state::LauncherStateStore::memory();
+        store.record_recent("plugin/feature/Translate".into()).unwrap();
+        let (rows, targets) = build(store.recent_cmd_keys());
+        assert_eq!(rows[0].title.as_str(), "Translate");
+        assert!(matches!(&targets[0], super::Target::Feature { feature, .. } if feature == "feature"));
+        assert_eq!(rows[1].title.as_str(), "Trans");
+        assert!(matches!(&targets[1], super::Target::SavedWebsite { .. }));
+        assert_eq!(rows.len(), before.len());
+        assert!(matches!(targets.last(), Some(super::Target::SearchFiles(_))));
+    }
+
+    #[test]
+    fn recent_website_wins_before_truncation_and_does_not_store_url() {
+        let mut sites: Vec<_> = (0..8).map(|i| serde_json::json!({
+            "id":format!("s{i}"),"name":format!("Trans{i}"),"url":"https://example.test/"
+        })).collect();
+        sites.push(serde_json::json!({"id":"saved","name":"MyTranslator","url":"https://example.test/private"}));
+        let recent_key = super::website_recent_key(&sites[8]);
+        assert_eq!(recent_key, "webtools.websites/saved/MyTranslator");
+        let (rows, targets) = super::build_with_memory(
+            "trans", None, &serde_json::Value::Array(sites), &[], &serde_json::json!({}),
+            &std::collections::HashMap::new(), None, &[], &[recent_key], None,
+        );
+        assert_eq!(rows[0].title.as_str(), "MyTranslator");
+        assert!(matches!(&targets[0], super::Target::SavedWebsite { url, .. } if url.ends_with("/private")));
+        assert_eq!(rows.len(), 10);
+    }
+
+    #[test]
+    fn long_search_queries_keep_substrings_and_fallback_actions() {
+        let websites = serde_json::json!([
+            {"id":"long","name":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","url":"https://example.test/"}
+        ]);
+        let long_query = "a".repeat(81);
+        let (rows, targets) = super::build(
+            &long_query,
+            &websites,
+            &[],
+            &serde_json::json!({}),
+            &std::collections::HashMap::new(),
+            None,
+        );
+        assert!(matches!(
+            targets.as_slice(),
+            [super::Target::SavedWebsite { .. }, super::Target::Translation(_), super::Target::SearchFiles(_)]
+        ));
+        assert_eq!(rows[1].title.as_str(), "翻译");
     }
 }
 
@@ -132,6 +326,7 @@ pub(crate) fn resolve_web_engine(
     (active.0, active.1, active.2, options)
 }
 
+#[cfg(test)]
 pub(crate) fn build(
     raw_query: &str,
     websites: &Value,
@@ -143,6 +338,7 @@ pub(crate) fn build(
     build_with_engine(raw_query, websites, features, settings, saved_icons, remembered_app_id, None)
 }
 
+#[cfg(test)]
 pub(crate) fn build_with_engine(
     raw_query: &str,
     websites: &Value,
@@ -150,6 +346,32 @@ pub(crate) fn build_with_engine(
     settings: &Value,
     saved_icons: &std::collections::HashMap<String, slint::Image>,
     remembered_app_id: Option<&str>,
+    engine_override: Option<&str>,
+) -> (Vec<VisualRow>, Vec<Target>) {
+    build_with_memory(
+        raw_query,
+        None,
+        websites,
+        features,
+        settings,
+        saved_icons,
+        remembered_app_id,
+        &[],
+        &[],
+        engine_override,
+    )
+}
+
+pub(crate) fn build_with_memory(
+    raw_query: &str,
+    index: Option<std::sync::Arc<index::Index>>,
+    websites: &Value,
+    features: &[FeatureRow],
+    settings: &Value,
+    saved_icons: &std::collections::HashMap<String, slint::Image>,
+    remembered_app_id: Option<&str>,
+    recent_app_ids: &[String],
+    recent_cmd_keys: &[String],
     engine_override: Option<&str>,
 ) -> (Vec<VisualRow>, Vec<Target>) {
     let raw_query = raw_query.trim();
@@ -191,59 +413,76 @@ pub(crate) fn build_with_engine(
     } else {
         raw_query
     };
-    if query.is_empty() {
+    let Some(prepared_query) = crate::search::PreparedQuery::new(query) else {
         return (Vec::new(), Vec::new());
-    }
-    let needle = query.to_lowercase();
-    let index = index::try_global();
-    let mut local = Vec::<(i32, String, Target, String)>::new();
+    };
+    const LOCAL_LIMIT: usize = 8;
+    const FEATURE_LIMIT: usize = 6;
+    let mut local = Vec::new();
+    let mut over_apps = Vec::new();
+    // 长查询只匹配归一化子串。纯标点等输入仍保留下方的兜底动作。
+    let can_match = !prepared_query.is_long || !prepared_query.normalized.is_empty();
     if let Some(index) = index.as_ref().filter(|_| !saved_only) {
-        for hit in index.search(query, index.apps.len()) {
+        for hit in index.search_prepared(&prepared_query, index.apps.len(), recent_cmd_keys) {
             let app = &index.apps[hit.index];
-            local.push((
+            let rank = local_rank_with_recency(
                 hit.score,
+                true,
+                remembered_app_id == Some(app.id.as_str()),
+                recent_app_ids.iter().position(|id| id == &app.id),
+            );
+            let item = (
+                hit.recent_rank,
+                rank,
                 app.name.clone(),
                 Target::Application(index.clone(), hit.index),
                 String::new(),
-            ));
+            );
+            if app.is_over() {
+                over_apps.push(item);
+            } else {
+                local.push(item);
+            }
         }
     }
-    if let Some(items) = websites.as_array() {
-        for site in items {
-            let name = site["name"].as_str().unwrap_or_default();
-            let url = site["url"].as_str().unwrap_or_default();
-            let description = site["description"].as_str().unwrap_or_default();
-            let aliases = vec![url.to_string()];
-            let Some(score) = index::score_entry(name, &aliases, description, &needle) else {
-                continue;
-            };
-            local.push((
-                score,
-                name.to_string(),
-                Target::Website(url.to_string()),
-                site["id"].as_str().unwrap_or_default().to_string(),
-            ));
+    if can_match {
+        if let Some(items) = websites.as_array() {
+            for site in items {
+                let name = site["name"].as_str().unwrap_or_default();
+                let url = site["url"].as_str().unwrap_or_default();
+                let description = site["description"].as_str().unwrap_or_default();
+                let aliases = vec![url.to_string()];
+                let Some(score) =
+                    index::score_entry_prepared(name, &[], &aliases, description, &prepared_query)
+                else {
+                    continue;
+                };
+                let recent_key = website_recent_key(site);
+                local.push((
+                    index::recent_rank(recent_cmd_keys, &recent_key),
+                    score,
+                    name.to_string(),
+                    Target::SavedWebsite { url: url.into(), recent_key },
+                    site["id"].as_str().unwrap_or_default().to_string(),
+                ));
+            }
         }
+        local.sort_by(|left, right| {
+            left.0.cmp(&right.0)
+                .then_with(|| right.1.cmp(&left.1))
+                .then_with(|| {
+                    matches!(right.3, Target::Application(..))
+                        .cmp(&matches!(left.3, Target::Application(..)))
+                })
+                .then_with(|| index::compare_names_zh(&left.2, &right.2))
+        });
+        local.truncate(LOCAL_LIMIT);
     }
-    local.sort_by(|left, right| {
-        let rank = |item: &(i32, String, Target, String)| {
-            let app = match &item.2 {
-                Target::Application(index, position) => Some(&index.apps[*position]),
-                _ => None,
-            };
-            let remembered = app.is_some_and(|app| remembered_app_id.is_some_and(|id| app.id == id));
-            local_rank(item.0, app.is_some(), remembered)
-        };
-        rank(right)
-            .cmp(&rank(left))
-            .then_with(|| matches!(right.2, Target::Application(..)).cmp(&matches!(left.2, Target::Application(..))))
-            .then_with(|| index::compare_names_zh(&left.1, &right.1))
-    });
-    local.truncate(8);
 
-    let mut rows = Vec::new();
-    let mut targets = Vec::new();
-    for (_, name, target, icon_key) in local {
+    let mut normal = Vec::new();
+    let mut over = Vec::new();
+    let remaining = LOCAL_LIMIT.saturating_sub(local.len());
+    for (recent, _, name, target, icon_key) in local.into_iter().chain(over_apps.into_iter().take(remaining)) {
         let (subtitle, badge, glyph, icon_token, icon) = match &target {
             Target::Application(index, position) => {
                 let app = &index.apps[*position];
@@ -255,7 +494,7 @@ pub(crate) fn build_with_engine(
                     icons::for_entry(&app.launch),
                 )
             }
-            Target::Website(url) => (
+            Target::SavedWebsite { url, .. } => (
                 url.clone(),
                 "网址".to_string(),
                 crate::launcher_shortcuts::website_initial(url),
@@ -264,7 +503,7 @@ pub(crate) fn build_with_engine(
             ),
             _ => unreachable!(),
         };
-        rows.push(VisualRow {
+        let row = VisualRow {
             title: name.into(),
             subtitle: subtitle.into(),
             badge: badge.into(),
@@ -274,49 +513,67 @@ pub(crate) fn build_with_engine(
             has_icon: icon.is_some(),
             icon: icon.unwrap_or_default(),
             ..Default::default()
-        });
-        targets.push(target);
+        };
+        if matches!(&target, Target::Application(index, pos) if index.apps[*pos].is_over()) {
+            over.push((row, target));
+        } else {
+            normal.push((recent, row, target));
+        }
     }
 
     if !saved_only {
-        let mut feature_hits: Vec<_> = features
-            .iter()
-            .filter_map(|feature| {
-                if feature.feature_kind == "declarative-compatibility" {
-                    return None;
-                }
-                let aliases = std::iter::once(feature.plugin_name.clone())
-                    .chain(feature.commands.iter().cloned())
-                    .collect::<Vec<_>>();
-                let extra = feature
-                    .accepted_contexts
-                    .iter()
-                    .flat_map(|context| context.sources.iter())
-                    .cloned()
-                    .collect::<Vec<_>>()
-                    .join(" ");
-                let score = index::score_entry(&feature.title, &aliases, &extra, &needle)?;
-                let launcher_text = feature.accepted_contexts.iter().any(|context| {
-                    context.kind == webtools_ipc::projection::ContextKind::Text
-                        && context
-                            .sources
-                            .iter()
-                            .any(|source| source == "launcher-input")
-                });
-                Some((score, feature.title.clone(), feature, launcher_text))
-            })
-            .collect();
-        feature_hits.sort_by(|left, right| {
-            right
-                .0
-                .cmp(&left.0)
-                .then_with(|| index::compare_names_zh(&left.1, &right.1))
-        });
-        feature_hits.truncate(6);
-        let translation_feature_visible = feature_hits.iter().any(|(_, _, feature, _)| {
+        let is_translation = |feature: &FeatureRow| {
             feature.plugin_id == "webtools.translation" && feature.feature_id == "translate-text"
+        };
+        let mut feature_hits = Vec::new();
+        let mut over_features = Vec::new();
+        for feature in features {
+            if feature.feature_kind == "declarative-compatibility" {
+                continue;
+            }
+            let accepts_text = feature.accepted_contexts.iter().any(|context| {
+                context.kind == webtools_ipc::projection::ContextKind::Text
+                    && context.sources.iter().any(|source| source == "launcher-input")
+            });
+            if feature.over {
+                // 翻译使用专用文本交接；只有可从启动器调用的插件才能作为兜底。
+                let send_text = accepts_text && query.len() <= webtools_ipc::contract::MAX_TEXT_LAUNCHER;
+                if !is_translation(feature) && (send_text || feature.is_general()) {
+                    over_features.push((usize::MAX, 0, feature, send_text));
+                }
+                continue;
+            }
+            if !can_match {
+                continue;
+            }
+            let extra = feature.accepted_contexts.iter()
+                .flat_map(|context| context.sources.iter().cloned())
+                .collect::<Vec<_>>()
+                .join(" ");
+            if let Some(score) = index::score_entry_prepared(
+                &feature.title,
+                &feature.commands,
+                std::slice::from_ref(&feature.plugin_name),
+                &extra,
+                &prepared_query,
+            ) {
+                let recent = if recent_cmd_keys.is_empty() {
+                    usize::MAX
+                } else {
+                    index::recent_rank(recent_cmd_keys, &feature.recent_key())
+                };
+                feature_hits.push((recent, score, feature, accepts_text));
+            }
+        }
+        feature_hits.sort_by(|left, right| {
+            left.0.cmp(&right.0)
+                .then_with(|| right.1.cmp(&left.1))
+                .then_with(|| index::compare_names_zh(&left.2.title, &right.2.title))
         });
-        for (_, _, feature, accepts_text) in feature_hits {
+        feature_hits.truncate(FEATURE_LIMIT);
+        let translation_feature_visible = feature_hits.iter().any(|(_, _, feature, _)| is_translation(feature));
+        let remaining = FEATURE_LIMIT.saturating_sub(feature_hits.len());
+        for (recent, _, feature, accepts_text) in feature_hits.into_iter().chain(over_features.into_iter().take(remaining)) {
             let icon = saved_icons
                 .get(&format!("{}/{}", feature.plugin_id, feature.feature_id))
                 .cloned()
@@ -326,7 +583,7 @@ pub(crate) fn build_with_engine(
                         .as_deref()
                         .and_then(icons::from_data_url)
                 });
-            rows.push(VisualRow {
+            let row = VisualRow {
                 title: feature.title.as_str().into(),
                 subtitle: feature.plugin_name.as_str().into(),
                 badge: "插件".into(),
@@ -335,38 +592,50 @@ pub(crate) fn build_with_engine(
                 icon: icon.unwrap_or_default(),
                 icon_token: feature.icon_token.as_str().into(),
                 ..Default::default()
-            });
-            targets.push(Target::Feature {
+            };
+            let target = Target::Feature {
                 plugin: feature.plugin_id.clone(),
                 feature: feature.feature_id.clone(),
                 launcher_text: accepts_text.then(|| query.to_string()),
-            });
+            };
+            if feature.over {
+                over.push((row, target));
+            } else {
+                normal.push((recent, row, target));
+            }
         }
-        if !translation_feature_visible && query.chars().count() <= 20_000 {
-            rows.push(VisualRow {
-                title: "翻译".into(),
-                subtitle: format!("使用 Translation 2.0 翻译“{query}”").into(),
-                badge: "Ctrl+↵".into(),
+        // 先按各组上限取候选，再跨组稳定置顶。行和动作始终一起移动。
+        if !recent_cmd_keys.is_empty() {
+            normal.sort_by_key(|(recent, _, _)| *recent);
+        }
+        for command in builtin_commands() {
+            let target = (command.target)(query.to_string());
+            if !crate::search::is_over(&command.entry)
+                || !crate::search::over_allowed(&command.entry, &prepared_query)
+                || (matches!(target, Target::Translation(_))
+                    && (translation_feature_visible || query.chars().count() > 20_000))
+            {
+                continue;
+            }
+            let row = VisualRow {
+                title: command.entry.primary.raw.as_str().into(),
+                subtitle: format!("{}“{query}”", command.subtitle).into(),
+                badge: command.badge.into(),
                 icon_index: -1,
-                icon_token: "translate".into(),
+                icon_token: command.icon.into(),
                 ..Default::default()
-            });
-            targets.push(Target::Translation(query.to_string()));
+            };
+            normal.push((usize::MAX, row, target));
         }
-        rows.push(VisualRow {
-            title: "搜索文件".into(),
-            subtitle: format!("使用 Everything 搜索“{query}”").into(),
-            badge: "file:".into(),
-            icon_index: -1,
-            icon_token: "folder".into(),
-            ..Default::default()
-        });
-        targets.push(Target::SearchFiles(query.to_string()));
     }
-    for row in &mut rows {
-        row.title_parts = highlight_parts(row.title.as_str(), query);
-    }
-    (rows, targets)
+    normal.into_iter()
+        .map(|(_, row, target)| (row, target))
+        .chain(over)
+        .map(|(mut row, target)| {
+            row.title_parts = highlight_parts(row.title.as_str(), query);
+            (row, target)
+        })
+        .unzip()
 }
 
 fn is_http_url_candidate(text: &str) -> bool {
@@ -415,6 +684,7 @@ pub(crate) fn build_for_clipboard(
     saved_icons: &std::collections::HashMap<String, slint::Image>,
 ) -> (Vec<VisualRow>, Vec<Target>) {
     let filter = filter_query.trim();
+    let prepared_filter = crate::search::PreparedQuery::new(filter);
     let mut candidates: Vec<(i32, VisualRow, Target)> = Vec::new();
 
     let push_candidate = |list: &mut Vec<(i32, VisualRow, Target)>,
@@ -422,12 +692,18 @@ pub(crate) fn build_for_clipboard(
                           aliases: &[String],
                           row: VisualRow,
                           target: Target| {
-        if filter.is_empty() {
+        if let Some(ref query) = prepared_filter {
+            if let Some(score) = index::score_entry_prepared(
+                row.title.as_str(),
+                &[],
+                aliases,
+                row.subtitle.as_str(),
+                query,
+            ) {
+                list.push((score + base_priority, row, target));
+            }
+        } else {
             list.push((base_priority, row, target));
-        } else if let Some(score) =
-            index::score_entry(row.title.as_str(), aliases, row.subtitle.as_str(), filter)
-        {
-            list.push((score + base_priority / 10, row, target));
         }
     };
 
@@ -844,7 +1120,7 @@ mod highlight_visual_tests {
         let icons = std::collections::HashMap::new();
         let (rows, targets) =
             super::build("vs", &websites, &[], &serde_json::json!({}), &icons, None);
-        let position = targets.iter().position(|target| matches!(target, super::Target::Website(url) if url == "https://example.test/")).unwrap();
+        let position = targets.iter().position(|target| matches!(target, super::Target::SavedWebsite { url, .. } if url == "https://example.test/")).unwrap();
         let parts = &rows[position].title_parts;
         assert_eq!(parts.row_data(0).unwrap().text.as_str(), "V");
         assert!(parts.row_data(0).unwrap().highlighted);
@@ -859,7 +1135,7 @@ mod highlight_visual_tests {
             &icons,
             None,
         );
-        let position = targets.iter().position(|target| matches!(target, super::Target::Website(url) if url == "https://example.test/")).unwrap();
+        let position = targets.iter().position(|target| matches!(target, super::Target::SavedWebsite { url, .. } if url == "https://example.test/")).unwrap();
         assert_eq!(rows[position].title.as_str(), "Visual Studio Code");
         assert_eq!(rows[position].title_parts.row_count(), 0);
 

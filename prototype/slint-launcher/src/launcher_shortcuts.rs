@@ -41,7 +41,10 @@ pub fn project(websites: &Value, features: &[FeatureRow]) -> (Vec<Shortcut>, Vec
                 fallback: website_initial(url),
                 icon_token: String::new(),
                 icon_reference: site["favicon"].as_str().map(str::to_string),
-                target: Target::Website(url.into()),
+                target: Target::SavedWebsite {
+                    url: url.into(),
+                    recent_key: crate::visual::website_recent_key(site),
+                },
             }
         })
         .collect();
@@ -126,6 +129,7 @@ mod tests {
             plugin_name: "插件".into(),
             title: id.into(),
             commands: Vec::new(),
+            over: false,
             accepted_contexts: vec![AcceptedContext {
                 kind: ContextKind::None,
                 sources: Vec::new(),
@@ -163,7 +167,7 @@ mod tests {
             ["b", "a"]
         );
         assert!(
-            matches!(&sites[0].target, Target::Website(url) if url == "https://www.b.example/path")
+            matches!(&sites[0].target, Target::SavedWebsite { url, .. } if url == "https://www.b.example/path")
         );
         assert_eq!(sites[0].fallback, "B");
         assert!(

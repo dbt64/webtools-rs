@@ -2,6 +2,8 @@
 import { computed, reactive, ref } from 'vue'
 import { Check, RefreshCw, X } from '@lucide/vue'
 import type { BookmarkFolder, WebsiteEntry, WebsiteSaveInput } from '@/shared/domain'
+import Favicon from '../bookmarks/Favicon.vue'
+import { resolveFaviconDataUrl } from '../bookmarks/favicon-rasterizer'
 import { useFavoriteDialogFocus } from '../favorites/dialog-focus'
 
 const props = defineProps<{
@@ -24,7 +26,7 @@ const valid = computed(() => form.url.trim().length > 0)
 const dialog = ref<HTMLFormElement | null>(null)
 const urlInput = ref<HTMLInputElement | null>(null)
 const trapFocus = useFavoriteDialogFocus(dialog, urlInput)
-let loadedUrl = ''
+let loadedUrl = props.entry?.favicon ? props.entry.url.trim() : ''
 let metadataGeneration = 0
 let pending: { url: string; request: Promise<void> } | null = null
 
@@ -49,12 +51,18 @@ async function requestMetadata(url: string, generation: number): Promise<void> {
     const result = await window.desktop.fetchWebsiteMetadata(url)
     if (generation !== metadataGeneration) return
     if (result.ok) {
+      const resolvedFavicon = await resolveFaviconDataUrl(result.data)
+      if (generation !== metadataGeneration) return
       fetchedTitle.value = result.data.title ?? ''
       if (!props.entry && !form.name.trim() && fetchedTitle.value) form.name = fetchedTitle.value
-      if (result.data.favicon) favicon.value = result.data.favicon
-      metadataMessage.value = result.data.title && result.data.favicon
+      if (resolvedFavicon) favicon.value = resolvedFavicon
+      metadataMessage.value = result.data.title && resolvedFavicon
         ? '已读取网站标题与图标'
-        : result.data.title ? '已读取网站标题' : result.data.favicon ? '已读取网站图标' : '可手动填写网站名称'
+        : result.data.title
+          ? '已读取网站标题，未获取到网站图标'
+          : resolvedFavicon
+            ? '已读取网站图标'
+            : '未获取到网站图标，将使用首字显示'
     } else {
       metadataMessage.value = result.error.message
     }
@@ -84,12 +92,17 @@ async function submit(): Promise<void> {
   if (!valid.value || busy.value) return
   submitting.value = true
   try {
-    if (!props.entry && !form.name.trim() && !fetchedTitle.value) await fetchMetadata()
+    const targetUrl = form.url.trim()
+    if (pending?.url === targetUrl) await pending.request
+    const urlChanged = props.entry ? targetUrl !== props.entry.url.trim() : true
+    if (loadedUrl !== targetUrl && (!favicon.value || urlChanged || (!props.entry && !form.name.trim() && !fetchedTitle.value))) {
+      await fetchMetadata()
+    }
     let name = form.name.trim() || fetchedTitle.value
     if (!name) {
-      try { name = new URL(form.url).hostname.replace(/^www\./i, '') } catch { name = form.url.trim() }
+      try { name = new URL(form.url).hostname.replace(/^www\./i, '') } catch { name = targetUrl }
     }
-    emit('save', { id: props.entry?.id, name, url: form.url.trim(), description: form.description.trim(), favicon: favicon.value, folderIds: folderIds.value })
+    emit('save', { id: props.entry?.id, name, url: targetUrl, description: form.description.trim(), favicon: favicon.value, folderIds: folderIds.value })
   } finally {
     submitting.value = false
   }
@@ -107,10 +120,13 @@ async function submit(): Promise<void> {
         <div class="field-label wt-field">
           <div class="website-field-heading wt-field-head">
             <label class="wt-field-label" for="website-editor-url">网址 URL</label>
-            <button type="button" class="text-button link-action" :disabled="busy || metadataLoading || !valid" @click="fetchMetadata(true)"><RefreshCw :size="12" />自动读取标题与图标</button>
+            <button type="button" class="text-button link-action" :disabled="busy || metadataLoading || !valid" @click="fetchMetadata(true)"><RefreshCw :size="12" />{{ metadataLoading ? '正在获取…' : '自动读取标题与图标' }}</button>
           </div>
           <input id="website-editor-url" ref="urlInput" v-model="form.url" class="wt-field-input wt-mono" :disabled="busy" inputmode="url" placeholder="https://example.com" @input="resetMetadata" @blur="fetchMetadata()" />
-          <p v-if="metadataLoading || metadataMessage" class="metadata-status wt-field-hint" role="status">{{ metadataLoading ? '正在读取网站标题和图标…' : metadataMessage }}</p>
+          <div class="website-favicon-preview-row">
+            <span class="website-favicon-preview-box"><Favicon :url="form.url.trim() || 'https://example.com'" :favicon="favicon" /></span>
+            <p class="metadata-status wt-field-hint" role="status">{{ metadataLoading ? '正在读取网站标题和图标…' : metadataMessage || (favicon ? '已获取网站图标' : '未获取到图标时将使用首字显示') }}</p>
+          </div>
         </div>
         <label class="field-label wt-field"><span class="wt-field-label">显示名称</span><input v-model="form.name" class="wt-field-input" :disabled="busy" maxlength="120" placeholder="输入或自动读取名称" /></label>
         <label class="field-label wt-field"><span class="wt-field-label">备注说明（可选）</span><input v-model="form.description" class="wt-field-input" :disabled="busy" maxlength="1000" placeholder="帮助你快速记起它的用途" /></label>
@@ -147,10 +163,36 @@ async function submit(): Promise<void> {
   justify-content: space-between;
   gap: 4px 8px;
 }
+.website-favicon-preview-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 7px 10px;
+  border: 1px solid var(--input-border);
+  border-radius: 8px;
+  background: var(--bg-subcard);
+}
+.website-favicon-preview-box {
+  display: grid;
+  width: 26px;
+  height: 26px;
+  flex: 0 0 auto;
+  place-items: center;
+}
+.website-favicon-preview-box :deep(.favicon-image),
+.website-favicon-preview-box :deep(.favicon-fallback) {
+  width: 26px;
+  height: 26px;
+  border-radius: 6px;
+  font-size: 11px;
+}
 .metadata-status {
   margin: 0;
-  color: var(--good);
+  color: var(--text-secondary);
   font-size: 12px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 .website-folder-chips {
   margin: 0;

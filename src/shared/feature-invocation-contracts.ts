@@ -24,13 +24,18 @@ export type FeatureInvocationReasonCode =
   | 'command-failed'
   | 'command-timeout'
 
+export type ActiveWindowInvocationContext = WindowContextInfo & {
+  readonly currentFolder?: string
+  readonly currentBrowserUrl?: string
+}
+
 export interface FeatureInvocationRequest {
   readonly requestId: string
   readonly ref: FeatureRef
   readonly source: 'launcher' | 'super-panel' | 'hotkey'
   readonly context?: InvocationContext & { readonly capturedAtUnixMs: number }
   readonly quickResult?: { readonly version: 1 }
-  readonly activeWindow?: WindowContextInfo
+  readonly activeWindow?: ActiveWindowInvocationContext
 }
 
 export type FeatureInvocationResult =
@@ -72,16 +77,43 @@ export function isFeatureInvocationRequestId(value: unknown): value is string {
   return typeof value === 'string' && requestIdPattern.test(value)
 }
 
-function parseActiveWindowContext(value: unknown): WindowContextInfo | null {
-  if (!hasExactOwnFields(value, ['processName', 'className', 'title', 'pid', 'rect'])) return null
-  if (typeof value.processName !== 'string' || value.processName.length > 128) return null
-  if (typeof value.className !== 'string' || value.className.length > 128) return null
-  if (typeof value.title !== 'string' || value.title.length > 512) return null
+/** 校验可选字符串字段：排除 ASCII 控制字符并按 Unicode 码点限长（与 Rust contract.rs 对齐）。 */
+function isBoundedCleanString(value: unknown, maxCodePoints: number): value is string {
+  if (typeof value !== 'string') return false
+  let count = 0
+  for (const ch of value) {
+    if (ch.codePointAt(0)! < 0x20) return false
+    if (++count > maxCodePoints) return false
+  }
+  return true
+}
+
+function parseActiveWindowContext(value: unknown): ActiveWindowInvocationContext | null {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return null
+  const optional = ['currentFolder', 'currentBrowserUrl'].filter(key => Object.hasOwn(value, key))
+  if (!hasExactOwnFields(value, ['processName', 'className', 'title', 'pid', 'rect', ...optional])) return null
+  if (!isBoundedCleanString(value.processName, 128)) return null
+  if (!isBoundedCleanString(value.className, 128)) return null
+  if (!isBoundedCleanString(value.title, 512)) return null
   if (!Number.isSafeInteger(value.pid) || (value.pid as number) < 0 || (value.pid as number) > 0xFFFF_FFFF) return null
   const rawRect = value.rect
   if (!hasExactOwnFields(rawRect, ['x', 'y', 'width', 'height'])) return null
   if (!['x', 'y', 'width', 'height'].every(k => Number.isSafeInteger(rawRect[k]))
-    || (rawRect.width as number) < 0 || (rawRect.height as number) < 0) return null
+    || (rawRect.x as number) < -65536 || (rawRect.x as number) > 65536
+    || (rawRect.y as number) < -65536 || (rawRect.y as number) > 65536
+    || (rawRect.width as number) < 0 || (rawRect.width as number) > 65536
+    || (rawRect.height as number) < 0 || (rawRect.height as number) > 65536) return null
+  let currentFolder: string | undefined
+  if (optional.includes('currentFolder')) {
+    if (!isBoundedCleanString(value.currentFolder, 1024)) return null
+    currentFolder = value.currentFolder
+  }
+  let currentBrowserUrl: string | undefined
+  if (optional.includes('currentBrowserUrl')) {
+    if (!isBoundedCleanString(value.currentBrowserUrl, 2048)
+      || value.currentBrowserUrl.includes('?') || value.currentBrowserUrl.includes('#')) return null
+    currentBrowserUrl = value.currentBrowserUrl
+  }
   return {
     processName: value.processName,
     className: value.className,
@@ -93,6 +125,8 @@ function parseActiveWindowContext(value: unknown): WindowContextInfo | null {
       width: rawRect.width as number,
       height: rawRect.height as number,
     },
+    ...(currentFolder !== undefined ? { currentFolder } : {}),
+    ...(currentBrowserUrl !== undefined ? { currentBrowserUrl } : {}),
   }
 }
 

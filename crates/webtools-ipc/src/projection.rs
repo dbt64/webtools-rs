@@ -57,6 +57,7 @@ pub struct FeatureRow {
     pub plugin_name: String,
     pub title: String,
     pub commands: Vec<String>,
+    pub over: bool,
     pub accepted_contexts: Vec<AcceptedContext>,
     pub window_filter: Option<WindowFilter>,
     pub icon_token: String,
@@ -66,6 +67,10 @@ pub struct FeatureRow {
 }
 
 impl FeatureRow {
+    pub fn recent_key(&self) -> String {
+        format!("{}/{}/{}", self.plugin_id, self.feature_id, self.title)
+    }
+
     /// True when the feature can run without any selection (the board case).
     pub fn is_general(&self) -> bool {
         self.accepted_contexts.is_empty()
@@ -190,6 +195,9 @@ pub fn projection_cache_value(projection: &Projection) -> Value {
                 "presentation": feature.presentation,
                 "iconDataUrl": feature.icon_data_url,
             });
+            if feature.over {
+                obj["over"] = Value::Bool(true);
+            }
             if let Some(filter) = &feature.window_filter {
                 obj["windowFilter"] = serde_json::to_value(filter).unwrap_or(Value::Null);
             }
@@ -279,6 +287,10 @@ fn parse_row(value: &Value) -> Option<FeatureRow> {
         plugin_name: value.get("pluginName")?.as_str()?.to_string(),
         title: value.get("title")?.as_str()?.to_string(),
         commands: string_list(value.get("commands"))?,
+        over: match value.get("over") {
+            None => false,
+            Some(flag) => flag.as_bool()?,
+        },
         accepted_contexts: contexts,
         window_filter,
         icon_token: value.get("iconToken")?.as_str()?.to_string(),

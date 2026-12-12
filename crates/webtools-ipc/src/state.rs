@@ -54,6 +54,13 @@ pub fn is_valid_hotkey(s: &str) -> bool {
 
 /// Same FormKD/lowercase/letters-and-digits normalization used by SearchCore.
 pub fn normalize_query(query: &str) -> String {
+    if query.is_ascii() {
+        return query
+            .bytes()
+            .filter(|byte| byte.is_ascii_alphanumeric())
+            .map(|byte| byte.to_ascii_lowercase() as char)
+            .collect();
+    }
     use windows_sys::Win32::Globalization::{
         u_charType, u_tolower, NormalizationKD, NormalizeString,
     };
@@ -250,30 +257,52 @@ fn normalize_state(mut state: Value) -> Value {
     state
 }
 
+const RECENT_COMMAND_LIMIT: usize = 50;
+
+// Keep command labels local to launcher-state.json, outside Manager settings snapshots.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct PersistedLauncherState {
+    #[serde(default, rename = "recentCmdKeys", alias = "recent_cmd_keys")]
+    pub recent_cmd_keys: Vec<String>,
+    #[serde(flatten)]
+    state: Value,
+}
+
+impl PersistedLauncherState {
+    fn record_recent(&mut self, key: String) {
+        self.recent_cmd_keys.retain(|existing| existing != &key);
+        self.recent_cmd_keys.insert(0, key);
+        self.recent_cmd_keys.truncate(RECENT_COMMAND_LIMIT);
+    }
+}
+
 pub struct LauncherStateStore {
     path: Option<PathBuf>,
-    state: Value,
+    config: PersistedLauncherState,
 }
 impl LauncherStateStore {
     pub fn memory() -> Self {
         Self {
             path: None,
-            state: default_launcher_state(),
+            config: PersistedLauncherState {
+                state: default_launcher_state(),
+                recent_cmd_keys: Vec::new(),
+            },
         }
     }
     pub fn load(root: &Path) -> io::Result<Self> {
         let path = root.join("launcher-state.json");
         let mut store = Self {
             path: Some(path.clone()),
-            state: default_launcher_state(),
+            ..Self::memory()
         };
         if path.exists() {
-            if let Ok(state) = read_state(&path) {
-                store.state = normalize_state(state);
+            if let Ok(config) = read_state(&path) {
+                store.config = config;
                 return Ok(store);
             }
-            if let Ok(state) = read_state(&path.with_extension("json.bak")) {
-                store.commit(state)?;
+            if let Ok(config) = read_state(&path.with_extension("json.bak")) {
+                store.commit_config(config)?;
                 return Ok(store);
             }
             fs::copy(
@@ -342,15 +371,15 @@ impl LauncherStateStore {
                     candidate["appSearchMemory"] = json!(memory);
                 }
                 if valid_launcher_state(&candidate) {
-                    store.state = candidate;
+                    store.config.state = candidate;
                 }
             }
         }
-        store.commit(store.state.clone())?;
+        store.commit(store.snapshot())?;
         Ok(store)
     }
     pub fn snapshot(&self) -> Value {
-        self.state.clone()
+        self.config.state.clone()
     }
     pub fn preview_settings(&self, update: &Value) -> io::Result<Value> {
         if !update.is_object() {
@@ -378,27 +407,86 @@ impl LauncherStateStore {
         let mut candidate = self.snapshot();
         candidate["websites"] = websites.clone();
         self.commit(candidate)?;
-        Ok(self.state["websites"].as_array().unwrap().len())
+        Ok(self.config.state["websites"].as_array().unwrap().len())
     }
     pub fn remembered(&self, query: &str) -> Option<String> {
         let query = normalize_query(query);
-        self.state["appSearchMemory"]
+        self.config.state["appSearchMemory"]
             .as_array()?
             .iter()
             .find(|e| e["query"] == query)?["appId"]
             .as_str()
             .map(str::to_string)
     }
-    pub fn remember(&mut self, query: &str, app_id: &str) -> io::Result<()> {
-        let normalized = normalize_query(query);
-        if query.trim().is_empty()
-            || len(query) > 128
-            || normalized.is_empty()
-            || !valid_app_id(app_id)
-        {
+    /// 提取最近使用过的去重应用 ID 列表（按 lastUsedAt 降序），供排序做轻量近因加权。
+    pub fn recent_app_ids(&self, limit: usize) -> Vec<String> {
+        if limit == 0 {
+            return Vec::new();
+        }
+        let Some(rows) = self.config.state["appSearchMemory"].as_array() else {
+            return Vec::new();
+        };
+        let mut seen = HashSet::with_capacity(limit.min(rows.len()));
+        let mut recent = Vec::with_capacity(limit.min(rows.len()));
+        for entry in rows {
+            let Some(app_id) = entry["appId"].as_str() else {
+                continue;
+            };
+            if seen.insert(app_id) {
+                recent.push(app_id.to_string());
+                if recent.len() >= limit {
+                    break;
+                }
+            }
+        }
+        recent
+    }
+    pub fn recent_cmd_keys(&self) -> &[String] {
+        &self.config.recent_cmd_keys
+    }
+
+    pub fn record_recent(&mut self, key: String) -> io::Result<()> {
+        if self.recent_cmd_keys().first() == Some(&key) {
+            return Ok(());
+        }
+        self.commit_launch(self.snapshot(), key)
+    }
+
+    fn commit_launch(&mut self, state: Value, key: String) -> io::Result<()> {
+        let mut config = PersistedLauncherState {
+            state,
+            recent_cmd_keys: self.config.recent_cmd_keys.clone(),
+        };
+        config.record_recent(key);
+        self.commit_config(config)
+    }
+
+    /// Save both memories atomically, including launches with no usable search query.
+    pub fn record_app_launch(&mut self, query: &str, app_id: &str, key: String) -> io::Result<()> {
+        if !valid_app_id(app_id) {
             return Err(invalid());
         }
         let mut candidate = self.snapshot();
+        Self::remember_query(&mut candidate, query, app_id);
+        self.commit_launch(candidate, key)
+    }
+
+    pub fn remember(&mut self, query: &str, app_id: &str) -> io::Result<()> {
+        let mut candidate = self.snapshot();
+        if !valid_app_id(app_id) || !Self::remember_query(&mut candidate, query, app_id) {
+            return Err(invalid());
+        }
+        self.commit(candidate)
+    }
+
+    fn remember_query(candidate: &mut Value, query: &str, app_id: &str) -> bool {
+        if query.trim().is_empty() || len(query) > 128 {
+            return false;
+        }
+        let normalized = normalize_query(query);
+        if normalized.is_empty() || len(&normalized) > 128 {
+            return false;
+        }
         let rows = candidate["appSearchMemory"].as_array_mut().unwrap();
         rows.retain(|e| e["query"] != normalized);
         let now = std::time::SystemTime::now()
@@ -408,17 +496,23 @@ impl LauncherStateStore {
         rows.push(json!({"query":normalized,"appId":app_id,"lastUsedAt":now}));
         rows.sort_by_key(|e| std::cmp::Reverse(e["lastUsedAt"].as_i64().unwrap()));
         rows.truncate(100);
-        self.commit(candidate)
+        true
     }
-    fn commit(&mut self, candidate: Value) -> io::Result<()> {
-        if !valid_launcher_state(&candidate) {
+    fn commit(&mut self, state: Value) -> io::Result<()> {
+        self.commit_config(PersistedLauncherState {
+            state,
+            recent_cmd_keys: self.config.recent_cmd_keys.clone(),
+        })
+    }
+    fn commit_config(&mut self, mut candidate: PersistedLauncherState) -> io::Result<()> {
+        if !valid_launcher_state(&candidate.state) {
             return Err(invalid());
         }
-        let candidate = normalize_state(candidate);
+        candidate.state = normalize_state(candidate.state);
         if let Some(path) = &self.path {
             persist(path, &serde_json::to_vec_pretty(&candidate)?)?;
         }
-        self.state = candidate;
+        self.config = candidate;
         Ok(())
     }
 }
@@ -442,16 +536,19 @@ fn read_json(path: &Path, max: u64) -> io::Result<Value> {
     let bytes = bytes.strip_prefix(&[0xef, 0xbb, 0xbf]).unwrap_or(&bytes);
     serde_json::from_slice(bytes).map_err(|_| invalid())
 }
-fn read_state(path: &Path) -> io::Result<Value> {
-    let mut state = read_json(path, 8 * 1024 * 1024)?;
+fn read_state(path: &Path) -> io::Result<PersistedLauncherState> {
+    let mut config: PersistedLauncherState = serde_json::from_value(read_json(path, 8 * 1024 * 1024)?)?;
+    let state = &mut config.state;
     if state.get("pluginFeatureShortcuts").is_none() {
         state["pluginFeatureShortcuts"] = json!([]);
     }
-    if valid_launcher_state(&state) {
-        Ok(state)
-    } else {
-        Err(invalid())
+    if !valid_launcher_state(state) {
+        return Err(invalid());
     }
+    config.state = normalize_state(config.state);
+    let mut seen = HashSet::new();
+    config.recent_cmd_keys.retain(|key| seen.len() < RECENT_COMMAND_LIMIT && seen.insert(key.clone()));
+    Ok(config)
 }
 
 #[cfg(test)]
@@ -468,6 +565,27 @@ mod shortcut_conflict_tests {
         assert!(!valid_launcher_state(&state));
         state["pluginFeatureShortcuts"][1]["shortcut"] = json!("Ctrl+Alt+K");
         assert!(valid_launcher_state(&state));
+    }
+
+    #[test]
+    fn ascii_normalize_query_matches_unicode_rules_and_recent_ids_deduplicate() {
+        assert_eq!(normalize_query("  DeepSeek-Harness_2026! "), "deepseekharness2026");
+        assert_eq!(normalize_query(""), "");
+        assert_eq!(normalize_query("___---..."), "");
+
+        let mut store = LauncherStateStore::memory();
+        store.remember("code", "1111111111111111").unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        store.remember("dsh", "2222222222222222").unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        store.remember("vs", "1111111111111111").unwrap();
+
+        assert_eq!(
+            store.recent_app_ids(50),
+            vec!["1111111111111111".to_string(), "2222222222222222".to_string()]
+        );
+        assert_eq!(store.recent_app_ids(1), vec!["1111111111111111".to_string()]);
+        assert!(store.recent_app_ids(0).is_empty());
     }
 }
 pub(crate) fn persist(path: &Path, bytes: &[u8]) -> io::Result<()> {

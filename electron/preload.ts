@@ -105,6 +105,7 @@ const desktopApi: DesktopApi = {
   getWebsiteOrder: () => ipcRenderer.invoke(IPC_CHANNELS.getWebsiteOrder) as ReturnType<DesktopApi['getWebsiteOrder']>,
   reorderWebsites: (collection, orderedIds) => ipcRenderer.invoke(IPC_CHANNELS.reorderWebsites, collection, orderedIds) as ReturnType<DesktopApi['reorderWebsites']>,
   fetchWebsiteMetadata: (url) => ipcRenderer.invoke(IPC_CHANNELS.fetchWebsiteMetadata, url) as ReturnType<DesktopApi['fetchWebsiteMetadata']>,
+  cacheWebsiteMetadata: (id, metadata) => ipcRenderer.invoke(IPC_CHANNELS.cacheWebsiteMetadata, id, metadata) as ReturnType<DesktopApi['cacheWebsiteMetadata']>,
   searchEverything: (query) => ipcRenderer.invoke(IPC_CHANNELS.searchEverything, query) as ReturnType<DesktopApi['searchEverything']>,
   openEverythingResult: (id) => ipcRenderer.invoke(IPC_CHANNELS.openEverythingResult, id) as ReturnType<DesktopApi['openEverythingResult']>,
   detectEverything: () => ipcRenderer.invoke(IPC_CHANNELS.detectEverything) as ReturnType<DesktopApi['detectEverything']>,

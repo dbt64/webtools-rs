@@ -89,6 +89,25 @@
     { "id": "1000000000000008", "name": "Parity App 08", "aliases": [], "source": "desktop" },
     { "id": "1000000000000009", "name": "Parity App 09", "aliases": [], "source": "desktop" }
   ],
+  "recentCatalog": {
+    "schemaVersion": 1,
+    "apps": [
+      { "id": "exact", "name": "Trans", "target": { "kind": "executable", "path": "exact.exe" } },
+      { "id": "weak", "name": "MyTranslator", "target": { "kind": "executable", "path": "weak.exe" } },
+      { "id": "other", "name": "Editor", "target": { "kind": "executable", "path": "other.exe" } },
+      { "id": "tail", "name": "Translate", "over": true, "target": { "kind": "executable", "path": "tail.exe" } }
+    ]
+  },
+  "overCatalog": {
+    "schemaVersion": 1,
+    "apps": [
+      { "id": "translate", "name": "翻译", "over": true, "target": { "kind": "executable", "path": "translate.exe" } },
+      { "id": "deep", "name": "DeepSeek Harness", "target": { "kind": "executable", "path": "deep.exe" } },
+      { "id": "files", "name": "文件搜索", "over": true, "target": { "kind": "executable", "path": "files.exe" } },
+      { "id": "demo", "name": "Demo", "target": { "kind": "executable", "path": "demo.exe" } },
+      { "id": "invalid", "name": "无目标", "over": true, "target": { "kind": "none" } }
+    ]
+  },
   "memory": {
     "orbit": {
       "appId": "b222222222222222",

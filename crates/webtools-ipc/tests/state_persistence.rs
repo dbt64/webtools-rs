@@ -14,6 +14,46 @@ use serde_json::json;
 use webtools_ipc::state::LauncherStateStore;
 
 #[test]
+fn recent_commands_keep_only_the_latest_fifty() {
+    let mut store = LauncherStateStore::memory();
+    for i in 0..60 {
+        store.record_recent(format!("plugin/action-{i}/Title")).unwrap();
+    }
+    let expected: Vec<_> = (10..60).rev().map(|i| format!("plugin/action-{i}/Title")).collect();
+    assert_eq!(store.recent_cmd_keys(), expected);
+}
+
+#[test]
+fn recent_commands_move_duplicates_to_the_front() {
+    let mut store = LauncherStateStore::memory();
+    for key in ["plugin/feature/Translate", "plugin/other/Open", "plugin/feature/Translate"] {
+        store.record_recent(key.into()).unwrap();
+    }
+    assert_eq!(store.recent_cmd_keys(), ["plugin/feature/Translate", "plugin/other/Open"]);
+}
+
+#[test]
+fn recent_commands_default_on_old_profiles_and_survive_settings_and_restart() {
+    let profile = Profile::new();
+    let path = profile.0.join("launcher-state.json");
+    let mut legacy = webtools_ipc::state::default_launcher_state();
+    legacy["theme"] = json!("light");
+    std::fs::write(&path, legacy.to_string()).unwrap();
+    let mut store = LauncherStateStore::load(&profile.0).unwrap();
+    assert!(store.recent_cmd_keys().is_empty());
+    assert_eq!(store.snapshot()["theme"], "light");
+    store.record_recent("plugin/feature/Translate".into()).unwrap();
+    store.record_app_launch("edit", "0123456789abcdef", "app/0123456789abcdef/Editor".into()).unwrap();
+    store.apply_settings(&json!({"theme":"dark"})).unwrap();
+    let reloaded = LauncherStateStore::load(&profile.0).unwrap();
+    assert_eq!(reloaded.recent_cmd_keys(), ["app/0123456789abcdef/Editor", "plugin/feature/Translate"]);
+    assert_eq!(reloaded.remembered("edit").as_deref(), Some("0123456789abcdef"));
+    assert!(reloaded.snapshot().get("recentCmdKeys").is_none());
+    let saved: serde_json::Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+    assert_eq!(saved["recentCmdKeys"], json!(reloaded.recent_cmd_keys()));
+}
+
+#[test]
 fn wpf_url_paths_and_queries_may_contain_spaces() {
     let profile = Profile::new();
     let mut store = LauncherStateStore::load(&profile.0).unwrap();

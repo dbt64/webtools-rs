@@ -44,6 +44,7 @@ function toProjectionRow(candidate: ResolvedFeatureCandidate): FeatureProjection
       title: normalizeFeatureText(feature.title, 80) ?? feature.ref.featureId, commands,
       acceptedContexts: structuredClone(feature.acceptedContexts), iconToken: feature.iconToken,
       featureKind: 'runtime-v3', group: 'plugin-features', presentation: feature.presentation,
+      ...(feature.over === true ? { over: true } : {}),
       ...(description ? { description } : {}),
       ...(feature.iconDataUrl ? { iconDataUrl: feature.iconDataUrl } : {}),
       ...(feature.windowFilter ? { windowFilter: structuredClone(feature.windowFilter) } : {}),
@@ -71,6 +72,7 @@ function toProjectionRow(candidate: ResolvedFeatureCandidate): FeatureProjection
       commands: [...feature.commands],
       acceptedContexts: [{ type: 'text', sources: ['selected-text'] }, { type: 'none', sources: [] }],
       iconToken: 'translate',
+      over: true,
       // Built-in Translation keeps its existing Manager handoff; selection is
       // explicitly accepted without migrating it to Manifest v3.
       featureKind: 'built-in',

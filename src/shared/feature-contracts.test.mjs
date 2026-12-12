@@ -92,6 +92,17 @@ test('Feature Projection v2 accepts a closed snapshot and returns a defensive no
   assert.deepEqual(source.features[0].commands, ['  edit\ttext  '])
 })
 
+test('Feature Projection v2 preserves optional boolean over flags and rejects invalid values', () => {
+  const parse = projectionParser()
+  assert.equal(Object.hasOwn(parse(projection([projectionRow()])).features[0], 'over'), false)
+  for (const over of [true, false]) {
+    assert.equal(parse(projection([projectionRow({ over })])).features[0].over, over)
+  }
+  for (const over of [null, 'true', 1, undefined]) {
+    assert.equal(parse(projection([projectionRow({ over })])), null)
+  }
+})
+
 test('Feature Projection v2 rejects malformed identities, unknown fields, duplicate refs, and invalid enums', () => {
   const parse = projectionParser()
   assert.equal(parse({ ...projection(), projectionVersion: 1 }), null)
