@@ -42,7 +42,11 @@ fn send(event: AppEvent) {
     if let Some(slot) = EVENTS.get() {
         if let Ok(events) = slot.lock() {
             if let Some(events) = events.as_ref() {
-                let _ = events.send(event);
+                if matches!(event, AppEvent::ToggleLauncher | AppEvent::MousePanel(_)) {
+                    crate::app::pump::activate(events, event);
+                } else {
+                    let _ = events.send(event);
+                }
             }
         }
     }
@@ -518,11 +522,11 @@ impl NativeInput {
             while GetMessageW(&mut message, std::ptr::null_mut(), 0, 0) > 0 {
                 if message.message == WM_HOTKEY {
                     if Some(message.wParam as i32) == slots.active_id() {
-                        let _ = events.send(AppEvent::ToggleLauncher);
+                        crate::app::pump::activate(&events, AppEvent::ToggleLauncher);
                     } else if message.wParam == 2 {
-                        let _ = events.send(AppEvent::TogglePanel);
+                        crate::app::pump::activate(&events, AppEvent::TogglePanel);
                     } else if let Some((plugin_id, feature_id, auto_copy)) = feature_slots.target(message.wParam as i32) {
-                        let _ = events.send(AppEvent::InvokePluginFeature { plugin_id, feature_id, auto_copy });
+                        crate::app::pump::activate(&events, AppEvent::InvokePluginFeature { plugin_id, feature_id, auto_copy });
                     }
                 }
                 if message.message == WM_TIMER

@@ -1460,6 +1460,28 @@ pub fn show_target_and_hide_surface(target: u64, expected_process_id: u32, sourc
     }
 }
 
+#[test]
+fn floating_handoff_shows_real_noactivate_hwnd_without_taking_foreground() {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        CreateWindowExW, DestroyWindow, GetForegroundWindow, IsWindowVisible,
+        WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_POPUP,
+    };
+    unsafe {
+        let target = CreateWindowExW(
+            WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW, windows_sys::w!("STATIC"), std::ptr::null(),
+            WS_POPUP, 0, 0, 1, 1, std::ptr::null_mut(), std::ptr::null_mut(),
+            std::ptr::null_mut(), std::ptr::null(),
+        );
+        assert!(!target.is_null());
+        let shown = show_target_and_hide_surface(target as u64, std::process::id(), 0);
+        let visible = IsWindowVisible(target) != 0;
+        let took_focus = GetForegroundWindow() == target;
+        DestroyWindow(target);
+        assert!(shown && visible);
+        assert!(!took_focus);
+    }
+}
+
 /// Keep the flag in winit's own window state, before HWND creation. Patching
 /// GWL_EXSTYLE alone is overwritten when winit later updates its window flags.
 pub fn native_backend(renderer: &str) -> slint::BackendSelector {

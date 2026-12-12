@@ -53,15 +53,15 @@ impl PanelController {
         };
         let tx = events.clone();
         panel.ui.on_open_search(move || {
-            let _ = tx.send(AppEvent::ShowLauncher);
+            crate::app::pump::activate(&tx, AppEvent::ShowLauncher);
         });
         let tx = events.clone();
         panel.ui.on_action_chosen(move |i| {
-            let _ = tx.send(AppEvent::Action(i));
+            crate::app::pump::activate(&tx, AppEvent::Action(i));
         });
         let tx = events.clone();
         panel.ui.on_board_chosen(move |i| {
-            let _ = tx.send(AppEvent::Board(i));
+            crate::app::pump::activate(&tx, AppEvent::Board(i));
         });
         let tx = events.clone();
         panel.ui.on_action_hovered(move |index, active| {

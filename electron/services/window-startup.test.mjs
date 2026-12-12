@@ -3,7 +3,7 @@ import assert from 'node:assert/strict'
 import { mkdtemp, readFile, readdir, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { bindWindowStartupTrace, traceWindowStartup, withWindowRequest } from './window-startup.ts'
+import { bindWindowStartupTrace, presentWindow, traceWindowStartup, withWindowRequest } from './window-startup.ts'
 import { PluginManager } from '../plugins/plugin-manager.ts'
 import { runtimeV3Manifest, runtimeV3Package } from '../plugins/fixtures.mjs'
 
@@ -18,6 +18,24 @@ async function withTraceEnv(value, fn) {
     else process.env.WEBTOOLS_STARTUP_TRACE_DIR = previous
   }
 }
+
+test('unfocusable floating handoff only shows inactive, including native fallback', async () => {
+  await withTraceEnv(undefined, async () => {
+    for (const swapped of [true, false]) {
+      const calls = []
+      const window = {
+        isDestroyed: () => false, isMinimized: () => false, isFocusable: () => false,
+        setOpacity() {}, showInactive() { calls.push('inactive') },
+        show() { assert.fail('unexpected activating show') },
+        focus() { assert.fail('unexpected focus') },
+      }
+      await withWindowRequest({ requestId: 'floating', entry: 'hotkey', pluginId: 'demo', startup: 'warm' },
+        () => presentWindow(window, async () => { calls.push('handoff'); return swapped }))
+      assert.equal(calls[0], 'handoff')
+      assert.ok(calls.includes('inactive'))
+    }
+  })
+})
 
 test('traceWindowStartup writes nothing when WEBTOOLS_STARTUP_TRACE_DIR is unset or relative', async t => {
   const probeDir = await mkdtemp(join(tmpdir(), 'webtools-trace-unset-'))

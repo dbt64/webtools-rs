@@ -199,7 +199,7 @@ unsafe extern "system" fn window_proc(
                 } else {
                     let event = lparam as u32;
                     if event == WM_LBUTTONUP {
-                        let _ = (*context).events.send(AppEvent::ToggleLauncher);
+                        crate::app::pump::activate(&(*context).events, AppEvent::ToggleLauncher);
                     } else if event == WM_RBUTTONUP || event == WM_CONTEXTMENU {
                         show_menu(hwnd, &(*context).events);
                     }
@@ -241,7 +241,7 @@ fn dispatch_menu(events: &Sender<AppEvent>, command: usize) {
         MENU_EXIT => AppEvent::Quit,
         _ => return,
     };
-    let _ = events.send(event);
+    crate::app::pump::activate(events, event);
 }
 
 unsafe fn show_menu(hwnd: windows_sys::Win32::Foundation::HWND, events: &Sender<AppEvent>) {

@@ -213,6 +213,9 @@ mod manager_connection_status_tests {
     }
 }
 
+#[path = "app_pump.rs"]
+pub(crate) mod pump;
+
 #[cfg(test)]
 #[path = "app_lifecycle_tests.rs"]
 mod lifecycle_tests;
@@ -1710,7 +1713,7 @@ impl NativeApp {
                     );
                 }
             }
-            let _ = events.send(AppEvent::Captured {
+            pump::activate(&events, AppEvent::Captured {
                 generation,
                 text,
                 context,
@@ -2412,10 +2415,10 @@ impl NativeApp {
                         } else {
                             None
                         };
-                        let _ = events.send(AppEvent::PluginFeatureCaptured { plugin_id, feature_id, selection });
+                        pump::activate(&events, AppEvent::PluginFeatureCaptured { plugin_id, feature_id, selection });
                     }));
                 } else {
-                    let _ = self.events.send(AppEvent::PluginFeatureCaptured { plugin_id, feature_id, selection: None });
+                    pump::activate(&self.events, AppEvent::PluginFeatureCaptured { plugin_id, feature_id, selection: None });
                 }
             }
             AppEvent::PluginFeatureCaptured { plugin_id, feature_id, selection } => {
@@ -2669,8 +2672,12 @@ impl NativeApp {
         }
     }
     fn pump(&self) {
+        pump::exclusive(|| self.drain_events());
+    }
+    fn drain_events(&self) {
         while let Ok(event) = self.receiver.try_recv() {
             self.event(event);
+            if self.quitting.get() { return; }
         }
         if let Some(events) = self.host_events.borrow().as_ref() {
             while let Ok(event) = events.try_recv() {
@@ -2955,6 +2962,8 @@ impl NativeApp {
                 }
             }
         }
+    }
+    fn maintain_surfaces(&self) {
         let panel_closed = self
             .panel
             .borrow()
@@ -3181,6 +3190,7 @@ pub fn run(panel_first: bool) -> Result<(), Box<dyn std::error::Error>> {
         move || {
             let Some(app) = weak.upgrade() else { return };
             app.pump();
+            app.maintain_surfaces();
             let active = app.state.borrow().active == Surface::Launcher
                 && visual::current_foreground()
                     == crate::window_by_title("WebTools Launcher");
@@ -3207,7 +3217,7 @@ pub fn run(panel_first: bool) -> Result<(), Box<dyn std::error::Error>> {
     #[cfg(test)]
     let panel_driver =
         std::env::var_os("WT_PANEL_SETTINGS_TEST_CHILD").map(|_| panel_tests::drive(app.clone()));
-    slint::run_event_loop_until_quit()?;
+    pump::run(&app)?;
     prefetch_cancelled.store(true, Ordering::Relaxed);
     if let Some(handle) = prefetch_handle {
         let _ = handle.join();

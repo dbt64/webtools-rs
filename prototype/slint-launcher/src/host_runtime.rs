@@ -253,6 +253,7 @@ pub(crate) fn panel_handler(
         events
             .send(HostEvent::PanelSettings { operation, reply })
             .map_err(|_| webtools_ipc::settings::SettingsError::unavailable())?;
+        crate::app::pump::wake();
         loop {
             if stop.load(Ordering::SeqCst) {
                 return Err(webtools_ipc::settings::SettingsError::unavailable());
@@ -284,6 +285,7 @@ pub(crate) fn settings_handler(
                 reply,
             })
             .map_err(|_| webtools_ipc::settings::SettingsError::unavailable())?;
+        crate::app::pump::wake();
         loop {
             if stop.load(Ordering::SeqCst) {
                 return Err(webtools_ipc::settings::SettingsError::unavailable());
@@ -921,7 +923,7 @@ fn discard_pending_command(
     match command {
         HostCommand::Shutdown | HostCommand::SyncOwnership | HostCommand::McpWake => {}
         HostCommand::ToggleCurrentTemporaryWindow { .. } => {
-            let _ = events.send(HostEvent::TemporaryWindowToggleHandled(false));
+            notify_toggle(events, false);
         }
         HostCommand::OpenPage {
             end_session_after, ..
@@ -975,7 +977,7 @@ fn coalesce_pending_before_spawn(
                 *pending = Some(HostCommand::SyncOwnership);
             }
             Ok(HostCommand::ToggleCurrentTemporaryWindow { .. }) => {
-                let _ = events.send(HostEvent::TemporaryWindowToggleHandled(false));
+                notify_toggle(events, false);
             }
             Ok(command) => {
                 *pending = Some(command);
@@ -1041,7 +1043,7 @@ fn supervise(
                 Some(HostCommand::Shutdown) | None => return,
                 Some(HostCommand::SyncOwnership) if !ownership.has_owners() => continue,
                 Some(HostCommand::ToggleCurrentTemporaryWindow { .. }) => {
-                    let _ = events.send(HostEvent::TemporaryWindowToggleHandled(false));
+                    notify_toggle(&events, false);
                     continue;
                 }
                 Some(command) => {
@@ -1160,7 +1162,7 @@ fn supervise(
                     return;
                 }
                 HostCommand::ToggleCurrentTemporaryWindow { .. } => {
-                    let _ = events.send(HostEvent::TemporaryWindowToggleHandled(false));
+                    notify_toggle(&events, false);
                 }
                 command => {
                     if let Err(error) = run(command.clone(), &mut link.session, &ownership, &events)
@@ -1240,7 +1242,7 @@ fn supervise(
                     } = &command
                     {
                         if *requested_generation != link_generation {
-                            let _ = events.send(HostEvent::TemporaryWindowToggleHandled(false));
+                            notify_toggle(&events, false);
                             continue;
                         }
                     }
@@ -1352,7 +1354,7 @@ fn wait_for_command(
         match rx.recv_timeout(Duration::from_millis(100)) {
             Ok(HostCommand::Shutdown) => return Some(HostCommand::Shutdown),
             Ok(HostCommand::ToggleCurrentTemporaryWindow { .. }) => {
-                let _ = events.send(HostEvent::TemporaryWindowToggleHandled(false));
+                notify_toggle(events, false);
             }
             Ok(HostCommand::SyncOwnership) if !ownership.has_owners() => {}
             Ok(command) if ownership.has_owners() => return Some(command),
@@ -1538,19 +1540,7 @@ fn open_link(
         crate::input_sim::get_pixel_color(x, y)
             .map(|(r, g, b, hex)| serde_json::json!({ "hex": hex, "r": r, "g": g, "b": b, "x": x, "y": y }))
     }));
-    session.set_surface_request_handler(Box::new({
-        let events = events.clone();
-        move |request| {
-            let (reply, received) = mpsc::sync_channel(1);
-            if events
-                .send(HostEvent::SurfaceRequest { request, reply })
-                .is_err()
-            {
-                return false;
-            }
-            received.recv().unwrap_or(false)
-        }
-    }));
+    session.set_surface_request_handler(surface_handler(events.clone(), cancelled.clone(), crate::app::pump::wake));
     let deadline = Instant::now() + Duration::from_secs(20);
     while session.hello.is_none() && !cancelled.load(Ordering::SeqCst) && Instant::now() < deadline
     {
@@ -1748,10 +1738,10 @@ fn run(
             }
             match session.toggle_current_temporary_window() {
                 Ok(handled) => {
-                    let _ = events.send(HostEvent::TemporaryWindowToggleHandled(handled));
+                    notify_toggle(events, handled);
                 }
                 Err(error) => {
-                    let _ = events.send(HostEvent::TemporaryWindowToggleHandled(false));
+                    notify_toggle(events, false);
                     return Err(error);
                 }
             }
@@ -1922,9 +1912,77 @@ fn run(
     Ok(())
 }
 
+fn notify_toggle(events: &Sender<HostEvent>, handled: bool) {
+    if events.send(HostEvent::TemporaryWindowToggleHandled(handled)).is_ok() {
+        crate::app::pump::wake();
+    }
+}
+
+fn surface_handler(
+    events: Sender<HostEvent>,
+    stop: Arc<AtomicBool>,
+    wake: impl Fn() + Send + 'static,
+) -> webtools_ipc::session::SurfaceRequestHandler {
+    Box::new(move |request| {
+        if stop.load(Ordering::Acquire) { return false; }
+        let (reply, received) = mpsc::sync_channel(1);
+        if events.send(HostEvent::SurfaceRequest { request, reply }).is_err() {
+            return false;
+        }
+        wake();
+        // A reply wakes recv_timeout immediately. Only shutdown needs the periodic check:
+        // the UI may be joining the host thread while it still owns the receiver.
+        while !stop.load(Ordering::Acquire) {
+            match received.recv_timeout(PIPE_POLL_INTERVAL) {
+                Ok(result) => return result,
+                Err(RecvTimeoutError::Disconnected) => return false,
+                Err(RecvTimeoutError::Timeout) => {}
+            }
+        }
+        false
+    })
+}
+
 #[cfg(test)]
 mod surface_hint_tests {
     use super::*;
+
+    #[test]
+    fn window_presented_wakes_after_enqueue_and_returns_ui_reply() {
+        use webtools_ipc::session::SurfaceRequest;
+        let (events, rx) = mpsc::channel();
+        let (wake, wakes) = mpsc::channel();
+        let mut handle = surface_handler(events, Arc::new(AtomicBool::new(false)), move || {
+            wake.send(()).unwrap();
+        });
+        let worker = std::thread::spawn(move || handle(SurfaceRequest::WindowPresented {
+            request_id: "handoff".into(), window_handle: 42, process_id: 7,
+        }));
+        wakes.recv_timeout(Duration::from_secs(1)).expect("UI wake before waiting for ACK");
+        let HostEvent::SurfaceRequest {
+            request: SurfaceRequest::WindowPresented { window_handle: 42, .. }, reply
+        } = rx.try_recv().unwrap() else { panic!("missing presentation") };
+        reply.send(true).unwrap();
+        assert!(worker.join().unwrap());
+        assert!(wakes.try_recv().is_err());
+    }
+
+    #[test]
+    fn surface_request_shutdown_interrupts_wait_with_receiver_still_alive() {
+        use webtools_ipc::session::SurfaceRequest;
+        let (events, rx) = mpsc::channel();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stopping = stop.clone();
+        let mut handle = surface_handler(events, stop, move || stopping.store(true, Ordering::Release));
+        let (result, done) = mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            result.send(handle(SurfaceRequest::FocusLauncher)).unwrap();
+            assert!(!handle(SurfaceRequest::ShowEmptyLauncher));
+        });
+        assert!(!done.recv_timeout(Duration::from_secs(1)).unwrap());
+        worker.join().unwrap();
+        assert_eq!(rx.try_iter().count(), 1);
+    }
 
     #[test]
     fn only_non_translate_open_page_requests_parallel_manager_window() {
