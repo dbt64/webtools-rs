@@ -23,7 +23,7 @@ crates/webtools-ipc/           Rust 管道协议和状态
 prototype/slint-launcher/      Rust / Slint 宿主
 electron/                      Electron Host、插件运行时和服务
 src/                           Manager、翻译和共享前端契约
-plugin-sdk/                    固定到 webtools-plugin 指定提交的 Git 子模块
+vendor/                        宿主使用的 WebTools 插件 SDK 发行包
 resources/                     品牌资源及 Everything 运行文件
 native/WebTools.UpdateHelper/  更新助手源码
 scripts/、docs/、tests/        构建工具、文档和测试
@@ -33,9 +33,9 @@ scripts/、docs/、tests/        构建工具、文档和测试
 
 ## Windows 开发
 
-需要 Windows x64、Rust 工具链、Visual Studio C++ 桌面开发工具、Node.js 22.7 以上和 pnpm 9.15.9。更新助手单独开发需要 .NET 10 SDK。
+需要 Windows x64、Rust 工具链、Visual Studio C++ 桌面开发工具、Node.js 22.12 以上和 pnpm 9.15.9。
 
-新克隆使用 `git clone --recurse-submodules https://github.com/dbt64/webtools-rs.git`。已有克隆拉取后运行 `git submodule update --init --recursive`，取得宿主构建固定使用的 SDK 契约和示例。
+直接克隆本仓库即可。插件 SDK 1.18.0 随仓库提供，来源为 [webtools-plugin 0f7f05c](https://github.com/dbt64/webtools-plugin/tree/0f7f05c5a86e3e7c02cf4c744393a962e6e920f6/declarative-v1)。升级时在对应版本的 `declarative-v1` 下运行 `pnpm pack`，将含许可证的发行包放入 `vendor/`，更新 `package.json` 和锁文件，运行 `pnpm run toolchain:check`。
 
 ```powershell
 pnpm install --frozen-lockfile

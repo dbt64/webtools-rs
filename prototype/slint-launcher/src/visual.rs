@@ -165,6 +165,34 @@ mod ranking_tests {
     }
 
     #[test]
+    fn saved_url_matches_long_queries_and_tail_after_alias_cutoff() {
+        let prefix = "https://example.org/";
+        let suffix = "/unique-tail";
+        for len in [128, 129, 180] {
+            let url = format!("{prefix}{}{suffix}", "a".repeat(len - prefix.len() - suffix.len()));
+            let sites = serde_json::json!([{"id":"s","name":"Docs","url":url}]);
+            for term in [&url[..80], &url[..81], "unique-tail", &url] {
+                let (_, targets) = super::build(&format!("/{term}"), &sites, &[], &serde_json::json!({}),
+                    &std::collections::HashMap::new(), None);
+                assert!(matches!(targets.as_slice(), [super::Target::SavedWebsite { .. }]), "{len}: {term}");
+            }
+        }
+    }
+
+    #[test]
+    fn legacy_translation_projection_uses_native_text_handoff() {
+        let projection = webtools_ipc::projection::parse_projection(&serde_json::json!({
+            "projectionVersion": 2, "hostSessionId": "test", "revision": 1,
+            "features": [{ "ref": {"pluginId":"webtools.translation", "featureId":"translate-text"},
+                "pluginName":"翻译", "title":"翻译", "commands":["Translate"],
+                "acceptedContexts":[], "featureKind":"built-in", "iconToken":"translate" }]
+        })).unwrap();
+        let (_, targets) = super::build("Translate", &serde_json::json!([]), &projection.features,
+            &serde_json::json!({}), &std::collections::HashMap::new(), None);
+        assert!(matches!(targets.as_slice(), [super::Target::Translation(t), super::Target::SearchFiles(_)] if t == "Translate"));
+    }
+
+    #[test]
     fn over_search_projection_keeps_normal_hits_first_and_translation_unique() {
         let projection = webtools_ipc::projection::parse_projection(&serde_json::json!({
             "projectionVersion": 2, "hostSessionId": "test", "revision": 1,
@@ -452,8 +480,14 @@ pub(crate) fn build_with_memory(
                 let url = site["url"].as_str().unwrap_or_default();
                 let description = site["description"].as_str().unwrap_or_default();
                 let aliases = vec![url.to_string()];
-                let Some(score) =
-                    index::score_entry_prepared(name, &[], &aliases, description, &prepared_query)
+                // Preserve full URL substring matches without generating unbounded pinyin keys.
+                let Some(score) = index::score_entry_prepared(name, &[], &aliases, description, &prepared_query)
+                    .or_else(|| {
+                        let needle = &prepared_query.normalized;
+                        (!needle.is_empty() && (prepared_query.is_long || url.len() > 128)
+                            && webtools_ipc::state::normalize_query(url).contains(needle))
+                            .then_some(10)
+                    })
                 else {
                     continue;
                 };
@@ -528,7 +562,8 @@ pub(crate) fn build_with_memory(
         let mut feature_hits = Vec::new();
         let mut over_features = Vec::new();
         for feature in features {
-            if feature.feature_kind == "declarative-compatibility" {
+            // Older projection caches omit 'over'. Always hand translation the exact query.
+            if feature.feature_kind == "declarative-compatibility" || is_translation(feature) {
                 continue;
             }
             let accepts_text = feature.accepted_contexts.iter().any(|context| {
@@ -538,7 +573,7 @@ pub(crate) fn build_with_memory(
             if feature.over {
                 // 翻译使用专用文本交接；只有可从启动器调用的插件才能作为兜底。
                 let send_text = accepts_text && query.len() <= webtools_ipc::contract::MAX_TEXT_LAUNCHER;
-                if !is_translation(feature) && (send_text || feature.is_general()) {
+                if send_text || feature.is_general() {
                     over_features.push((usize::MAX, 0, feature, send_text));
                 }
                 continue;
@@ -571,7 +606,6 @@ pub(crate) fn build_with_memory(
                 .then_with(|| index::compare_names_zh(&left.2.title, &right.2.title))
         });
         feature_hits.truncate(FEATURE_LIMIT);
-        let translation_feature_visible = feature_hits.iter().any(|(_, _, feature, _)| is_translation(feature));
         let remaining = FEATURE_LIMIT.saturating_sub(feature_hits.len());
         for (recent, _, feature, accepts_text) in feature_hits.into_iter().chain(over_features.into_iter().take(remaining)) {
             let icon = saved_icons
@@ -612,8 +646,7 @@ pub(crate) fn build_with_memory(
             let target = (command.target)(query.to_string());
             if !crate::search::is_over(&command.entry)
                 || !crate::search::over_allowed(&command.entry, &prepared_query)
-                || (matches!(target, Target::Translation(_))
-                    && (translation_feature_visible || query.chars().count() > 20_000))
+                || (matches!(target, Target::Translation(_)) && query.chars().count() > 20_000)
             {
                 continue;
             }

@@ -386,7 +386,7 @@ pub fn matches_selection(row: &FeatureRow, selection: &Selection) -> bool {
         });
     }
 
-    if selection.items.is_empty() {
+    if selection.items.is_empty() || selection.items.len() > crate::contract::MAX_ITEMS {
         return false;
     }
     let mut kinds: Vec<ContextKind> = selection.items.iter().map(|(kind, _)| *kind).collect();
@@ -521,6 +521,15 @@ mod tests {
             &folder,
             &Selection::items(vec![(ContextKind::Directories, "C:\\tmp".into())])
         ));
+    }
+
+    #[test]
+    fn selection_respects_wire_limit_even_without_a_manifest_limit() {
+        let feature = row("open", json!([{ "type": "files", "sources": ["explorer-selection"] }]));
+        let selection = |count| Selection::items((0..count)
+            .map(|n| (ContextKind::Files, format!(r"C:\test\{n}.txt"))).collect());
+        assert!(matches_selection(&feature, &selection(64)));
+        assert!(!matches_selection(&feature, &selection(65)));
     }
 
     #[test]

@@ -80,8 +80,8 @@ export class FeaturePresentationRouter {
       return this.commands.execute(authority, context, options, activeWindow)
     }
     if (options?.resultTarget) throw Object.assign(new Error('Quick Result requires a Node Command.'), { code: 'UNSUPPORTED_FEATURE_KIND' })
-    await this.windows.open(authority, context, activeWindow)
-    return { status: 'opened' }
+    const status = await this.windows.open(authority, context, activeWindow)
+    return { status }
   }
 }
 

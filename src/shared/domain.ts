@@ -28,7 +28,7 @@ export interface WebsiteSaveInput {
   name: string
   url: string
   description?: string
-  favicon?: string
+  favicon?: string | null
   folderIds: string[]
 }
 

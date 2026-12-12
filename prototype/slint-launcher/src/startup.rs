@@ -32,6 +32,25 @@ pub(crate) fn trace(message: &str) {
     }
 }
 
+/// Only request identifiers and timing data may be recorded here.
+pub(crate) fn trace_window(stage: &'static str, request: Option<&str>, electron_pid: Option<u32>) {
+    use std::{io::Write, sync::OnceLock, time::{Instant, SystemTime, UNIX_EPOCH}};
+    static START: OnceLock<Instant> = OnceLock::new();
+    let Some(directory) = std::env::var_os("WEBTOOLS_STARTUP_TRACE_DIR") else { return };
+    let directory = Path::new(&directory);
+    if !directory.is_absolute() { return; }
+    let elapsed = START.get_or_init(Instant::now).elapsed();
+    let Ok(timestamp) = SystemTime::now().duration_since(UNIX_EPOCH) else { return };
+    let row = serde_json::json!({
+        "stage": stage, "requestId": request, "processId": std::process::id(), "electronPid": electron_pid,
+        "unixMs": timestamp.as_millis(), "monotonicMs": elapsed.as_secs_f64() * 1000.0,
+    });
+    let _ = std::fs::create_dir_all(directory);
+    if let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open(directory.join("launcher-startup.jsonl")) {
+        let _ = writeln!(file, "{row}");
+    }
+}
+
 fn startup_command(exe: &Path) -> String {
     format!("\"{}\" --startup", exe.display())
 }

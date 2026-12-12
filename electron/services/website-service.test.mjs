@@ -41,6 +41,40 @@ async function withStore(run) {
   }
 }
 
+test('omitting an icon on rename preserves it and explicit null removes it', async () => {
+  await withStore(async store => {
+    const service = new WebsiteService(store)
+    const site = websites[0]
+    const favicon = 'data:image/png;base64,AA=='
+    assert.equal((await service.cacheMetadata(site.id, { url: site.url, favicon })).ok, true)
+    const renamed = await service.save({ ...site, name: 'Renamed' })
+    assert.equal(renamed.data.favicon, favicon)
+    const cleared = await service.save({ ...site, favicon: null })
+    assert.equal(Object.hasOwn(cleared.data, 'favicon'), false)
+  })
+})
+
+test('refresh merges with queued edits and refuses stale URLs or deleted entries', async () => {
+  await withStore(async store => {
+    const service = new WebsiteService(store)
+    const site = websites[0]
+    const favicon = 'data:image/png;base64,AA=='
+    const refresh = () => service.cacheMetadata(site.id, { url: site.url, favicon })
+    const [edit, icon] = await Promise.all([service.save({ ...site, name: 'B', folderIds: ['news'] }), refresh()])
+    assert.equal(edit.ok && icon.ok, true)
+    const updated = service.list().find(row => row.id === site.id)
+    assert.equal(updated.name, 'B')
+    assert.deepEqual(updated.folderIds, ['news'])
+    assert.equal(updated.favicon, favicon)
+    const [change, stale] = await Promise.all([service.save({ ...site, url: 'https://new.example/', favicon: null }), refresh()])
+    assert.equal(change.ok, true)
+    assert.equal(stale.ok, false)
+    assert.equal(service.list().find(row => row.id === site.id).favicon, undefined)
+    const [, deleted] = await Promise.all([service.delete(site.id), refresh()])
+    assert.equal(deleted.ok, false)
+  })
+})
+
 test('website and bookmark services load for the Node test runner', () => {
   assert.equal(websiteModule.loadError, undefined, websiteModule.loadError?.message)
   assert.equal(bookmarkModule.loadError, undefined, bookmarkModule.loadError?.message)

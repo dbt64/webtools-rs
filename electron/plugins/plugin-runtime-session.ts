@@ -9,7 +9,7 @@ interface RuntimeSessionOwner {
   host: string
   snapshot: ValidatedPluginRuntimeSnapshot
   featureId: string
-  authority?: WebFeatureAuthority
+  getAuthority(): WebFeatureAuthority | undefined
   current(): boolean
   foregroundGesture(consume: boolean): boolean
 }
@@ -53,7 +53,7 @@ export class PluginRuntimeSession {
       if (!owner?.current() || owner.snapshot.manifest.manifestVersion !== 3) { callback(false); return }
       const capability = permission === 'clipboard-read' ? 'clipboard.read'
         : permission === 'clipboard-sanitized-write' ? 'clipboard.write' : undefined
-      if (capability) { callback(Boolean(owner.authority?.isCurrent(capability) && owner.foregroundGesture(true))); return }
+      if (capability) { callback(Boolean(owner.getAuthority()?.isCurrent(capability) && owner.foregroundGesture(true))); return }
       if (permission !== 'notifications') { callback(false); return }
       const origin = `webtools-plugin://${owner.host}`
       if (this.notificationGrants.has(origin)) { callback(true); return }
@@ -65,8 +65,8 @@ export class PluginRuntimeSession {
       const owner = ownerFor(contents)
       if (!owner?.current() || owner.snapshot.manifest.manifestVersion !== 3) return false
       if (permission === 'notifications') return this.notificationGrants.has(`webtools-plugin://${owner.host}`)
-      if (permission === 'clipboard-read') return Boolean(owner.authority?.isCurrent('clipboard.read'))
-      if (permission === 'clipboard-sanitized-write') return Boolean(owner.authority?.isCurrent('clipboard.write'))
+      if (permission === 'clipboard-read') return Boolean(owner.getAuthority()?.isCurrent('clipboard.read'))
+      if (permission === 'clipboard-sanitized-write') return Boolean(owner.getAuthority()?.isCurrent('clipboard.write'))
       return false
     })
     current.on('will-download', (_event, item, contents) => {

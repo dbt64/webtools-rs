@@ -206,10 +206,11 @@ async function openWebsite(website: WebsiteEntry, event: MouseEvent): Promise<vo
 
 async function refreshWebsiteFavicon(website: WebsiteEntry): Promise<void> {
   if (refreshingWebsiteId.value) return
-  refreshingWebsiteId.value = website.id
+  const { id, url } = website
+  refreshingWebsiteId.value = id
   errorMessage.value = ''
   try {
-    const metadata = await window.desktop.fetchWebsiteMetadata(website.url)
+    const metadata = await window.desktop.fetchWebsiteMetadata(url)
     if (!metadata.ok) {
       errorMessage.value = metadata.error.message
       return
@@ -219,7 +220,7 @@ async function refreshWebsiteFavicon(website: WebsiteEntry): Promise<void> {
       errorMessage.value = `未能获取「${website.name}」的网站图标，请确认网络或代理状态后重试。`
       return
     }
-    const saved = await window.desktop.cacheWebsiteMetadata(website.id, { favicon })
+    const saved = await window.desktop.cacheWebsiteMetadata(id, { url, favicon })
     if (!saved.ok) {
       errorMessage.value = saved.error.message
       return

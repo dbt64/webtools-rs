@@ -44,7 +44,6 @@ function toProjectionRow(candidate: ResolvedFeatureCandidate): FeatureProjection
       title: normalizeFeatureText(feature.title, 80) ?? feature.ref.featureId, commands,
       acceptedContexts: structuredClone(feature.acceptedContexts), iconToken: feature.iconToken,
       featureKind: 'runtime-v3', group: 'plugin-features', presentation: feature.presentation,
-      ...(feature.over === true ? { over: true } : {}),
       ...(description ? { description } : {}),
       ...(feature.iconDataUrl ? { iconDataUrl: feature.iconDataUrl } : {}),
       ...(feature.windowFilter ? { windowFilter: structuredClone(feature.windowFilter) } : {}),

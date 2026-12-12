@@ -559,6 +559,68 @@ mod tests {
     }
 
     #[test]
+    fn oversized_file_selection_is_rejected_without_sending_or_leaking_ownership() {
+        use webtools_ipc::projection::{ContextKind, Selection};
+        let ownership = webtools_ipc::HostOwnership::default();
+        let id = webtools_ipc::new_request_id();
+        ownership.begin_session(&id);
+        let command = HostCommand::invoke_launcher_with_selection("test.plugin".into(), "open".into(), Selection {
+            kind: ContextKind::Files,
+            source: "explorer-selection".into(),
+            text: None,
+            items: (0..65).map(|i| (ContextKind::Files, format!(r"C:\test\{i}.txt"))).collect(),
+        }).with_request_ownership(Some(id.clone()));
+        let pipe = format!("WebTools.reject.{}", webtools_ipc::new_request_id());
+        let server = webtools_ipc::PipeServer::bind(&pipe).unwrap();
+        let manager = std::thread::spawn(move || {
+            let mut client = webtools_ipc::Connection::connect(&pipe, Duration::from_secs(2)).unwrap();
+            let message = client.next_event(Duration::from_secs(2)).unwrap().unwrap();
+            assert_eq!(message.kind, "host-ownership-sync");
+            client.reply(&message, true, Some(serde_json::json!({"exiting":false}))).unwrap();
+            assert_eq!(message.payload["requests"], serde_json::json!([]));
+            assert_eq!(message.payload["sessionIds"], serde_json::json!([]));
+        });
+        let mut session = webtools_ipc::HostSession::with_ownership(server.accept().unwrap(),
+            webtools_ipc::state::LauncherStateStore::memory(), ownership.clone());
+        let (events, receiver) = mpsc::channel();
+        run(command, &mut session, &ownership, &events).unwrap();
+        manager.join().unwrap();
+        assert!(!ownership.has_owners());
+        assert!(matches!(receiver.try_recv(), Ok(HostEvent::SessionEnded(value)) if value == id));
+        assert!(receiver.try_recv().is_err());
+    }
+
+    #[test]
+    fn disconnect_after_delivery_of_64_items_releases_request_ownership() {
+        use webtools_ipc::projection::{ContextKind, Selection};
+        let pipe = format!("WebTools.drop.{}", webtools_ipc::new_request_id());
+        let server = webtools_ipc::PipeServer::bind(&pipe).unwrap();
+        let manager = std::thread::spawn(move || {
+            let mut client = webtools_ipc::Connection::connect(&pipe, Duration::from_secs(2)).unwrap();
+            for _ in 0..2 {
+                let sync = client.next_event(Duration::from_secs(2)).unwrap().unwrap();
+                assert_eq!(sync.kind, "host-ownership-sync");
+                client.reply(&sync, true, Some(serde_json::json!({"exiting":false}))).unwrap();
+            }
+            let message = client.next_event(Duration::from_secs(2)).unwrap().unwrap();
+            assert_eq!(message.kind, "feature-invoke");
+            assert_eq!(message.payload["context"]["items"].as_array().unwrap().len(), 64);
+            // Drop the pipe without acknowledging the delivered command.
+        });
+        let ownership = webtools_ipc::HostOwnership::default();
+        let mut session = webtools_ipc::HostSession::with_ownership(server.accept().unwrap(),
+            webtools_ipc::state::LauncherStateStore::memory(), ownership.clone());
+        let selection = Selection::items((0..64)
+            .map(|i| (ContextKind::Files, format!(r"C:\test\{i}.txt"))).collect());
+        let command = HostCommand::invoke_launcher_with_selection("test.plugin".into(), "open".into(), selection)
+            .with_request_ownership(None);
+        let (events, _) = mpsc::channel();
+        assert!(run(command, &mut session, &ownership, &events).is_err());
+        manager.join().unwrap();
+        assert!(!ownership.has_owners());
+    }
+
+    #[test]
     fn invoke_ack_releases_only_the_transferred_session_on_success_or_failure() {
         for accepted in [true, false] {
             let ownership = webtools_ipc::HostOwnership::default();
@@ -1071,11 +1133,11 @@ fn supervise(
                     );
                 }
                 let _ = events.send(HostEvent::Disconnected("manager did not start".into()));
-                if !ownership.has_owners() {
-                    attempt = 0;
-                    continue;
-                }
-                return;
+                // A new session can arrive as soon as the failure event is delivered.
+                // Require a fresh command before retrying, even if owners remain.
+                attempt = 0;
+                pending = wait_for_command(&rx, &ownership, &cancelled, &events);
+                if pending.is_none() { return; }
             }
             continue;
         };
@@ -1085,7 +1147,7 @@ fn supervise(
         electron_pid.store(link.host.pid(), Ordering::SeqCst);
         connected.store(true, Ordering::SeqCst);
         let _ = events.send(HostEvent::Connected);
-        attempt = 1;
+        let connected_at = Instant::now();
         let mut last_activity = Instant::now();
         let mut trimmed = false;
         let mut projection_seen = None;
@@ -1104,38 +1166,17 @@ fn supervise(
                     if let Err(error) = run(command.clone(), &mut link.session, &ownership, &events)
                     {
                         lost = error.to_string();
-                        if !matches!(
-                            &command,
-                            HostCommand::ToggleCurrentTemporaryWindow { .. }
-                        ) {
-                            pending = Some(command);
-                        }
+                        // Delivery is uncertain. A new connection synchronizes ownership
+                        // itself, but must never execute the same user action twice.
+                        discard_pending_command(command, &ownership, &events, &lost);
+                    } else {
+                        attempt = 0;
                     }
                 }
             }
-        }
-        if !lost.is_empty() {
-            electron_pid.store(0, Ordering::SeqCst);
-            connected.store(false, Ordering::SeqCst);
-            crate::clipboard_history::set_subscription_enabled(false);
-            link.host.kill();
-            mcp_dispatch.lock().unwrap().disconnect();
-            if !ownership.has_owners() {
-                if let Some(stale) = pending.take() {
-                    if matches!(stale, HostCommand::Shutdown) {
-                        return;
-                    }
-                    discard_pending_command(stale, &ownership, &events, "session-cancelled");
-                }
-                attempt = 0;
-                continue;
-            }
-            let _ = events.send(HostEvent::Disconnected(lost));
-            attempt += 1;
-            continue;
         }
         let mut publish_state = true;
-        'connected: loop {
+        'connected: while lost.is_empty() {
             if cancelled.load(Ordering::SeqCst) {
                 graceful_shutdown_link(&mut link);
                 return;
@@ -1210,10 +1251,11 @@ fn supervise(
                             &command,
                             HostCommand::ToggleCurrentTemporaryWindow { .. }
                         ) {
-                            pending = Some(command);
+                            discard_pending_command(command, &ownership, &events, &lost);
                         }
                         break;
                     }
+                    attempt = 0;
                     last_activity = Instant::now();
                     trimmed = false;
                     // A local request can dispatch incoming messages while
@@ -1270,6 +1312,9 @@ fn supervise(
         }
         eprintln!("host: pipe lost ({lost})");
         let _ = events.send(HostEvent::Disconnected(lost));
+        if connected_at.elapsed() >= Duration::from_secs(30) {
+            attempt = 0;
+        }
         attempt += 1;
         if attempt >= MAX_ATTEMPTS {
             eprintln!("host: reconnect attempts exhausted");
@@ -1287,11 +1332,9 @@ fn supervise(
             let _ = events.send(HostEvent::Disconnected(
                 "reconnect attempts exhausted".into(),
             ));
-            if !ownership.has_owners() {
-                attempt = 0;
-                continue;
-            }
-            return;
+            attempt = 0;
+            pending = wait_for_command(&rx, &ownership, &cancelled, &events);
+            if pending.is_none() { return; }
         }
     }
 }
@@ -1377,6 +1420,7 @@ fn open_link(
         idle_grace_ms: Some(idle_grace.as_millis() as u64),
         initial_surface_hint,
     };
+    crate::startup::trace_window("electron-spawn-start", None, None);
     let mut host = match webtools_ipc::HostProcess::launch(&options) {
         Ok(host) => host,
         Err(error) => {
@@ -1385,6 +1429,7 @@ fn open_link(
         }
     };
     let spawned = started.elapsed();
+    crate::startup::trace_window("electron-spawned", None, Some(host.pid()));
     let connection = match server.accept_until_with_tick(cancelled, Duration::from_secs(20), || {
         mcp_dispatch.lock().unwrap().tick(Instant::now());
         ownership.has_owners()

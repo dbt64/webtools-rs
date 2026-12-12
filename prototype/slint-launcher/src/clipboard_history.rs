@@ -79,6 +79,9 @@ impl ClipboardHistoryRecord {
 struct HistoryIndexFile {
     next_seq: u64,
     entries: Vec<ClipboardHistoryRecord>,
+    // A backup can predate the last capture. Keep those files even on later clean starts.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    recovered_images: Vec<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -94,6 +97,7 @@ pub struct ClipboardHistoryStore {
     max_images: usize,
     max_image_bytes: u64,
     index: HistoryIndexFile,
+    writable: bool,
 }
 
 pub const HISTORY_MAX_FILES_PER_ENTRY: usize = 256;
@@ -128,14 +132,15 @@ impl ClipboardHistoryStore {
         max_images: usize,
         max_image_bytes: u64,
     ) -> Self {
-        let index_path = root.join("index.json");
-        let mut index = std::fs::read(&index_path)
-            .ok()
-            .and_then(|bytes| serde_json::from_slice::<HistoryIndexFile>(&bytes).ok())
-            .unwrap_or_default();
+        let loaded = Self::load_index(&root);
+        let writable = loaded.is_ok();
+        let mut index = loaded.unwrap_or_else(|error| {
+            eprintln!("clipboard history: index unavailable, preserving files: {error}");
+            HistoryIndexFile::default()
+        });
         let max_seen = index.entries.iter().map(|e| e.seq).max().unwrap_or(0);
         if index.next_seq <= max_seen {
-            index.next_seq = max_seen + 1;
+            index.next_seq = max_seen.saturating_add(1);
         }
         if index.next_seq == 0 {
             index.next_seq = 1;
@@ -146,9 +151,66 @@ impl ClipboardHistoryStore {
             max_images: max_images.max(1),
             max_image_bytes: max_image_bytes.max(1),
             index,
+            writable,
         };
-        store.prune_orphan_images();
+        if writable {
+            store.prune_orphan_images();
+        }
         store
+    }
+
+    fn load_index(root: &Path) -> std::io::Result<HistoryIndexFile> {
+        use std::io::{Error, ErrorKind};
+        let path = root.join("index.json");
+        let damaged = match std::fs::read(&path) {
+            Ok(bytes) => match serde_json::from_slice(&bytes) {
+                Ok(index) => return Ok(index),
+                Err(_) => true,
+            },
+            Err(e) if e.kind() == ErrorKind::NotFound => false,
+            Err(e) => return Err(e),
+        };
+        let images = root.join("images");
+        let backup = match std::fs::read(path.with_extension("json.bak")) {
+            Ok(bytes) => bytes,
+            Err(e) if !damaged && e.kind() == ErrorKind::NotFound => {
+                if images.try_exists()? && std::fs::read_dir(images)?.next().is_some() {
+                    return Err(Error::new(ErrorKind::InvalidData, "images without history index"));
+                }
+                return Ok(HistoryIndexFile::default());
+            }
+            Err(e) => return Err(e),
+        };
+        let mut index: HistoryIndexFile = serde_json::from_slice(&backup)?;
+        if images.try_exists()? {
+            let known: HashSet<_> = index.entries.iter()
+                .flat_map(|r| [r.image_file.as_deref(), r.thumb_file.as_deref()]).flatten().collect();
+            for entry in std::fs::read_dir(images)? {
+                let name = entry?.file_name();
+                let Some(name) = name.to_str().filter(|s| s.ends_with(".png")) else { continue };
+                if let Some(seq) = name.split('.').next().and_then(|s| s.parse::<u64>().ok()) {
+                    index.next_seq = index.next_seq.max(seq.saturating_add(1));
+                }
+                if !known.contains(name) && !index.recovered_images.iter().any(|s| s == name) {
+                    index.recovered_images.push(name.to_owned());
+                }
+            }
+        }
+        if damaged {
+            std::fs::rename(&path, path.with_extension(format!("json.corrupt-{}", webtools_ipc::new_request_id())))?;
+        }
+        webtools_ipc::state::persist(&path, &serde_json::to_vec(&index)?)?;
+        Ok(index)
+    }
+
+    fn ensure_writable(&mut self) -> bool {
+        if !self.writable {
+            let Ok(index) = Self::load_index(&self.root) else { return false };
+            self.index = index;
+            self.index.next_seq = self.index.next_seq.max(self.latest_seq().saturating_add(1));
+            self.writable = true;
+        }
+        self.index.next_seq < u64::MAX
     }
 
     pub fn images_dir(&self) -> PathBuf {
@@ -166,7 +228,9 @@ impl ClipboardHistoryStore {
         source_app: Option<String>,
         hash: u64,
     ) -> Option<ClipboardHistoryRecord> {
-        if self.is_duplicate_top("text", hash) {
+        if !self.ensure_writable() || self.index.entries.last().is_some_and(|last| {
+            last.kind == "text" && last.text.as_ref() == Some(&text)
+        }) {
             return None;
         }
         let seq = self.alloc_seq();
@@ -195,7 +259,9 @@ impl ClipboardHistoryStore {
         hash: u64,
     ) -> Option<ClipboardHistoryRecord> {
         let paths = sanitize_file_paths(paths);
-        if paths.is_empty() || self.is_duplicate_top("files", hash) {
+        if paths.is_empty() || !self.ensure_writable() || self.index.entries.last().is_some_and(|last| {
+            last.kind == "files" && last.paths.as_ref() == Some(&paths)
+        }) {
             return None;
         }
         let seq = self.alloc_seq();
@@ -247,7 +313,7 @@ impl ClipboardHistoryStore {
         source_app: Option<String>,
         hash: u64,
     ) -> Option<ClipboardHistoryRecord> {
-        if self.is_duplicate_top("image", hash) {
+        if !self.ensure_writable() || self.is_duplicate_top("image", hash) {
             return None;
         }
         let seq = self.alloc_seq();
@@ -402,19 +468,32 @@ impl ClipboardHistoryStore {
 
     fn push_and_persist(&mut self, record: ClipboardHistoryRecord) -> Option<ClipboardHistoryRecord> {
         self.index.entries.push(record.clone());
-        self.enforce_quotas();
-        self.persist_index();
+        let removed = self.enforce_quotas();
+        let path = self.root.join("index.json");
+        if let Err(error) = serde_json::to_vec(&self.index).map_err(std::io::Error::from)
+            .and_then(|bytes| webtools_ipc::state::persist(&path, &bytes))
+        {
+            eprintln!("clipboard history: cannot commit index: {error}");
+            for (position, entry) in removed.into_iter().rev() {
+                self.index.entries.insert(position, entry);
+            }
+            self.index.entries.pop();
+            self.remove_entry_image(&record);
+            self.writable = false;
+            return None;
+        }
+        for (_, entry) in removed {
+            self.remove_entry_image(&entry);
+        }
         Some(record)
     }
 
-    fn enforce_quotas(&mut self) {
+    fn enforce_quotas(&mut self) -> Vec<(usize, ClipboardHistoryRecord)> {
+        let mut evicted = Vec::new();
         // 1) 总条数配额：淘汰最旧条目并清理关联图片
         if self.index.entries.len() > self.max_entries {
             let overflow = self.index.entries.len() - self.max_entries;
-            let removed_entries: Vec<ClipboardHistoryRecord> = self.index.entries.drain(0..overflow).collect();
-            for removed in removed_entries {
-                self.remove_entry_image(&removed);
-            }
+            evicted.extend(self.index.entries.drain(0..overflow).map(|entry| (0, entry)));
         }
 
         // 2) 图片数量与总字节双配额：按最旧优先淘汰图片条目并删除 PNG
@@ -440,8 +519,9 @@ impl ClipboardHistoryStore {
                 break;
             };
             let removed = self.index.entries.remove(idx);
-            self.remove_entry_image(&removed);
+            evicted.push((idx, removed));
         }
+        evicted
     }
 
     fn remove_entry_image(&self, entry: &ClipboardHistoryRecord) {
@@ -459,6 +539,7 @@ impl ClipboardHistoryStore {
             return;
         };
         let mut referenced: HashSet<&str> = HashSet::new();
+        referenced.extend(self.index.recovered_images.iter().map(String::as_str));
         for entry in &self.index.entries {
             if let Some(name) = entry.image_file.as_deref() {
                 referenced.insert(name);
@@ -478,21 +559,6 @@ impl ClipboardHistoryStore {
         }
     }
 
-    fn persist_index(&self) {
-        if std::fs::create_dir_all(&self.root).is_err() {
-            return;
-        }
-        let tmp = self.root.join("index.json.tmp");
-        let final_path = self.root.join("index.json");
-        let Ok(bytes) = serde_json::to_vec(&self.index) else {
-            return;
-        };
-        if std::fs::write(&tmp, bytes).is_ok() {
-            if std::fs::rename(&tmp, &final_path).is_err() {
-                let _ = std::fs::remove_file(&tmp);
-            }
-        }
-    }
 }
 
 fn sanitize_source_app(app: Option<String>) -> Option<String> {
@@ -667,6 +733,85 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn different_text_and_file_lists_with_equal_hash_are_retained() {
+        let dir = temp_dir("collision");
+        let mut store = ClipboardHistoryStore::open(dir.clone());
+        store.record_text("a".repeat(4096), 1, None, 4).unwrap();
+        store.record_text(format!("ab{}", "a".repeat(4094)), 2, None, 4).unwrap();
+        store.record_files(vec![r"D:\one.txt".into()], 3, None, 8).unwrap();
+        store.record_files(vec![r"D:\two.txt".into()], 4, None, 8).unwrap();
+        assert_eq!(store.latest_seq(), 4);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn invalid_history_never_prunes_images_or_overwrites_an_unreadable_index() {
+        let dir = temp_dir("broken-index");
+        let path = dir.join("index.json");
+        let images = dir.join("images");
+        std::fs::create_dir_all(&images).unwrap();
+        let png = images.join("0000000002.png");
+        std::fs::write(&png, b"original").unwrap();
+        for damaged in [false, true] {
+            if damaged {
+                std::fs::write(&path, b"{").unwrap();
+                std::fs::write(dir.join("index.json.bak"), b"{").unwrap();
+            }
+            let mut store = ClipboardHistoryStore::open(dir.clone());
+            assert_eq!(std::fs::read(&png).unwrap(), b"original");
+            assert!(store.record_text("new".into(), 2, None, 2).is_none());
+            assert_eq!(path.exists(), damaged);
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn locked_index_preserves_previous_image_and_recovers_on_retry() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let dir = temp_dir("locked-index");
+        let mut store = ClipboardHistoryStore::open_with_limits(dir.clone(), 1, 1, 1024);
+        let src = dir.join("source");
+        std::fs::write(&src, b"original").unwrap();
+        let rec = store.record_image_from_png_file(&src, 1, 1, 1, None, 1).unwrap();
+        let png = store.images_dir().join(rec.image_file.unwrap());
+        let path = dir.join("index.json");
+        let lock = std::fs::OpenOptions::new().read(true).share_mode(0).open(&path).unwrap();
+        assert!(store.record_text("blocked".into(), 2, None, 2).is_none());
+        assert_eq!(store.latest_seq(), rec.seq);
+        let mut reopened = ClipboardHistoryStore::open(dir.clone());
+        assert!(reopened.record_text("blocked".into(), 2, None, 2).is_none());
+        assert_eq!(std::fs::read(&png).unwrap(), b"original");
+        drop(lock);
+        assert_eq!(reopened.record_text("retry".into(), 3, None, 3).unwrap().seq, rec.seq + 1);
+        assert_eq!(std::fs::read(&png).unwrap(), b"original");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn backup_recovery_preserves_newer_images_across_restarts() {
+        let dir = temp_dir("backup");
+        let mut store = ClipboardHistoryStore::open(dir.clone());
+        store.record_text("first".into(), 1, None, 1).unwrap();
+        let src = dir.join("source");
+        std::fs::write(&src, b"original").unwrap();
+        let rec = store.record_image_from_png_file_with_thumb(
+            &src, Some(b"\x89PNG\r\n\x1a\n"), 1, 1, 2, None, 2,
+        ).unwrap();
+        let png = store.images_dir().join(rec.image_file.unwrap());
+        let thumb = store.images_dir().join(rec.thumb_file.unwrap());
+        std::fs::write(dir.join("index.json"), b"{").unwrap();
+        let mut recovered = ClipboardHistoryStore::open(dir.clone());
+        assert_eq!(recovered.latest_seq(), 1);
+        assert_eq!(std::fs::read(&png).unwrap(), b"original");
+        std::fs::write(&src, b"replacement").unwrap();
+        assert!(recovered.record_image_from_png_file(&src, 1, 1, 3, None, 3).unwrap().seq > rec.seq);
+        let _reload = ClipboardHistoryStore::open(dir.clone());
+        assert_eq!(std::fs::read(&png).unwrap(), b"original");
+        assert!(thumb.exists());
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

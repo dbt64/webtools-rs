@@ -336,7 +336,7 @@ export class WebPluginRuntime {
     }
     try {
       runtime.releaseSession = await pluginRuntimeSession.attach({ contents: view.webContents, window, host: runtime.host,
-        snapshot, featureId, authority: invocation?.authority,
+        snapshot, featureId, getAuthority: () => runtime.authority,
         current: () => this.active === runtime && runtime.generation === this.generation
           && !['POOLED', 'CLOSING', 'CLOSED', 'FAULTED'].includes(runtime.state) && !view.webContents.isDestroyed()
           && (!runtime.authority || runtime.authority.isCurrent()),

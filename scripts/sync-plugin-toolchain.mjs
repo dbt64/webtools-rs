@@ -26,7 +26,10 @@ const schemaV3 = JSON.parse(await readFile(new URL(import.meta.resolve('webtools
 const product = await read('package.json')
 // 若宿主通过本地 file: 依赖接入 SDK，校验 node_modules 快照未滞后于源码目录版本
 const sdkSpec = product.dependencies?.['webtools-plugin-sdk']
-if (typeof sdkSpec === 'string' && sdkSpec.startsWith('file:')) {
+if (sdkSpec?.startsWith('file:') && sdkSpec.endsWith('.tgz')) {
+  assert.equal(sdkSpec, `file:vendor/webtools-plugin-sdk-${sdk.version}.tgz`, 'SDK 包版本与本地安装不一致，请重新安装依赖')
+  await readFile(new URL(sdkSpec.slice(5), root))
+} else if (typeof sdkSpec === 'string' && sdkSpec.startsWith('file:')) {
   const sourceDir = new URL(sdkSpec.slice('file:'.length).replace(/\/?$/u, '/'), root)
   const sourceSdk = JSON.parse(await readFile(new URL('package.json', sourceDir), 'utf8'))
   if (sdk.version !== sourceSdk.version) {

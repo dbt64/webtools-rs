@@ -1346,8 +1346,8 @@ fn quick_bytes_signature(tag: &str, data: &[u8]) -> u64 {
         hash ^= *b as u64;
         hash = hash.wrapping_mul(0x0100_0000_01b3);
     }
-    // 大图按步长抽样加长度，保证毫秒级完成
-    let step = (data.len() / 2048).max(1);
+    // Only large images use sampling. Text and file lists are bounded at capture.
+    let step = if tag == "image:" { (data.len() / 2048).max(1) } else { 1 };
     let mut idx = 0usize;
     while idx < data.len() {
         hash ^= data[idx] as u64;
@@ -1370,11 +1370,8 @@ fn capture_current_clipboard_into_history(seq: u32, last_signature: &mut Option<
         if !paths.is_empty() {
             let joined = paths.join("\n");
             let sig = quick_bytes_signature("files:", joined.as_bytes());
-            if *last_signature == Some(sig) {
-                return;
-            }
             crate::clipboard_history::record_captured_files(paths, unix_ms, sig);
-            *last_signature = Some(sig);
+            *last_signature = None;
             return;
         }
     }
@@ -1415,11 +1412,8 @@ fn capture_current_clipboard_into_history(seq: u32, last_signature: &mut Option<
         }
         let text = truncate_captured_text(&raw_text);
         let sig = quick_bytes_signature("text:", text.as_bytes());
-        if *last_signature == Some(sig) {
-            return;
-        }
         crate::clipboard_history::record_captured_text(text, unix_ms, sig);
-        *last_signature = Some(sig);
+        *last_signature = None;
     }
 }
 

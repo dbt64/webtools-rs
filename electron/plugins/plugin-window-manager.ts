@@ -22,6 +22,7 @@ interface WindowEntry {
   opening?: Promise<void>
   closing?: Promise<void>
   restarting: boolean
+  retiringForReload?: boolean
   packageHash: string
   blurBehavior: 'temporary-hide' | 'background'
   presentationMode: PluginWindowMode
@@ -123,6 +124,7 @@ export class PluginWindowManager {
     const owner = sourceChild?.owner ?? [...this.windows.values()].find(item => item.window === source && sourceId === 'main')
     if (!owner || owner.closing) throw new BridgeWireError('RUNTIME_CLOSED')
     if (request.method === 'window.create') {
+      if (owner.retiringForReload || sourceChild?.closing) throw new BridgeWireError('RUNTIME_CLOSED')
       const authority = owner.runtime.authorityForWindow()
       if (!authority?.isCurrent('plugin.window.manage')) throw new BridgeWireError('PERMISSION_DENIED')
       if (request.payload.document && !authority.snapshot.inventory.some(item => item.canonicalPath === request.payload.document && item.mimeType === 'text/html')) throw new BridgeWireError('INVALID_REQUEST')
@@ -186,7 +188,7 @@ export class PluginWindowManager {
       try {
         await Promise.all([runtime.openAuthority(authority, undefined, { windowId: id, ownsAuthority: false, document: request.payload.document, activeWindow: owner.lastActiveWindow ?? null }),
           chrome === 'host' ? this.deps.loadChrome?.(window) : undefined])
-        if (owner.closing || window.isDestroyed()) throw new Error('Owner closed')
+        if (owner.closing || owner.retiringForReload || child.closing || window.isDestroyed()) throw new Error('Owner closed')
         bounds(); runtime.setVisible(true); this.publishBusinessChrome(child)
         if (chrome === 'host') window.setOpacity(1)
         if (showInactive || !focusable) window.showInactive(); else window.show()
@@ -457,12 +459,17 @@ export class PluginWindowManager {
         if (window.isDestroyed()) finish(false)
         else if (this.hasWindowFocus(entry)) finish(true)
       }
+      let contentFocusRetried = false
       const focusContents = () => {
         if (window.isDestroyed()) {
           finish(false)
           return
         }
-        if (entry.kind === 'feature' && window.isFocused()) this.focusFeatureContent(entry)
+        // Windows 可能尚未确认前台焦点。focus() 已聚焦一次内容区，首帧与 focus 事件共用一次补试。
+        if (entry.kind === 'feature' && !settled && !contentFocusRetried) {
+          contentFocusRetried = true
+          this.focusFeatureContent(entry)
+        }
         checkFocus()
       }
       const onClosed = () => finish(false)
@@ -891,7 +898,18 @@ export class PluginWindowManager {
     }
     return Boolean(await this.deps.returnToLauncher?.())
   }
-  async open(authority: WebFeatureAuthority, context?: InvocationTextContext, activeWindow?: WindowContextInfo | null, options?: { targetWindowId?: string }): Promise<void> {
+  async open(authority: WebFeatureAuthority, context?: InvocationTextContext, activeWindow?: WindowContextInfo | null, options?: { targetWindowId?: string }): Promise<'opened' | 'cancelled'> {
+    try {
+      const status = await this.openWindow(authority, context, activeWindow, options)
+      this.deps.startupStage?.(`plugin-window-${status}`)
+      return status
+    } catch (error) {
+      this.deps.startupStage?.('plugin-window-failed')
+      throw error
+    }
+  }
+
+  private async openWindow(authority: WebFeatureAuthority, context?: InvocationTextContext, activeWindow?: WindowContextInfo | null, options?: { targetWindowId?: string }): Promise<'opened' | 'cancelled'> {
     const runInStartupContext = this.deps.captureStartupContext?.() ?? (<T>(action: () => T) => action())
     const traceStage = (stage: string): void => runInStartupContext(() => this.deps.startupStage?.(stage))
     const receivedAt = Date.now()
@@ -930,22 +948,25 @@ export class PluginWindowManager {
           if (!pooled.frameless) this.publishChromeState(pooled)
           if (activeWindow !== undefined) pooled.lastActiveWindow = activeWindow
           pooled.runtime.resumeFromPool(authority, currentContext(), pooled.lastActiveWindow ?? null)
+          traceStage('plugin-warm-pool-resumed')
           pooled.runtime.notifyEnter()
           traceStage('plugin-prepare-show-start')
-          await pooled.runtime.prepareForShow()
+          const prepared = await pooled.runtime.prepareForShow()
           traceStage('plugin-prepare-show-done')
-          if (pooled.closing || pooled.window.isDestroyed() || this.windows.get(identity) !== pooled || !authority.isCurrent()) {
-            return
+          traceStage(`plugin-prepare-show-${prepared}`)
+          if (prepared === 'aborted' || pooled.closing || pooled.window.isDestroyed() || this.windows.get(identity) !== pooled || !authority.isCurrent()) {
+            return 'cancelled'
           }
+          // 原生窗口交接期间就可能绘制首帧，先为复用的内容区设置焦点。
+          if (pooled.focusable !== false) this.focusFeatureContent(pooled)
           if (this.deps.presentWindow) await runInStartupContext(() => this.deps.presentWindow!(pooled!.window))
           if (pooled.closing || pooled.window.isDestroyed() || this.windows.get(identity) !== pooled || !authority.isCurrent()) {
-            return
+            return 'cancelled'
           }
           this.focus(pooled)
           if (pooled.window.isVisible?.() !== false && !pooled.window.isMinimized()) pooled.runtime.notifyVisibility(true)
-          if (pooled.window.isFocused()) this.focusFeatureContent(pooled)
           this.deps.onSurfacesChanged()
-          return
+          return 'opened'
         } catch (error) {
           if (authority.isCurrent() && pooled.runtime.status.state !== 'READY') authority.revoke()
           await this.closeEntry(pooled)
@@ -962,6 +983,7 @@ export class PluginWindowManager {
     const alwaysOnTop = preferences.alwaysOnTop ?? floatingDirect
     const dockRight = preferences.dock === 'right'
     if (entry && entry.packageHash === authority.snapshot.packageHash && entry.runtime.status.state === 'READY') {
+      traceStage('plugin-existing-window')
       try {
         // 仅在收到新的 activeWindow 时刷新，避免从 Manager 再次激活把已有外部窗口快照误清空为 null
         if (activeWindow !== undefined) entry.lastActiveWindow = activeWindow
@@ -969,10 +991,11 @@ export class PluginWindowManager {
         entry.runtime.notifyEnter()
         if (entry.window.isVisible?.() === false) {
           traceStage('plugin-prepare-show-start')
-          await entry.runtime.prepareForShow()
+          const prepared = await entry.runtime.prepareForShow()
           traceStage('plugin-prepare-show-done')
-          if (entry.closing || entry.window.isDestroyed() || this.windows.get(identity) !== entry || entry.runtime.status.state !== 'READY') {
-            return
+          traceStage(`plugin-prepare-show-${prepared}`)
+          if (prepared === 'aborted' || entry.closing || entry.window.isDestroyed() || this.windows.get(identity) !== entry || entry.runtime.status.state !== 'READY') {
+            return 'cancelled'
           }
         }
         if (entry.floatingDirect) {
@@ -996,7 +1019,7 @@ export class PluginWindowManager {
           }
         }
       } finally { authority.revoke() }
-      return
+      return entry.closing || entry.window.isDestroyed() || this.windows.get(identity) !== entry ? 'cancelled' : 'opened'
     }
     if (!entry) {
       const area = screen.getDisplayNearestPoint(screen.getCursorScreenPoint()).workArea
@@ -1010,6 +1033,7 @@ export class PluginWindowManager {
         : Math.min(area.height, Math.max(minHeight, preferences.defaultHeight ?? DEFAULT_HOST_HEIGHT))
       const x = dockRight ? Math.round(area.x + area.width - width - 20) : Math.round(area.x + (area.width - width) / 2)
       const y = dockRight ? Math.round(area.y + area.height - height - 20) : Math.round(area.y + (area.height - height) / 2)
+      traceStage('browser-window-create-start')
       const window = new BrowserWindow({ title: feature.title || manifest.name, icon: this.icon(authority),
         width, height, minWidth, minHeight,
         ...(maxWidth !== undefined ? { maxWidth } : {}),
@@ -1062,6 +1086,7 @@ export class PluginWindowManager {
       this.deps.onSurfacesChanged()
     }
     const owned = entry
+    owned.retiringForReload = false
     owned.restarting = true
     // 悬浮直开窗口未显式声明 blurBehavior 时默认保持后台，避免失焦误隐藏
     owned.blurBehavior = preferences.blurBehavior ?? (owned.floatingDirect ? 'background' : 'temporary-hide')
@@ -1101,14 +1126,20 @@ export class PluginWindowManager {
           this.focus(owned)
           shellPresented = true
         })
+    let cancelled = false
     const opening = Promise.all([shellPresentation, runtimeOpening]).then(async () => {
-      if (owned.closing || owned.window.isDestroyed()) throw new Error('Feature window closed during activation.')
+      if (owned.closing || owned.window.isDestroyed()) { cancelled = true; return }
       owned.runtime.notifyEnter()
       traceStage('plugin-prepare-show-start')
       // 冷启路径给 V8 与插件挂载留足订阅缓冲（一旦插件注册 prepareSubscribe 立即派发不白等），防止误判 skipped 提前露出未对齐旧帧
-      await owned.runtime.prepareForShow(260, { waitForSubscribeMs: 120 })
+      const prepared = await owned.runtime.prepareForShow(260, { waitForSubscribeMs: 120 })
       traceStage('plugin-prepare-show-done')
-      if (owned.closing || owned.window.isDestroyed()) throw new Error('Feature window closed during activation.')
+      traceStage(`plugin-prepare-show-${prepared}`)
+      if (prepared === 'aborted' || owned.closing || owned.window.isDestroyed() || !authority.isCurrent()) {
+        cancelled = true
+        if (!owned.retiringForReload) await this.closeEntry(owned)
+        return
+      }
       owned.loading = false
       const [width, height] = owned.window.getContentSize()
       const top = owned.frameless ? 0 : TITLEBAR_HEIGHT
@@ -1139,7 +1170,10 @@ export class PluginWindowManager {
         && this.shouldCloseWhenSwitched(previous)) this.closeSwitchedTarget(previous)
     })
     owned.opening = opening
-    try { await opening }
+    try {
+      await opening
+      return cancelled || owned.closing || owned.window.isDestroyed() ? 'cancelled' : 'opened'
+    }
     catch (error) {
       const previous = owned.previousTemporaryTarget
       await this.closeEntry(owned)
@@ -1184,11 +1218,15 @@ export class PluginWindowManager {
     this.clearDevelopmentTemporaryTarget(sessionId)
     const entries = [...this.windows.values()].filter(entry => entry.developmentSessionId === sessionId && !entry.closing)
     this.pendingReloads++
-    for (const entry of entries) { entry.restarting = true; this.closeMenuOverlay(entry) }
+    for (const entry of entries) { entry.retiringForReload = true; entry.restarting = true; this.closeMenuOverlay(entry) }
     let finished = false
     // All old Feature contexts must be destroyed before the shared origin can
     // serve a new snapshot. Keep the OS windows and a Host surface lease alive.
-    const ready = Promise.all(entries.map(entry => entry.runtime.close())).then(() => undefined)
+    const children = [...this.businessWindows.values()].filter(child => child.owner.developmentSessionId === sessionId)
+    const ready = Promise.all([
+      ...children.map(child => this.closeBusinessWindow(child)),
+      ...entries.map(entry => entry.runtime.close()),
+    ]).then(() => undefined)
     return { get featureIds() { return entries.filter(entry => !entry.closing && !entry.window.isDestroyed()).map(entry => entry.ref.featureId) }, ready, finish: async () => {
       if (finished) return
       finished = true

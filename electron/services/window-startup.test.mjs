@@ -101,4 +101,5 @@ test('authorizeWebFeature traces sha256, materialize verify, and authorize stage
     ],
   )
   assert.ok(records.every(item => item.pluginId === manifest.id && item.startup === 'warm' && typeof item.monotonicMs === 'number'))
+  assert.ok(records.every(item => item.processStartedUnixMs === performance.timeOrigin))
 })

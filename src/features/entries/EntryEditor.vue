@@ -36,6 +36,7 @@ function cancel(): void {
 
 function resetMetadata(): void {
   metadataGeneration += 1
+  favicon.value = form.url.trim() === props.entry?.url.trim() ? props.entry?.favicon : undefined
   fetchedTitle.value = ''
   metadataMessage.value = ''
   metadataLoading.value = false
@@ -102,7 +103,9 @@ async function submit(): Promise<void> {
     if (!name) {
       try { name = new URL(form.url).hostname.replace(/^www\./i, '') } catch { name = targetUrl }
     }
-    emit('save', { id: props.entry?.id, name, url: targetUrl, description: form.description.trim(), favicon: favicon.value, folderIds: folderIds.value })
+    const icon = urlChanged ? (favicon.value ?? (props.entry ? null : undefined))
+      : favicon.value === props.entry?.favicon ? undefined : favicon.value
+    emit('save', { id: props.entry?.id, name, url: targetUrl, description: form.description.trim(), favicon: icon, folderIds: folderIds.value })
   } finally {
     submitting.value = false
   }

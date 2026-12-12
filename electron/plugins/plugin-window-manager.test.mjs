@@ -64,7 +64,7 @@ function focusHarness({ deferRuntimeOpen = false, shellSetsOpacity = false, warm
     nativeImage: { createFromPath: () => ({ isEmpty: () => true }), createFromBuffer: () => ({ isEmpty: () => true }) },
     PLUGIN_WINDOW_CHROME_CHANNELS: { state: 'state' },
     isWebFeatureAuthority: () => true,
-    screen: { getCursorScreenPoint: () => ({}), getDisplayNearestPoint: () => ({ workArea: { x: 0, y: 0, width: 1440, height: 900 } }) }, Date, console, process, setImmediate })
+    screen: { getCursorScreenPoint: () => ({}), getDisplayNearestPoint: () => ({ workArea: { x: 0, y: 0, width: 1440, height: 900 } }) }, Date, console, process, setImmediate, setTimeout, clearTimeout })
   const owner = new Windows({ theme: { current: { backgroundColor: '#fff' }, subscribe: () => () => {} }, defaultIcon: 'app.ico',
     onSurfacesChanged() { surfacesChangedCalls++ },
     warmPoolTtlMs,
@@ -350,6 +350,39 @@ test('native file chooser disables its parent without hiding the plugin; ordinar
   window.blur(); await settleBlur()
   assert.equal(window.visible, false)
   await h.owner.closeAll()
+})
+
+test('a ready runtime can create a child during initial preparation', async () => {
+  const h = focusHarness({ onPrepareShow: async () => {
+    await h.owner.dispatchPluginWindow(h.windows[0], 'main', { method: 'window.create', payload: {} })
+    return 'completed'
+  } })
+  assert.equal(await h.open(), 'opened')
+  assert.equal(h.windows.length, 2)
+  await h.owner.closeAll()
+})
+
+test('aborting cold preparation does not expose the plugin or report success', async () => {
+  const h = focusHarness({ onPrepareShow: async () => 'aborted' })
+  assert.equal(await h.open(), 'cancelled')
+  assert.ok(h.stages.includes('plugin-window-cancelled'))
+  assert.equal(h.runtimeVisibility.includes(true), false)
+  assert.equal(h.owner.hasSurfaces, false)
+})
+
+test('development reload retires detached child windows before serving replacement content', async () => {
+  const h = focusHarness()
+  await h.open('background', 'dev')
+  const parent = h.windows[0]
+  const create = () => h.owner.dispatchPluginWindow(parent, 'main', { method: 'window.create', payload: { detached: true } })
+  await create()
+  const reload = h.owner.beginDevelopmentReload('dev')
+  await assert.rejects(create())
+  await reload.ready
+  assert.equal(h.windows[1].isDestroyed(), true)
+  assert.equal(parent.isDestroyed(), false)
+  await reload.finish()
+  assert.equal(h.owner.hasSurfaces, false)
 })
 
 test('development reload clears only that session target before closing its old runtime', async () => {
@@ -787,6 +820,10 @@ test('warm pool keeps single hidden zero-authority window across Esc, counts tow
   await h.owner.open(auth1, { kind: 'text', text: 'first' })
   const win1 = h.windows[0]
   assert.equal(h.stages.filter(s => s === 'browser-window-created').length, 1)
+  assert.ok(h.stages.indexOf('browser-window-create-start') >= 0)
+  assert.ok(h.stages.indexOf('browser-window-create-start') < h.stages.indexOf('browser-window-created'))
+  assert.ok(h.stages.includes('plugin-prepare-show-skipped'))
+  assert.ok(h.stages.includes('plugin-window-opened'))
   assert.equal(h.stages.filter(s => s === 'plugin-chrome-ready').length, 1)
 
   // Esc 返回 Launcher：进入暖池，隐藏不销毁，吊销旧 authority，仍计入 hasSurfaces
@@ -808,6 +845,8 @@ test('warm pool keeps single hidden zero-authority window across Esc, counts tow
   assert.equal(h.windows.length, 1)
   assert.equal(h.runtimeOpenOptions.length, 1)
   assert.equal(h.stages.filter(s => s === 'browser-window-created').length, 0)
+  assert.ok(h.stages.includes('plugin-warm-pool-resumed'))
+  assert.ok(h.stages.includes('plugin-window-opened'))
   assert.equal(h.stages.filter(s => s === 'plugin-chrome-ready').length, 0)
   assert.equal(h.runtimes[0].resumeCalls, 1)
   assert.equal(h.runtimes[0].status.state, 'READY')
@@ -917,6 +956,7 @@ test('PluginWindowManager awaits prepareForShow before presenting warm-pooled, t
   assert.equal(win.isVisible(), false)
   order.length = 0
   h.stages.length = 0
+  h.runtimes[0].focus = () => order.push(['content-focus'])
   let releaseWarm
   gate = new Promise(resolve => { releaseWarm = resolve })
   const warmReopen = h.owner.open(h.makeAuthority({ pluginId: 'org.example.clip', packageHash: 'h1' }))
@@ -925,7 +965,7 @@ test('PluginWindowManager awaits prepareForShow before presenting warm-pooled, t
   assert.equal(win.isVisible(), false)
   releaseWarm()
   await warmReopen
-  assert.deepEqual(order, [['prepare-start'], ['prepare-done'], ['present', win.id]])
+  assert.deepEqual(order, [['prepare-start'], ['prepare-done'], ['content-focus'], ['present', win.id], ['content-focus']])
   assert.ok(h.stages.includes('plugin-prepare-show-start'))
   assert.ok(h.stages.includes('plugin-prepare-show-done'))
   gate = null
@@ -940,9 +980,44 @@ test('PluginWindowManager awaits prepareForShow before presenting warm-pooled, t
   await new Promise(resolve => setTimeout(resolve, 10))
   await h.owner.closePlugin('org.example.clip')
   releasePreempt()
-  await preemptedOpen
+  assert.equal(await preemptedOpen, 'cancelled')
+  assert.equal(order.some(item => item[0] === 'content-focus'), false)
   assert.equal(order.some(item => item[0] === 'present'), false, 'preempted window must not be presented after closePlugin')
   assert.equal(win.isDestroyed(), true)
+})
+
+test('first frame focuses feature content even when window.isFocused() is still false', async t => {
+  const h = focusHarness()
+  t.after(() => h.owner.closeAll())
+  await h.open()
+  const win = h.windows[0]
+  win.hide()
+  win.refuseFocus = true
+  win.isFocused = () => false
+  const focus = t.mock.method(h.runtimes[0], 'focus')
+  const pending = h.owner.focusCurrentTemporaryWindowAndWait()
+  await new Promise(resolve => setImmediate(resolve))
+  await new Promise(resolve => setImmediate(resolve))
+  assert.equal(focus.mock.callCount(), 2, 'retry content focus without waiting for native focus')
+  assert.equal(await pending, false)
+})
+
+test('focus is not applied twice on the focus-event path', async t => {
+  const h = focusHarness()
+  t.after(() => h.owner.closeAll())
+  await h.open()
+  const win = h.windows[0]
+  win.hide()
+  win.refuseFocus = true
+  const focus = t.mock.method(h.runtimes[0], 'focus')
+  const pending = h.owner.focusCurrentTemporaryWindowAndWait()
+  await new Promise(resolve => setImmediate(resolve))
+  await new Promise(resolve => setImmediate(resolve))
+  assert.equal(win.isFocused(), false)
+  win.refuseFocus = false
+  win.focus()
+  assert.equal(await pending, true)
+  assert.equal(focus.mock.callCount(), 2, 'only the initial attempt and one retry')
 })
 
 test('focusCurrentTemporaryWindowAndWait awaits prepareForShow before revealing a temporary-hidden feature window', async () => {

@@ -7,6 +7,10 @@ import { normalizeWebsiteOrderByCollection, reorderWebsiteCollectionOrder } from
 
 function fail<T>(code: string, message: string): IpcResult<T> { return { ok: false, error: { code, message } } }
 
+function validIcon(icon: unknown): icon is string {
+  return typeof icon === 'string' && icon.length <= 500_000 && /^data:image\/(?:png|jpeg|gif|webp|x-icon|vnd\.microsoft\.icon);base64,/i.test(icon)
+}
+
 export class WebsiteService {
   private readonly store: DataStore
 
@@ -50,7 +54,7 @@ export class WebsiteService {
     try { url = validateExternalUrl(input.url.trim()).toString() } catch (error) { return fail('INVALID_URL', error instanceof Error ? error.message : '网址格式不正确。') }
     if (input.description !== undefined && (typeof input.description !== 'string' || input.description.length > 1000)) return fail('INVALID_ENTRY', '网址备注不能超过 1000 个字符。')
     if (!Array.isArray(input.folderIds) || input.folderIds.some((folderId) => typeof folderId !== 'string')) return fail('INVALID_FOLDER', '收藏夹编号无效。')
-    if (input.favicon !== undefined && (typeof input.favicon !== 'string' || input.favicon.length > 500_000 || !/^data:image\/(?:png|jpeg|gif|webp|x-icon|vnd\.microsoft\.icon);base64,/i.test(input.favicon))) return fail('INVALID_METADATA', '网站图标无效。')
+    if (input.favicon != null && !validIcon(input.favicon)) return fail('INVALID_METADATA', '网站图标无效。')
     const folderIds = [...new Set(input.folderIds)]
     try {
       let website!: WebsiteEntry
@@ -65,10 +69,12 @@ export class WebsiteService {
           mutationFailure = 'NOT_FOUND'
           return data
         }
+        const favicon = input.favicon === undefined && current && URL.parse(current.url)?.href === url
+          ? current.favicon : input.favicon
         website = {
           id: current?.id ?? input.id ?? randomUUID(), name, url,
           description: input.description === undefined ? current?.description : input.description.trim() || undefined,
-          favicon: input.favicon ?? current?.favicon,
+          ...(favicon ? { favicon } : {}),
           folderIds,
           createdAt: current?.createdAt ?? Date.now(),
         }
@@ -137,13 +143,25 @@ export class WebsiteService {
     catch (error) { return fail('SAVE_ENTRY_FAILED', error instanceof Error ? error.message : '无法更新网址收藏夹。') }
   }
 
-  async cacheMetadata(id: string, metadata: { title?: string; favicon?: string }): Promise<IpcResult<WebsiteEntry>> {
-    const entry = this.store.snapshot().webEntries.find((item) => item.id === id)
-    if (!entry) return fail('NOT_FOUND', '找不到这个网址。')
-    if (metadata.title !== undefined && (metadata.title.length > 300 || typeof metadata.title !== 'string')) return fail('INVALID_METADATA', '网站标题无效。')
-    if (metadata.favicon !== undefined && (metadata.favicon.length > 500_000 || !/^data:image\/(?:png|jpeg|gif|webp|x-icon|vnd\.microsoft\.icon);base64,/i.test(metadata.favicon))) return fail('INVALID_METADATA', '网站图标无效。')
-    const updated = { ...entry, favicon: metadata.favicon ?? entry.favicon }
-    try { await this.store.update((data) => ({ ...data, webEntries: data.webEntries.map((item) => item.id === id ? updated : item) })); return { ok: true, data: updated } }
+  async cacheMetadata(id: string, { url, favicon }: { url: string; favicon: string }): Promise<IpcResult<WebsiteEntry>> {
+    if (!validIcon(favicon)) return fail('INVALID_METADATA', '网站图标无效。')
+    const expected = URL.parse(url)
+    if (!expected) return fail('INVALID_URL', '网址格式不正确。')
+    let result: IpcResult<WebsiteEntry> = fail('NOT_FOUND', '找不到这个网址。')
+    try {
+      await this.store.update(data => {
+        const entry = data.webEntries.find(item => item.id === id)
+        if (!entry) return data
+        if (entry.url !== url && URL.parse(entry.url)?.href !== expected.href) {
+          result = fail('STALE_URL', '网址已更改，请重新获取图标。')
+          return data
+        }
+        const updated = { ...entry, favicon }
+        result = { ok: true, data: updated }
+        return { ...data, webEntries: data.webEntries.map(item => item.id === id ? updated : item) }
+      })
+      return result
+    }
     catch (error) { return fail('SAVE_ENTRY_FAILED', error instanceof Error ? error.message : '无法保存网站图标。') }
   }
 

@@ -23,8 +23,8 @@ export function registerWebsiteIpcHandlers(ipc: ManagerInvokeRegistry, deps: { i
     return deps.websiteService.reorder(collection, orderedIds)
   })
   managerIpc.handle('websites:save', async (_event, input: unknown) => {
-    if (!isRecord(input) || typeof input.name !== 'string' || typeof input.url !== 'string' || !Array.isArray(input.folderIds) || !input.folderIds.every((value) => typeof value === 'string') || (input.id !== undefined && typeof input.id !== 'string') || (input.description !== undefined && typeof input.description !== 'string') || (input.favicon !== undefined && typeof input.favicon !== 'string')) return fail('INVALID_ENTRY', '网址信息无效。')
-    const result = await deps.websiteService.save({ id: input.id as string | undefined, name: input.name, url: input.url, description: input.description as string | undefined, favicon: input.favicon as string | undefined, folderIds: input.folderIds })
+    if (!isRecord(input) || typeof input.name !== 'string' || typeof input.url !== 'string' || !Array.isArray(input.folderIds) || !input.folderIds.every((value) => typeof value === 'string') || (input.id !== undefined && typeof input.id !== 'string') || (input.description !== undefined && typeof input.description !== 'string') || (input.favicon != null && typeof input.favicon !== 'string')) return fail('INVALID_ENTRY', '网址信息无效。')
+    const result = await deps.websiteService.save({ id: input.id as string | undefined, name: input.name, url: input.url, description: input.description as string | undefined, favicon: input.favicon as string | null | undefined, folderIds: input.folderIds })
     if (result.ok) await deps.onWebsitesChanged()
     return result
   })
@@ -45,12 +45,12 @@ export function registerWebsiteIpcHandlers(ipc: ManagerInvokeRegistry, deps: { i
     try { return { ok: true, data: await deps.websiteMetadata.fetch(url) } } catch (error) { return fail('FETCH_METADATA_FAILED', error instanceof Error ? error.message : '无法获取网站信息。') }
   })
   managerIpc.handle('websites:cache-metadata', async (_event, id: unknown, metadata: unknown) => {
-    if (typeof id !== 'string' || !isRecord(metadata) || (metadata.title !== undefined && typeof metadata.title !== 'string') || (metadata.favicon !== undefined && typeof metadata.favicon !== 'string')) {
-      return fail('INVALID_METADATA', '网站图标或标题信息无效。')
+    if (typeof id !== 'string' || !isRecord(metadata) || typeof metadata.url !== 'string' || typeof metadata.favicon !== 'string') {
+      return fail('INVALID_METADATA', '网站图标或网址无效。')
     }
     const result = await deps.websiteService.cacheMetadata(id, {
-      title: metadata.title as string | undefined,
-      favicon: metadata.favicon as string | undefined,
+      url: metadata.url,
+      favicon: metadata.favicon,
     })
     if (result.ok) await deps.onWebsitesChanged()
     return result

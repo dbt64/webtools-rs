@@ -298,16 +298,6 @@ impl HostSession {
         feature_id: &str,
         text: &str,
     ) -> Result<bool> {
-        let ownership = match self.acquire(request_id) {
-            Ok(ack) => ack,
-            Err(error) => {
-                self.ownership.complete(request_id);
-                return Err(error);
-            }
-        };
-        if !ownership.ok {
-            return Ok(false);
-        }
         let captured = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|value| value.as_millis() as u64)
@@ -317,9 +307,8 @@ impl HostSession {
             "context":{"type":"text","source":"selected-text","text":text,"capturedAtUnixMs":captured},
             "quickResult":{"version":1},
         });
-        if !crate::contract::is_valid_feature_invoke(&payload) {
-            self.ownership.complete(request_id);
-            return Err(crate::ProtocolError::Malformed("feature-invoke payload"));
+        if !crate::contract::is_valid_feature_invoke(&payload) || !self.acquire(request_id)?.ok {
+            return Ok(false);
         }
         let envelope = Envelope::new("feature-invoke", payload);
         self.pending_quick_invokes
@@ -335,6 +324,14 @@ impl HostSession {
     /// Declares an intent before dispatch. The manager only executes request
     /// ids it has been told about through this snapshot.
     pub fn acquire(&mut self, request_id: &str) -> Result<Ack> {
+        let result = self.acquire_and_sync(request_id);
+        if result.is_err() {
+            self.ownership.complete(request_id);
+        }
+        result
+    }
+
+    fn acquire_and_sync(&mut self, request_id: &str) -> Result<Ack> {
         self.ownership.acquire(request_id);
         let queued = self.sync_ownership()?;
         if !queued.ok {
@@ -364,6 +361,8 @@ impl HostSession {
         );
         if response.is_ok() {
             self.finish_request(request_id);
+        } else {
+            self.ownership.complete(request_id);
         }
         response
     }
@@ -402,10 +401,6 @@ impl HostSession {
         source: &str,
         context_source: &str,
     ) -> Result<Ack> {
-        let ownership = self.acquire(request_id)?;
-        if !ownership.ok {
-            return Ok(ownership);
-        }
         let captured = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|value| value.as_millis() as u64)
@@ -421,11 +416,7 @@ impl HostSession {
         if quick_result {
             payload["quickResult"] = serde_json::json!({ "version": 1 });
         }
-        let response = self.send_invoke(payload);
-        if response.is_ok() {
-            self.finish_request(request_id);
-        }
-        response
+        self.send_invoke(request_id, payload)
     }
 
     /// Invokes a feature with a file or folder selection attached.
@@ -437,10 +428,6 @@ impl HostSession {
         selection: &crate::projection::Selection,
         source: &str,
     ) -> Result<Ack> {
-        let ownership = self.acquire(request_id)?;
-        if !ownership.ok {
-            return Ok(ownership);
-        }
         let captured = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|value| value.as_millis() as u64)
@@ -473,11 +460,7 @@ impl HostSession {
                 "items": items,
             },
         });
-        let response = self.send_invoke(payload);
-        if response.is_ok() {
-            self.finish_request(request_id);
-        }
-        response
+        self.send_invoke(request_id, payload)
     }
 
     /// Invokes one plugin feature and returns the manager's acceptance.
@@ -488,20 +471,12 @@ impl HostSession {
         feature_id: &str,
         source: &str,
     ) -> Result<Ack> {
-        let ownership = self.acquire(request_id)?;
-        if !ownership.ok {
-            return Ok(ownership);
-        }
         let payload = serde_json::json!({
             "requestId": request_id,
             "ref": { "pluginId": plugin_id, "featureId": feature_id },
             "source": source,
         });
-        let response = self.send_invoke(payload);
-        if response.is_ok() {
-            self.finish_request(request_id);
-        }
-        response
+        self.send_invoke(request_id, payload)
     }
 
     /// Invokes a Launcher feature with its query only when the projection
@@ -513,10 +488,6 @@ impl HostSession {
         feature_id: &str,
         text: &str,
     ) -> Result<Ack> {
-        let ownership = self.acquire(request_id)?;
-        if !ownership.ok {
-            return Ok(ownership);
-        }
         let captured = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|value| value.as_millis() as u64)
@@ -532,11 +503,7 @@ impl HostSession {
                 "capturedAtUnixMs": captured,
             },
         });
-        let response = self.send_invoke(payload);
-        if response.is_ok() {
-            self.finish_request(request_id);
-        }
-        response
+        self.send_invoke(request_id, payload)
     }
 
     /// Opens Translation with the exact Launcher query as its initial text.
@@ -561,6 +528,8 @@ impl HostSession {
         );
         if response.is_ok() {
             self.finish_request(request_id);
+        } else {
+            self.ownership.complete(request_id);
         }
         response
     }
@@ -609,7 +578,7 @@ impl HostSession {
     }
 
     /// Rejects payloads the manager would refuse anyway, before they hit the wire.
-    fn send_invoke(&mut self, mut payload: serde_json::Value) -> Result<Ack> {
+    fn send_invoke(&mut self, request_id: &str, mut payload: serde_json::Value) -> Result<Ack> {
         let active_window = self.next_active_window.take();
         if self.active_window_negotiated {
             if let Some(window) = active_window.filter(|w| crate::contract::is_valid_active_window(w)) {
@@ -624,12 +593,32 @@ impl HostSession {
             }
         }
         if !crate::contract::is_valid_feature_invoke(&payload) {
-            return Err(crate::ProtocolError::Malformed("feature-invoke payload"));
+            // Local refusal is a terminal business outcome, never a broken pipe.
+            return Ok(Ack {
+                reply_to_id: request_id.into(),
+                reply_to_type: "feature-invoke".into(),
+                ok: false,
+                result: None,
+                error: Some(crate::AckError {
+                    code: "INVALID_INVOCATION".into(),
+                    message: "插件调用参数无效或超出限制。".into(),
+                }),
+            });
         }
-        self.request(
+        let ownership = self.acquire(request_id)?;
+        if !ownership.ok {
+            return Ok(ownership);
+        }
+        let response = self.request(
             &Envelope::new("feature-invoke", payload),
             Duration::from_secs(30),
-        )
+        );
+        if response.is_ok() {
+            self.finish_request(request_id);
+        } else {
+            self.ownership.complete(request_id);
+        }
+        response
     }
 
     fn finish_request(&mut self, request_id: &str) {

@@ -1,15 +1,15 @@
 # WebTools 启动性能与项目修复清单
 
-基于 2026-12-12 的工作区审查，包含 HEAD `38ceb94` 和未提交改动。已勾选代表代码中已有实现，未勾选代表待做或待验证。本轮只做了审查和隔离测试。
+审查基于 2026-12-12 的 `38ceb94` 和当时的工作区。修改前已保存本地回退点 `8919af9`。勾选表示已有代码实现，实机验证和性能验收单独记录。
 
 ## 推荐执行顺序
 
 | 阶段 | 工作 | 完成条件 |
 |---|---|---|
-| 1. 固定测试版本 | 将已验证的搜索、插件投影、网站图标等改动按主题分别保存，单独处理 P1-4 的 SDK 依赖。 | 记录宿主提交、SDK 版本及构建参数。干净目录可按文档重建同一版本。 |
-| 2. 修复稳定性问题 | 依次处理 P1-1、P1-2、P1-3、P1-5（原 P2-3）。 | 回归用例通过，确认参数错误不会重启 Electron，暖池复用后权限正常。 |
+| 1. 固定测试版本 | 已保存修改前的工作区。P1-4 将 SDK 1.18.0 固定为仓库内的发行包。 | 已在无相邻 SDK 目录的隔离环境通过离线冻结安装（跳过生命周期脚本）和工具链检查。发行基线还需记录修复版提交、插件版本和构建参数。 |
+| 2. 修复稳定性问题 | P1 和 P2 的代码修复均已落地，见第 3 节。 | 补充真实桌面验证，观察本地参数拒绝前后 Electron PID、暖池恢复后原生剪贴板权限和快速切换期间的最近使用记录。 |
 | 3. 建立基线并逐项对照 | 先做 S1，再单独验证 S2 和 S6。 | 每项与相同基线对照，每组至少 30 次。保留单项结果后再测组合效果。 |
-| 4. 按测量结果选做 | 评估 S4、S5、S7。S3 仅在外壳独占等待达到试验门槛后评估。 | 记录每项保留或放弃的依据，分批处理其余 7 项 P2 和第 4 节的重构。 |
+| 4. 按测量结果选做 | 评估 S4、S5、S7。S3 仅在外壳独占等待达到试验门槛后评估。 | 记录每项保留或放弃的依据，再分批推进第 4 节的重构。 |
 
 ## 1. 已有优化，后续保留
 
@@ -21,7 +21,7 @@
 | [x] | 并行加载数据、翻译状态和连接命名管道。Manager 入口支持提前创建隐藏窗口。 | [main.ts](../electron/main.ts#L900) |
 | [x] | 首次请求优先处理目标插件，延后全量插件包加载和投影同步。 | [main.ts](../electron/main.ts#L849)、[plugin-manager.ts](../electron/plugins/plugin-manager.ts#L294) |
 | [x] | 复用已验证的包快照，Node 插件落盘文件采用有限并发校验，每次激活仍校验归档和授权。 | [plugin-manager.ts](../electron/plugins/plugin-manager.ts#L119)、[安装器](../electron/plugins/plugin-package-installer.ts) |
-| [x] | 插件外壳和执行视图并行加载。外壳可以先显示，内容准备完成后再切换，避免旧帧闪现。 | [plugin-window-manager.ts](../electron/plugins/plugin-window-manager.ts#L1080) |
+| [x] | 插件外壳和执行视图并行加载。外壳可以先显示，内容准备完成后再切换，避免旧帧闪现。 | [plugin-window-manager.ts](../electron/plugins/plugin-window-manager.ts#L1099) |
 | [x] | 符合条件的窗口进入暖池，撤销旧授权，唤醒时重发授权。暖池保留时间为 20 秒与空闲宽限期中的较小值。 | [main.ts](../electron/main.ts#L1075)、[运行时](../electron/plugins/web-plugin-runtime.ts#L685) |
 | [x] | Rust 默认传入 90 秒空闲宽限期。窗口、暖池、任务和会话都释放后才开始退出倒计时。 | [config.rs](../prototype/slint-launcher/src/config.rs#L95)、[退出控制器](../electron/services/idle-quit-controller.ts) |
 
@@ -29,12 +29,12 @@
 
 ### 第一批，先测量，再分别验证 S2 和 S6
 
-- [ ] **S1 分场景建立基线。** 用 `WEBTOOLS_STARTUP_TRACE_DIR` 和[启动追踪](../electron/services/window-startup.ts)记录 Rust 收到激活、创建进程、外壳创建起止、窗口可见、插件内容首帧、首次可交互和握手结果。分别记录进程是否已启动、目标插件是否首次打开、是否命中暖池。现有 [cold/warm 标记](../electron/main.ts#L459) 仅表示此前是否呈现过目标。
+- [x] **S1 分场景建立基线。** 用 `WEBTOOLS_STARTUP_TRACE_DIR` 和[启动追踪](../electron/services/window-startup.ts)记录 Rust 收到激活、创建进程、外壳创建起止、窗口可见、插件内容首帧、首次可交互和握手结果。分别记录进程是否已启动、目标插件是否首次打开、是否命中暖池。现有 [cold/warm 标记](../electron/main.ts#L459) 仅表示此前是否呈现过目标。
   - 以 `requestId` 关联请求，用进程 ID 和启动时间关联早于请求的预热事件。跨进程用 `unixMs` 对齐时间线。进程内耗时分别用 Rust `Instant` 和 Electron `performance.now()`，禁止将两个进程的单调时间直接相减。记录时钟跳变异常，不记录输入或剪贴板内容。
 - [ ] **S2 消除未订阅插件的等待。** 先完成 P1-4，再联动宿主与 SDK。插件完成首屏所需的异步挂载和生命周期注册后，显式上报初始化完成及是否需要 `onPrepareShow`。仅在当前实例明确声明无需回调时立即放行。不得根据桥接就绪或暂未收到订阅推断无回调。
   - 已订阅时等待匹配的 `prepareId` 回执，保留超时保护。旧 SDK 或未明确上报的实例沿用现有有界等待。覆盖 Vue `onMounted`、动态导入后注册、旧实例迟到回执、超时、关闭、取消及暖池恢复，检查旧帧、闪烁和重复进入。
 
-**隔离测量**　[冷启调用](../electron/plugins/plugin-window-manager.ts#L1109) 传入 120 ms 订阅等待和 260 ms 回执超时，[运行时](../electron/plugins/web-plugin-runtime.ts#L630) 将订阅定时器上限设为 100 ms。在 Node 中提取原函数并模拟未订阅的就绪运行时，五次耗时为 114.37、109.43、113.62、111.41、105.09 ms，中位数 111.41 ms。零等待对照一次为 0.02 ms。只有未订阅或晚订阅的路径涉及这段等待，完整窗口的收益还需实测。
+**隔离测量**　[冷启调用](../electron/plugins/plugin-window-manager.ts#L1129) 传入 120 ms 订阅等待和 260 ms 回执超时，[运行时](../electron/plugins/web-plugin-runtime.ts#L630) 将订阅定时器上限设为 100 ms。在 Node 中提取原函数并模拟未订阅的就绪运行时，五次耗时为 114.37、109.43、113.62、111.41、105.09 ms，中位数 111.41 ms。零等待对照一次为 0.02 ms。只有未订阅或晚订阅的路径涉及这段等待，完整窗口的收益还需实测。
 
 - [ ] **S6 减少后台任务抢占。** [后台加载](../electron/plugins/plugin-manager.ts#L378)已逐包让出事件循环，仍与前台授权共用[串行队列](../electron/plugins/managed-fs.ts#L8)。先区分前台耗时来自正在处理的包，还是尚未开始的后台请求。仅在后一种情况下尝试让后台提交下一包前先检查前台等待情况。
   - 不打断在途校验，不越过安装、更新、禁用、授权撤销等状态变更。保持同一插件的操作顺序。验证连续打开插件时前台排队 P95、后台最终完成时间和禁用后无法激活。若等待主要来自在途任务，优先评估 S4。
@@ -47,12 +47,61 @@
 
 ### 条件试验，默认暂缓
 
-- [ ] **S3 提前创建通用插件外壳。** 当前[外壳与执行视图已经并行加载](../electron/plugins/plugin-window-manager.ts#L1104)。建议只在 S1 测得普通插件冷启时，外壳创建给首次可交互增加的独占等待中位数达到 **80 ms** 后试验。该值是试验门槛，尚无端到端实测。计算时扣除与视图加载重叠的耗时，单列窗口交接和插件准备等待。
+- [ ] **S3 提前创建通用插件外壳。** 当前[外壳与执行视图已经并行加载](../electron/plugins/plugin-window-manager.ts#L1124)。建议只在 S1 测得普通插件冷启时，外壳创建给首次可交互增加的独占等待中位数达到 **80 ms** 后试验。该值是试验门槛，尚无端到端实测。计算时扣除与视图加载重叠的耗时，单列窗口交接和插件准备等待。
   - 可扩展 [Rust 启动提示](../prototype/slint-launcher/src/host_runtime.rs#L929)，只为明确的普通窗口请求预建一个隐藏外壳。命令、`frameless`、`floatingDirect` 和类型不明的请求绕过预建。授权后再次核对目标、样式和尺寸。取消、目标变化、超时、授权失败和退出时销毁未使用的外壳。验收焦点、残留窗口数、内存和空闲退出时间。
+
+## 启动目标：双口径定义
+
+暖池命中按 P50 分别验收。内部 trace 用于判断启动逻辑是否退化，外部可见用于评估用户等待窗口出现的时间。两项都是硬门槛，不能用外部耗时对比内部的 25 ms 目标。
+
+| 口径 | 指标名 | 起点 | 终点 | 当前值 | 目标 |
+|---|---|---|---|---|---|
+| 内部 trace | `warm_reopen_ms` | `plugin-authorize-start` | `target-window-presented` | **63.50 ms**（S1，2026-12-12）；历史值 15.93 ms（暖池计划 Phase 4，2026-12-06） | ≤ 25 ms |
+| 外部可见 | `visibleMs`（验收定义） | Rust 提交激活 | Windows 窗口显示事件 `EVENT_OBJECT_SHOW` | 54.53 ms（S1 事件复算） | ≤ 80 ms |
+
+**术语对照**：本文件的「阶段 1–4 / S1–S7」与 [暖池计划](2026-12-06-plugin-warm-reopen-optimization-plan.md) 的「Phase 0–4」是两份独立文档，编号不通用。
+
+| 文档 | 编号范围 | 内容 |
+|---|---|---|
+| 本文件（2026-12-12） | 阶段 1–4、S1–S7 | 全项目审查修复（5×P1、7×P2）与启动性能优化 |
+| [暖池计划](2026-12-06-plugin-warm-reopen-optimization-plan.md)（2026-12-06） | Phase 0–4 | 打点、缓存 A/B、物化校验、窗口视觉、限时暖池 |
+
+引用历史数据时必须带文档名，例如「暖池计划 Phase 4 的 15.93 ms」，不得简写为「Phase 4」，避免与本文件的阶段编号混淆。
+
+**15.93 ms 与 63.50 ms 的差异说明**：两者公式相同，测量时期和参数不同。
+
+| 项 | 暖池计划 Phase 4 | S1 |
+|---|---|---|
+| 日期 | 2026-12-06 | 2026-12-12 |
+| 暖池 TTL | 45 s | 20 s |
+| 空闲宽限期 | 180 s | 90 s |
+| 插件版本 | 2.0.4 | 2.0.9 |
+
+TTL 只决定池条目何时过期，不影响命中耗时；插件版本不影响已加载视图。因此该差值反映两次测量之间的宿主代码变更，不来自参数或插件差异。
+
+[呈现流程](../electron/services/window-startup.ts#L65)在窗口交接、设置不透明度之后记录 `target-window-presented`，随后才调用 `window.show()` 和 `window.focus()`。Windows 显示事件可能早于该埋点。两者都没有直接测量 DWM 合成完成时间，不能用固定帧数换算。
+
+## S1 分场景实测数据
+
+Windows 发行构建，剪贴板插件，每组 30 次。四组的失败、取消、未完成和 `clockErrors` 均为 0。下表单位为 ms。
+
+| 场景 | 窗口可见 P50 | P95 | 打开完成 P50 | P95 |
+|---|---|---|---|---|
+| ① Electron 冷启 | 625.5 | 720 | 972.5 | 1114 |
+| ② 搜索框选中 | 373 | 406 | 687.5 | 794 |
+| ③ 已运行首开 | 347 | 390 | 706 | 836 |
+| ④ 暖池命中 | 72 | 83 | 77 | 89 |
+
+表中沿用 [S1 统计脚本](../scripts/summarize-plugin-startup.mjs#L52) 的字段定义。窗口可见（`visibleMs`）从 Rust 提交激活算到 `target-window-presented`，打开完成（`openedMs`）算到 `plugin-window-opened`。暖池的 72 ms 是脚本代理值，外部验收以独立采集的 Windows 显示事件为准。
 
 ### 验收方法
 
 同一机器、发行构建、相同插件版本和隔离配置，分别测 Web 窗口插件和 Node 窗口插件。每组至少 30 次，分别报告中位数、P95、失败和取消次数。首次安装后首次运行单列。每次只切换一个优化项。现有追踪同步写文件，改动前后保持相同追踪配置，并关闭追踪再复核一次。
+
+**当前采样工具**　为每个发行构建和插件版本使用独立的空目录，把 `WEBTOOLS_STARTUP_TRACE_DIR` 设为该目录的绝对路径。运行启动器并完成测试，退出后执行 `node scripts/summarize-plugin-startup.mjs "<追踪目录>"`。[统计脚本](../scripts/summarize-plugin-startup.mjs)读取 [Rust 事件](../prototype/slint-launcher/src/startup.rs#L35) 与 [Electron 事件](../electron/services/window-startup.ts#L16)，按插件、入口、进程是否已启动、是否首次打开、窗口复用方式分组，输出成功、取消、失败、未完成次数及各项样本量、中位数和 P95。
+
+- `visibleMs` 从 Rust 提交激活到窗口呈现，`openedMs` 到宿主完成打开。两者用墙钟对齐，负时长或呈现晚于完成的异常样本计入 `clockErrors`。进程内的 `shellMs` 和 `prepareMs` 使用单调时钟。
+- 统计限于到达窗口管理器的请求。预热时序和握手结果可查原始事件。窗口打开完成不能证明插件首帧已绘制或可以交互，外壳创建耗时也不能直接当作独占等待。S1 尚缺插件侧首帧及交互信号和每组 30 次发行版实测。
 
 | 场景 | 重点指标 |
 |---|---|
@@ -64,22 +113,22 @@
 
 ## 3. 全项目审查遗留问题
 
-共 12 项。5 项 P1 建议发布前修复，7 项 P2 按模块安排。原 P2-3 升为 P1-5，其余编号不变。下表中的复现均使用隔离数据，真实桌面交互和端到端重启行为尚未验证。
+5 项 P1 和 7 项 P2 均已完成代码修改。原 P2-3 升为 P1-5，其余编号不变。问题栏描述修复前的表现。回归使用临时目录、真实 Windows 命名管道、模拟的 Electron 窗口和权限处理器，尚未完成真实桌面交互和端到端重启验收。
 
 | 编号 | 问题与证据 | 修复方案及回归验收 |
 |---|---|---|
-| [ ] P1-1 | [历史索引读取失败会误删图片](../prototype/slint-launcher/src/clipboard_history.rs#L132)，损坏索引已复现 | 参考[备份恢复与隔离](../crates/webtools-ipc/src/state.rs#L299)及[临时文件同步和原子替换](../crates/webtools-ipc/src/state.rs#L591)。区分首次创建、暂时不可读和损坏，恢复细节见下文。 |
-| [ ] P1-2 | [本地 IPC 参数错误会走重连路径](../prototype/slint-launcher/src/host_runtime.rs#L1206)，已复现 65 个文件匹配成功但 IPC 拒绝 | 选择和发送复用 [MAX_ITEMS = 64](../crates/webtools-ipc/src/contract.rs#L17)。本地拒绝单次返回并释放请求与会话，不杀进程、不重放。异常与重连验收见下文。 |
-| [ ] P1-3 | [图标刷新覆盖并发编辑](../electron/services/website-service.ts#L140)，已复现 | 在写入队列内取最新条目，核对原 URL 后仅写图标。并发改名、移动、换网址或删除时保留最新用户操作。 |
-| [ ] P1-4 | [SDK 依赖同级目录](../package.json#L28)，隔离安装报 ENOENT | 固定可获取的 SDK 版本或接入真实子模块，同步锁文件和 README。在干净目录按文档安装并跑工具链检查。 |
-| [ ] P1-5 | [暖池恢复后浏览器剪贴板权限仍读取旧授权](../electron/plugins/plugin-runtime-session.ts#L56)，静态审查。默认配置下符合条件的插件可进入暖池，影响常用复用路径和 S7 验收。 | 权限检查与权限请求均通过回调读取当前实例授权，保留前台手势要求。验证首次允许、[入池撤权](../electron/plugins/web-plugin-runtime.ts#L700)、[恢复后换新授权](../electron/plugins/web-plugin-runtime.ts#L736)及授权取消后拒绝。复用原窗口和视图。 |
-| [ ] P2-1 | [抽样哈希漏记剪贴板文本](../prototype/slint-launcher/src/clipboard.rs#L1350)，已复现 | 文本和文件路径使用完整哈希，必要时比对内容。两段仅第 2 字符不同的 4096 字节文本均须保留。 |
-| [ ] P2-2 | [长查询跳过网址别名](../prototype/slint-launcher/src/index.rs#L1292)，[短查询的别名截断至 128 字符](../prototype/slint-launcher/src/search.rs#L491)，已复现 | 长短两条路径都保留完整归一化 URL 做子串匹配，仅限制高成本拼音键。覆盖 80、81 字符查询和 128、129 字符 URL，另测长路径尾部唯一词。 |
-| [ ] P2-4 | [开发热重载遗漏子窗](../electron/plugins/plugin-window-manager.ts#L1191)，静态审查 | 将业务子窗纳入重载完成条件，重载时阻止新增子窗。验证独立子窗关闭且新版可正常加载。 |
-| [ ] P2-5 | [窗口取消展示仍报告成功](../electron/plugins/plugin-window-manager.ts#L937)，静态审查 | 将取消结果传给激活服务。准备期间关闭或禁用时不得记录最近使用。 |
-| [ ] P2-6 | [运行时候选未传递 over](../electron/plugins/plugin-manager.ts#L491)，第三方开放范围待明确 | 建议默认仅内置功能或宿主明确允许的功能可占用插件兜底位。普通第三方插件不得自行声明占位。确定策略后同步[行为文档](launcher-development-boundaries.md#L17)和真实包测试，保留本地应用目录的原有行为。 |
-| [ ] P2-7 | [换网址后保留旧图标](../src/features/entries/EntryEditor.vue#L37)，服务层已复现 | 改 URL 时立即重置预览并丢弃旧请求结果。建议保存输入采用三态，省略字段保留、显式 `null` 清空、有效图片替换。同步类型、IPC 校验及[保存逻辑](../electron/services/website-service.ts#L71)，清空时删除持久化字段。换址抓取失败显示首字，仅改名称保留图标。 |
-| [ ] P2-8 | [旧投影可能丢失翻译输入](../prototype/slint-launcher/src/visual.rs#L574)，静态审查 | 按稳定的内置翻译标识兼容缺少 over 的旧缓存。升级后首次翻译只显示一条且原文恰好传递一次。 |
+| [x] P1-1 | [历史索引读取失败会误删图片](../prototype/slint-launcher/src/clipboard_history.rs#L162) | 主索引不可读时暂停写入并重试。损坏时验证备份、隔离原件，保护备份未记录的原图和缩略图。使用[原子替换](../crates/webtools-ipc/src/state.rs#L593)，提交成功后再执行配额淘汰。 |
+| [x] P1-2 | [本地 IPC 参数错误会走重连路径](../crates/webtools-ipc/src/session.rs#L581) | [选择](../crates/webtools-ipc/src/projection.rs#L389)和发送复用 [MAX_ITEMS = 64](../crates/webtools-ipc/src/contract.rs#L17)。先校验再获取请求所有权，单次拒绝并释放关联会话，传输中断后不重放已尝试的命令。 |
+| [x] P1-3 | [图标刷新覆盖并发编辑](../electron/services/website-service.ts#L146)，已复现 | 在写入队列内取最新条目，核对原 URL 后仅写图标。并发改名、移动、换网址或删除时保留最新用户操作。 |
+| [x] P1-4 | [SDK 依赖同级目录](../package.json#L28)，隔离安装报 ENOENT | 引用 [SDK 1.18.0 发行包](../vendor/webtools-plugin-sdk-1.18.0.tgz)，锁文件含 SHA-512 校验值。[README](../README.md#L38) 记录来源提交和升级流程。 |
+| [x] P1-5 | [暖池恢复后浏览器剪贴板权限仍读取旧授权](../electron/plugins/plugin-runtime-session.ts#L56)，静态审查。默认配置下符合条件的插件可进入暖池，影响常用复用路径和 S7 验收。 | 权限检查与权限请求均通过回调读取当前实例授权，保留前台手势要求。验证首次允许、[入池撤权](../electron/plugins/web-plugin-runtime.ts#L700)、[恢复后换新授权](../electron/plugins/web-plugin-runtime.ts#L736)及授权取消后拒绝。复用原窗口和视图。 |
+| [x] P2-1 | [抽样哈希漏记剪贴板文本](../prototype/slint-launcher/src/clipboard.rs#L1350)，已复现 | 文本和文件路径使用完整哈希，必要时比对内容。两段仅第 2 字符不同的 4096 字节文本均须保留。 |
+| [x] P2-2 | [长查询跳过网址别名](../prototype/slint-launcher/src/index.rs#L1292)，[短查询的别名截断至 128 字符](../prototype/slint-launcher/src/search.rs#L491)，已复现 | 原有评分未命中时，[补查完整归一化网址](../prototype/slint-launcher/src/visual.rs#L483)，保留拼音键上限。覆盖 80、81 字符查询和 128、129 字符 URL，另测长路径尾部唯一词。 |
+| [x] P2-4 | [开发热重载遗漏子窗](../electron/plugins/plugin-window-manager.ts#L1211)，静态审查 | 将业务子窗纳入重载完成条件，重载时阻止新增子窗。验证独立子窗关闭且新版可正常加载。 |
+| [x] P2-5 | [窗口取消展示仍报告成功](../electron/plugins/plugin-window-manager.ts#L949)，静态审查 | 将取消结果传给激活服务。准备期间关闭或禁用时不得记录最近使用。 |
+| [x] P2-6 | [第三方插件的 over 开放范围不明确](../electron/plugins/feature-registry.ts#L44) | [投影规则](launcher-development-boundaries.md#L17)将插件兜底位保留给宿主内置翻译，普通第三方候选即使带 over 也不会传入投影。本地应用目录行为不变。 |
+| [x] P2-7 | [换网址后保留旧图标](../src/features/entries/EntryEditor.vue#L37)，服务层已复现 | 改 URL 时立即重置预览并丢弃旧请求结果。保存输入采用三态，同网址省略字段保留、显式 `null` 清空、有效图片替换。同步类型、IPC 校验及[保存逻辑](../electron/services/website-service.ts#L71)，清空时删除持久化字段。换址抓取失败显示首字，仅改名称保留图标。 |
+| [x] P2-8 | [旧投影可能丢失翻译输入](../prototype/slint-launcher/src/visual.rs#L559)，静态审查 | 按稳定的内置翻译标识兼容缺少 over 的旧缓存。升级后首次翻译只显示一条且原文恰好传递一次。 |
 
 ### P1-1 索引恢复验收
 
@@ -89,9 +138,9 @@
 
 ### P1-2 拒绝与重连验收
 
-- 尽量在获取请求所有权前完成本地校验。显式区分[本地载荷校验失败](../crates/webtools-ipc/src/session.rs#L626)与[回执超时](../crates/webtools-ipc/src/session.rs#L1880)，两者当前都可能返回 `Malformed`。不能仅凭枚举名或报错文本决定重试。
-- 同时覆盖[已连接命令](../prototype/slint-launcher/src/host_runtime.rs#L1206)和[重连后待执行命令](../prototype/slint-launcher/src/host_runtime.rs#L1104)。仅可恢复的传输故障触发有界重连。连接建立成功不能重置同一失败命令的重试预算。已发送但结果未知的操作须先确认可安全重放。
-- 分别测试 64 项正常调用、65 项本地拒绝、其他无效载荷、真实断线和回执超时。拒绝时只提示一次，Electron PID 不变，无残留请求、会话或窗口交接状态。
+- [本地参数校验](../crates/webtools-ipc/src/session.rs#L596)失败时，普通调用返回 `INVALID_INVOCATION`，快速预览返回拒绝。[回执超时](../crates/webtools-ipc/src/session.rs#L1869)仍通过传输错误路径处理。
+- [已连接命令](../prototype/slint-launcher/src/host_runtime.rs#L1247)和[重连后待执行命令](../prototype/slint-launcher/src/host_runtime.rs#L1166)遇到传输错误均释放请求并丢弃已尝试的操作。耗尽预算后等待新命令，避免下一次激活与监管线程退出发生竞争。
+- 已覆盖 64 项选择与发送、65 项本地拒绝、已发送后管道断开、启动失败重试耗尽及下一次请求。待补完整回执超时、真实 Electron PID、提示次数和窗口交接验证。
 
 ## 4. 后续维护
 

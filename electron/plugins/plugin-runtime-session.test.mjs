@@ -11,7 +11,7 @@ function deferred() { let resolve; const promise = new Promise(done => { resolve
 async function setup() {
   const permission = deferred(); const save = deferred()
   const browserSession = Object.assign(new EventEmitter(), {
-    setPermissionRequestHandler(fn) { this.permission = fn }, setPermissionCheckHandler() {},
+    setPermissionRequestHandler(fn) { this.permission = fn }, setPermissionCheckHandler(fn) { this.check = fn },
     protocol: { handle() {} }, closeAllConnections: async () => {},
   })
   const Sessions = runInNewContext(`${source}\nPluginRuntimeSession`, {
@@ -21,11 +21,39 @@ async function setup() {
   })
   const sessions = new Sessions(); const window = {}; const contents = { id: 1 }
   const release = await sessions.attach({ window, contents, host: 'example', snapshot: { packageHash: 'hash', manifest: { manifestVersion: 3, name: 'Example' } },
-    current: () => true, foregroundGesture: () => true })
+    current: () => true, getAuthority: () => undefined, foregroundGesture: () => true })
   let settled = 0; sessions.onHostDialogsClosed = owner => { assert.equal(owner, window); settled++ }
   await sessions.get()
   return { sessions, window, contents, release, browserSession, permission, save, get settled() { return settled } }
 }
+
+test('clipboard checks and requests follow current grants across pool suspension and resume', async () => {
+  const h = await setup()
+  const contents = { id: 2 }
+  const first = { isCurrent: cap => cap === 'clipboard.read' }
+  let current = first
+  let gesture = true
+  const release = await h.sessions.attach({ contents, host: 'pooled', window: h.window,
+    snapshot: { packageHash: 'hash', manifest: { manifestVersion: 3 } },
+    getAuthority: () => current, current: () => Boolean(current), foregroundGesture: () => gesture })
+  function expectPermission(permission, allowed, request = allowed) {
+    assert.equal(h.browserSession.check(contents, permission), allowed)
+    let result
+    h.browserSession.permission(contents, permission, value => { result = value })
+    assert.equal(result, request)
+  }
+  expectPermission('clipboard-read', true)
+  current = undefined
+  expectPermission('clipboard-read', false)
+  current = { isCurrent: cap => cap === 'clipboard.write' }
+  expectPermission('clipboard-read', false)
+  expectPermission('clipboard-sanitized-write', true)
+  gesture = false
+  expectPermission('clipboard-sanitized-write', true, false)
+  await release()
+  expectPermission('clipboard-sanitized-write', false)
+  await h.release()
+})
 
 test('download sets its path synchronously while preserving other pending dialog ownership', async () => {
   const h = await setup()

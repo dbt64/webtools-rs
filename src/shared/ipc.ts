@@ -84,7 +84,7 @@ export interface DesktopApi {
   getWebsiteOrder(): Promise<WebsiteOrderByCollection>
   reorderWebsites(collection: WebsiteCollection, orderedIds: string[]): Promise<IpcResult<WebsiteOrderByCollection>>
   fetchWebsiteMetadata(url: string): Promise<IpcResult<{ title?: string; favicon?: string; svgFavicon?: string }>>
-  cacheWebsiteMetadata(id: string, metadata: { title?: string; favicon?: string }): Promise<IpcResult<WebsiteEntry>>
+  cacheWebsiteMetadata(id: string, metadata: { url: string; favicon: string }): Promise<IpcResult<WebsiteEntry>>
   searchEverything(query: string): Promise<IpcResult<EverythingResult[]>>
   openEverythingResult(id: string): Promise<IpcResult<void>>
   detectEverything(): Promise<{ executablePath?: string; running: boolean; version?: string }>

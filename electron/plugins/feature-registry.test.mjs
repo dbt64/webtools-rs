@@ -10,13 +10,15 @@ import { manifest, packageBytes } from './fixtures.mjs'
 
 const translationRef = { pluginId: 'webtools.translation', featureId: 'translate-text' }
 
-test('registry publishes translation and opted-in launcher features as over commands', async () => {
+test('only the built-in translation can claim a plugin fallback slot', async () => {
   const registry = new FeatureRegistry({ listDeclarativeFeatures: async () => [], isTranslationEnabled: () => true,
     listRuntimeFeatures: async () => [{ pluginName: 'Text Actions', feature: { ref: { pluginId: 'org.example.actions', featureId: 'send-text' },
       sourceKind: 'runtime-v3', title: 'Send text', commands: [], acceptedContexts: [{ type: 'text', sources: ['launcher-input'] }],
       iconToken: 'plugin', presentation: 'command', over: true } }] })
   await registry.refresh()
-  assert.deepEqual(registry.snapshot().features.map(row => row.over), [true, true])
+  const rows = registry.snapshot().features
+  assert.equal(rows.find(row => row.ref.pluginId === translationRef.pluginId).over, true)
+  assert.equal(rows.find(row => row.ref.pluginId === 'org.example.actions').over, undefined)
   registry.close()
 })
 

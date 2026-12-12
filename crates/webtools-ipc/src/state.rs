@@ -588,7 +588,9 @@ mod shortcut_conflict_tests {
         assert!(store.recent_app_ids(0).is_empty());
     }
 }
-pub(crate) fn persist(path: &Path, bytes: &[u8]) -> io::Result<()> {
+/// Write a validated JSON snapshot and keep the previous one as a sibling backup.
+/// Callers recovering from corruption must isolate a damaged primary first.
+pub fn persist(path: &Path, bytes: &[u8]) -> io::Result<()> {
     use std::os::windows::ffi::OsStrExt;
     use windows_sys::Win32::Storage::FileSystem::{
         MoveFileExW, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH,

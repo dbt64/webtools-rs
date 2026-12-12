@@ -21,7 +21,8 @@ export function traceWindowStartup(stage: string, frame?: NativeImage): void {
     mkdirSync(directory, { recursive: true })
     const unixMs = Date.now()
     appendFileSync(join(directory, 'electron-startup.jsonl'), JSON.stringify({ stage, unixMs, monotonicMs: performance.now(),
-      processId: process.pid, requestId: context?.requestId, entry: context?.entry, pluginId: context?.pluginId, startup: context?.startup,
+      processId: process.pid, processStartedUnixMs: performance.timeOrigin,
+      requestId: context?.requestId, entry: context?.entry, pluginId: context?.pluginId, startup: context?.startup,
       ...(frame && !frame.isEmpty() ? { frameSize: frame.getSize() } : {}) }) + '\n')
   } catch { /* Diagnostics cannot interrupt opening a window. */ }
 }

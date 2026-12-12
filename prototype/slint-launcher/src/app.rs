@@ -1905,6 +1905,9 @@ impl NativeApp {
             None
         };
         let command = command.with_request_ownership(temporary_session.clone());
+        if let Some(id) = command.request_id() {
+            crate::startup::trace_window("activation", Some(id), self.runtime.borrow().as_ref().and_then(HostRuntime::electron_pid));
+        }
         self.prefetch_cancelled.store(true, Ordering::Relaxed);
         self.ensure_manager();
         if let Some(runtime) = self.runtime.borrow().as_ref() {
@@ -1952,6 +1955,7 @@ impl NativeApp {
         let command = command.with_request_ownership(Some(session.clone()));
         let request_id = command.request_id().unwrap_or_default().to_owned();
         if !request_id.is_empty() {
+            crate::startup::trace_window("activation", Some(&request_id), self.runtime.borrow().as_ref().and_then(HostRuntime::electron_pid));
             self.pending_handoff.replace(Some(PendingWindowHandoff {
                 request_id,
                 session_id: session.clone(),
