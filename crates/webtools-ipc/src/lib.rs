@@ -27,6 +27,12 @@ pub mod settings;
 pub mod state;
 pub mod super_panel;
 pub mod update_pipe;
+#[cfg(windows)]
+mod windows_spawn;
+#[cfg(windows)]
+pub use host::{
+    cooperative_shutdown, CooperativeShutdownOptions, ShutdownDisposition, ShutdownOutcome,
+};
 pub use host::{isolated_options, HostOptions, HostProcess};
 pub use pipe::Connection;
 pub use prewarm::{Decision, PrewarmPolicy, Trigger};

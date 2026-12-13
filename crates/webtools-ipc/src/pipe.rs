@@ -18,6 +18,8 @@ pub struct Connection {
     file: Arc<OwnedHandle>,
     reader: Option<Reader>,
     writer: Option<Operation>,
+    /// 某帧在写入中途超时取消或异常中断后，禁止继续在同一连接上发送后续帧，避免流错位或重复发送。
+    write_poisoned: bool,
     backlog: VecDeque<Envelope>,
     decoder: FrameDecoder,
     partial_since: Option<Instant>,
@@ -64,10 +66,15 @@ impl Connection {
             file,
             reader: None,
             writer: None,
+            write_poisoned: false,
             backlog: VecDeque::new(),
             decoder: FrameDecoder::default(),
             partial_since: None,
         }
+    }
+
+    pub fn is_write_poisoned(&self) -> bool {
+        self.write_poisoned
     }
 
     /// The operating system's identity for the process connected to a server pipe.
@@ -87,6 +94,13 @@ impl Connection {
     }
 
     pub fn send(&mut self, envelope: &Envelope) -> Result<()> {
+        if self.write_poisoned {
+            return Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "pipe write stream poisoned after incomplete write",
+            )
+            .into());
+        }
         if std::env::var_os("WT_DUMP").is_some() {
             eprintln!(
                 "[wire>] {}",
@@ -98,7 +112,40 @@ impl Connection {
             Some(writer) => writer,
             None => self.writer.insert(Operation::new(&self.file)?),
         };
-        writer.write_all(&frame)?;
+        if let Err(err) = writer.write_all(&frame) {
+            self.write_poisoned = true;
+            return Err(err.into());
+        }
+        Ok(())
+    }
+
+    /// 退出路径专用有界发送：在 `deadline` 前尝试完整写出单帧；
+    /// 若写入中途超时取消或失败导致帧边界不可信，永久毒化当前连接的写端。
+    pub fn send_until(&mut self, envelope: &Envelope, deadline: Instant) -> Result<()> {
+        if self.write_poisoned {
+            return Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "pipe write stream poisoned after incomplete write",
+            )
+            .into());
+        }
+        if std::env::var_os("WT_DUMP").is_some() {
+            eprintln!(
+                "[wire>] {}",
+                serde_json::to_string(envelope).unwrap_or_default()
+            );
+        }
+        let frame = encode(envelope)?;
+        let writer = match &mut self.writer {
+            Some(writer) => writer,
+            None => self.writer.insert(Operation::new(&self.file)?),
+        };
+        if let Err(err) = writer.write_all_until(&frame, deadline) {
+            if err.stream_corrupted {
+                self.write_poisoned = true;
+            }
+            return Err(err.error.into());
+        }
         Ok(())
     }
 
@@ -222,5 +269,22 @@ impl Connection {
             "result": result,
         });
         self.send(&Envelope::new("ack", payload))
+    }
+
+    /// 退出路径专用有界回复：底层受 `deadline` 约束。
+    pub fn reply_until(
+        &mut self,
+        request: &Envelope,
+        ok: bool,
+        result: Option<serde_json::Value>,
+        deadline: Instant,
+    ) -> Result<()> {
+        let payload = serde_json::json!({
+            "replyToId": request.request_id,
+            "replyToType": request.kind,
+            "ok": ok,
+            "result": result,
+        });
+        self.send_until(&Envelope::new("ack", payload), deadline)
     }
 }

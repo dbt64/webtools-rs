@@ -110,6 +110,11 @@ pub struct HostSession {
     pub host_ready: bool,
     pub renderer_ready: bool,
     pub closing: bool,
+    /// 记录本会话是否已收到并应答对端发来的 `electron-host-closing` 退出握手请求。
+    pub closing_acknowledged: bool,
+    /// 普通 `dispatch()` 首次收到 `electron-host-closing` 时回复 ACK 的独立有界写入预算
+    /// （与 `pump(Duration::ZERO)` 的读取轮询切片分离，默认复用 `DEFAULT_SHUTDOWN_ACK_TIMEOUT`）。
+    closing_reply_timeout: Duration,
     ownership: HostOwnership,
     session_id: String,
     results: Vec<crate::quick_result::QuickResult>,
@@ -332,18 +337,34 @@ impl HostSession {
     }
 
     fn acquire_and_sync(&mut self, request_id: &str) -> Result<Ack> {
+        if self.closing {
+            return Ok(closing_rejected_ack("host-ownership-sync"));
+        }
         self.ownership.acquire(request_id);
         let queued = self.sync_ownership()?;
-        if !queued.ok {
+        if !queued.ok || self.closing {
             self.ownership.complete(request_id);
-            let _ = self.sync_ownership();
-            return Ok(queued);
+            if !self.closing {
+                let _ = self.sync_ownership();
+            }
+            return Ok(if queued.ok {
+                closing_rejected_ack("host-ownership-sync")
+            } else {
+                queued
+            });
         }
         self.ownership.delivered(request_id);
         let delivered = self.sync_ownership()?;
-        if !delivered.ok {
+        if !delivered.ok || self.closing {
             self.ownership.complete(request_id);
-            let _ = self.sync_ownership();
+            if !self.closing {
+                let _ = self.sync_ownership();
+            }
+            return Ok(if delivered.ok {
+                closing_rejected_ack("host-ownership-sync")
+            } else {
+                delivered
+            });
         }
         Ok(delivered)
     }
@@ -572,7 +593,11 @@ impl HostSession {
     }
 
     /// 非阻塞推送原生剪贴板变更事件（单向发送，不阻塞 Rust 主循环等待 ack）。
+    /// 会话进入退出态后不再向即将退出的 Electron 发起剪贴板业务推送。
     pub fn send_clipboard_changed(&mut self, entry: serde_json::Value) -> Result<()> {
+        if self.closing {
+            return Ok(());
+        }
         self.connection
             .send(&Envelope::new("native-clipboard-changed-v1", entry))
     }
@@ -623,6 +648,9 @@ impl HostSession {
 
     fn finish_request(&mut self, request_id: &str) {
         self.ownership.complete(request_id);
+        if self.closing {
+            return;
+        }
         if let Err(error) = self.sync_ownership() {
             eprintln!("ownership: request completion sync failed: {error}");
         }
@@ -630,7 +658,11 @@ impl HostSession {
 
     /// Sends the authoritative native ownership state and records the Manager's
     /// idle-exit decision, matching the WPF host's host-ownership-sync flow.
+    /// 已进入退出态后不再向该连接发送新的无界 `host-ownership-sync`。
     pub fn sync_ownership(&mut self) -> Result<Ack> {
+        if self.closing {
+            return Ok(closing_rejected_ack("host-ownership-sync"));
+        }
         let snapshot = self.ownership.snapshot();
         let ack = self.request(
             &Envelope::new("host-ownership-sync", snapshot),
@@ -684,6 +716,8 @@ impl HostSession {
             host_ready: false,
             renderer_ready: false,
             closing: false,
+            closing_acknowledged: false,
+            closing_reply_timeout: crate::host::DEFAULT_SHUTDOWN_ACK_TIMEOUT,
             ownership,
             session_id: crate::new_request_id(),
             results: Vec::new(),
@@ -714,6 +748,11 @@ impl HostSession {
 
     pub fn connection(&mut self) -> &mut Connection {
         &mut self.connection
+    }
+
+    /// 调整普通路径首次回复 `electron-host-closing` ACK 的独立有界写入预算（主要用于受控测试）。
+    pub fn set_closing_reply_timeout(&mut self, timeout: Duration) {
+        self.closing_reply_timeout = timeout;
     }
 
     pub fn set_settings_handler(&mut self, handler: crate::settings::SettingsHandler) {
@@ -769,7 +808,12 @@ impl HostSession {
         ids
     }
     pub fn request_mcp_sync(&mut self) -> Result<()> { self.connection.send(&Envelope::new("mcp-sync-v1", serde_json::json!({}))) }
-    pub fn sync_ownership_async(&mut self) -> Result<()> { self.connection.send(&Envelope::new("host-ownership-sync",self.ownership.snapshot())) }
+    pub fn sync_ownership_async(&mut self) -> Result<()> {
+        if self.closing {
+            return Ok(());
+        }
+        self.connection.send(&Envelope::new("host-ownership-sync", self.ownership.snapshot()))
+    }
     fn accept_async_ack(&mut self, ack: Ack) -> Result<()> {
         let Some(mut pending) = self.pending_mcp.remove(&ack.reply_to_id) else {
             if ack.reply_to_type == "host-ownership-sync" && ack.result.as_ref().is_some_and(|v|v["exiting"]==true) { self.closing = true; }
@@ -822,16 +866,135 @@ impl HostSession {
     }
 
     /// 通知 Manager 协作式退出并等待确认。
+    ///
+    /// 在发送请求前即建立 `closing = true` 退出态与发送/等待联合 `deadline`：
+    /// 等待 `shutdown-manager` ACK 期间使用专用退出分发路径，不触发 `service_mcp()`，
+    /// 不推进尚未实际发送的 MCP 请求，不调用可能阻塞在 UI 线程 join 上的业务回调，
+    /// 同时可在剩余超时预算内正常应答提前到达的 `electron-host-closing`。
     pub fn shutdown_manager(&mut self, timeout: Duration) -> Result<()> {
-        let ack = self.request(
-            &Envelope::new("shutdown-manager", serde_json::json!({})),
-            timeout,
-        )?;
+        self.closing = true;
+        let envelope = Envelope::new("shutdown-manager", serde_json::json!({}));
+        let ack = self.request_for_shutdown(&envelope, timeout)?;
         if ack.ok {
-            self.closing = true;
             Ok(())
         } else {
             Err(crate::ProtocolError::Malformed("shutdown-manager rejected"))
+        }
+    }
+
+    /// 退出握手专用等待循环：仅接收与退出收尾相关的控制消息（`electron-host-closing`、
+    /// 剪贴板退订、`manager-renderer-not-ready`、异步 `ack`），绝不调度 `service_mcp()`，
+    /// 绝不触发可能与 UI 线程 `HostRuntime::drop()` 死锁的业务回调，且回复写入受 `timeout` 约束。
+    pub fn pump_for_shutdown(&mut self, timeout: Duration) -> Result<bool> {
+        let deadline = Instant::now() + timeout;
+        self.pump_for_shutdown_until(timeout, deadline)
+    }
+
+    /// 退出握手专用等待循环（分离单次轮询切片与总写入截止时间）：
+    /// 轮询读取最多等待 `poll_timeout`，收到消息后的所有退出回复写入严格受 `write_deadline` 约束。
+    pub fn pump_for_shutdown_until(
+        &mut self,
+        poll_timeout: Duration,
+        write_deadline: Instant,
+    ) -> Result<bool> {
+        self.closing = true;
+        let Some(message) = self.connection.poll(poll_timeout)? else {
+            return Ok(false);
+        };
+        self.dispatch_during_shutdown(message, write_deadline)?;
+        Ok(true)
+    }
+
+    fn request_for_shutdown(&mut self, envelope: &Envelope, timeout: Duration) -> Result<Ack> {
+        self.closing = true;
+        let deadline = Instant::now() + timeout;
+        self.connection.send_until(envelope, deadline)?;
+        loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(crate::ProtocolError::Malformed("ack timeout"));
+            }
+            let Some(message) = self
+                .connection
+                .poll(remaining.min(Duration::from_millis(20)))?
+            else {
+                continue;
+            };
+            if message.kind == "ack" {
+                let Ok(ack) = serde_json::from_value::<Ack>(message.payload.clone()) else {
+                    continue;
+                };
+                if ack.reply_to_id == envelope.request_id && ack.reply_to_type == envelope.kind {
+                    return Ok(ack);
+                }
+                self.accept_async_ack(ack)?;
+                continue;
+            }
+            self.dispatch_during_shutdown(message, deadline)?;
+        }
+    }
+
+    /// 退出收尾专用消息分发：最小白名单应答退出握手，其余业务请求一律立即拒绝 `HOST_CLOSING`。
+    /// 所有回复写入均受 `deadline` 约束；`closing_acknowledged` 仅在 ACK 实际写入成功后置位。
+    fn dispatch_during_shutdown(&mut self, message: Envelope, deadline: Instant) -> Result<()> {
+        if std::env::var("WT_PROTOCOL_TRACE").is_ok() {
+            eprintln!("<- [shutdown] {}", message.kind);
+        }
+        match message.kind.as_str() {
+            "ack" => {
+                if let Ok(ack) = serde_json::from_value::<Ack>(message.payload) {
+                    self.accept_async_ack(ack)?;
+                }
+                Ok(())
+            }
+            "electron-host-closing" => {
+                self.closing = true;
+                self.connection
+                    .reply_until(&message, true, Some(serde_json::json!({})), deadline)?;
+                self.closing_acknowledged = true;
+                Ok(())
+            }
+            "manager-renderer-not-ready" => self.connection.reply_until(
+                &message,
+                true,
+                Some(serde_json::json!({})),
+                deadline,
+            ),
+            "plugin-clipboard-subscribe-v1" => {
+                // 仅允许退出清理期间的退订（enabled == false），拒绝新增订阅
+                if has_exact_fields(&message.payload, &["enabled"])
+                    && message.payload["enabled"].as_bool() == Some(false)
+                {
+                    if let Some(handler) = self.clipboard_history_handler.as_mut() {
+                        return match handler(ClipboardHistoryRequest::SetSubscribed(false)) {
+                            Ok(result) => self
+                                .connection
+                                .reply_until(&message, true, Some(result), deadline),
+                            Err(err) => {
+                                self.reply_error_until(&message, "CLIPBOARD_ERROR", &err, deadline)
+                            }
+                        };
+                    }
+                    return self.connection.reply_until(
+                        &message,
+                        true,
+                        Some(serde_json::json!({ "subscribed": false })),
+                        deadline,
+                    );
+                }
+                self.reply_error_until(
+                    &message,
+                    "HOST_CLOSING",
+                    "Native Host is closing Manager; new requests are rejected.",
+                    deadline,
+                )
+            }
+            _ => self.reply_error_until(
+                &message,
+                "HOST_CLOSING",
+                "Native Host is closing Manager; new requests are rejected.",
+                deadline,
+            ),
         }
     }
 
@@ -1033,8 +1196,11 @@ impl HostSession {
             }
             "electron-host-closing" => {
                 self.closing = true;
+                let deadline = Instant::now() + self.closing_reply_timeout;
                 self.connection
-                    .reply(&message, true, Some(serde_json::json!({})))
+                    .reply_until(&message, true, Some(serde_json::json!({})), deadline)?;
+                self.closing_acknowledged = true;
+                Ok(())
             }
             "super-panel-settings-get" | "super-panel-settings-update" => {
                 use crate::super_panel::{PanelOperation, PanelSettings, CAPABILITY};
@@ -1830,6 +1996,25 @@ impl HostSession {
         ))
     }
 
+    fn reply_error_until(
+        &mut self,
+        message: &Envelope,
+        code: &str,
+        description: &str,
+        deadline: Instant,
+    ) -> Result<()> {
+        self.connection.send_until(
+            &Envelope::new(
+                "ack",
+                serde_json::json!({
+                    "replyToId":message.request_id,"replyToType":message.kind,"ok":false,
+                    "error":{"code":code,"message":description}
+                }),
+            ),
+            deadline,
+        )
+    }
+
     /// Serves messages until the manager's hello has been answered.
     pub fn wait_for_hello(&mut self, timeout: Duration) -> Result<HelloInfo> {
         let deadline = Instant::now() + timeout;
@@ -1860,6 +2045,9 @@ impl HostSession {
     /// the manager asks for renderer state and feature projections in parallel,
     /// and each unanswered request stalls its startup sequence.
     pub fn request(&mut self, envelope: &Envelope, timeout: Duration) -> Result<Ack> {
+        if self.closing {
+            return Err(crate::ProtocolError::Malformed("session closing"));
+        }
         self.connection.send(envelope)?;
         let deadline = Instant::now() + timeout;
         loop {
@@ -1884,7 +2072,12 @@ impl HostSession {
                 self.accept_async_ack(ack)?;
                 continue;
             }
-            self.dispatch(message)?;
+            if self.closing {
+                let write_deadline = deadline.min(Instant::now() + self.closing_reply_timeout);
+                self.dispatch_during_shutdown(message, write_deadline)?;
+            } else {
+                self.dispatch(message)?;
+            }
         }
     }
 }
@@ -1895,6 +2088,19 @@ impl Drop for HostSession {
         for request_id in self.pending_quick_invokes.values() {
             self.ownership.complete(request_id);
         }
+    }
+}
+
+fn closing_rejected_ack(reply_to_type: &str) -> Ack {
+    Ack {
+        reply_to_id: String::new(),
+        reply_to_type: reply_to_type.into(),
+        ok: false,
+        result: Some(serde_json::json!({ "exiting": true })),
+        error: Some(crate::AckError {
+            code: "HOST_CLOSING".into(),
+            message: "Native Host session is closing; new request skipped.".into(),
+        }),
     }
 }
 
