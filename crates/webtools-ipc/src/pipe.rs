@@ -1,22 +1,23 @@
 //! Single-owner named-pipe connection with request/response correlation.
-//!
-//! Windows synchronous pipe handles serialise I/O on the underlying file object,
-//! so a background reader thread would deadlock writes (and vice versa). We keep
-//! one thread and use PeekNamedPipe to read only bytes already available.
 
-use crate::{write_envelope, Ack, Envelope, FrameDecoder, ProtocolError, Result, MAX_MESSAGE_BYTES};
+use crate::overlapped::{Operation, Reader};
+use crate::{encode, Ack, Envelope, FrameDecoder, ProtocolError, Result, MAX_MESSAGE_BYTES};
 use std::collections::VecDeque;
 use std::fs::{File, OpenOptions};
-use std::io::{self, Read};
-use std::os::windows::io::AsRawHandle;
+use std::io;
+use std::os::windows::fs::OpenOptionsExt;
+use std::os::windows::io::{AsRawHandle, OwnedHandle};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
-use windows_sys::Win32::System::Pipes::PeekNamedPipe;
+use windows_sys::Win32::Foundation::ERROR_BROKEN_PIPE;
+use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OVERLAPPED;
 
 const FRAME_TIMEOUT: Duration = Duration::from_secs(5);
-const READ_CHUNK_BYTES: usize = 64 * 1024;
 
 pub struct Connection {
-    file: File,
+    file: Arc<OwnedHandle>,
+    reader: Option<Reader>,
+    writer: Option<Operation>,
     backlog: VecDeque<Envelope>,
     decoder: FrameDecoder,
     partial_since: Option<Instant>,
@@ -30,20 +31,39 @@ impl Connection {
         let start = Instant::now();
         let mut last_error;
         loop {
-            match OpenOptions::new().read(true).write(true).open(&path) {
+            match OpenOptions::new()
+                .read(true)
+                .write(true)
+                .custom_flags(FILE_FLAG_OVERLAPPED)
+                .open(&path)
+            {
                 Ok(file) => return Ok(Self::from_file(file)),
                 Err(error) => last_error = error,
             }
             if start.elapsed() >= deadline {
                 return Err(last_error);
             }
-            std::thread::sleep(Duration::from_millis(20));
+            // Only retry a failed open (the server may not have created the pipe yet).
+            // Once connected, all reads and writes wait on their own completion events.
+            std::thread::sleep(
+                deadline
+                    .saturating_sub(start.elapsed())
+                    .min(Duration::from_millis(20)),
+            );
         }
     }
 
+    /// Wrap a pipe opened with FILE_FLAG_OVERLAPPED. The file only supplies
+    /// ownership of the handle, all I/O uses independent Win32 operations.
     pub fn from_file(file: File) -> Self {
+        Self::from_handle(Arc::new(file.into()))
+    }
+
+    pub(crate) fn from_handle(file: Arc<OwnedHandle>) -> Self {
         Self {
             file,
+            reader: None,
+            writer: None,
             backlog: VecDeque::new(),
             decoder: FrameDecoder::default(),
             partial_since: None,
@@ -59,7 +79,11 @@ impl Connection {
                 &mut process_id,
             )
         };
-        if ok == 0 { Err(io::Error::last_os_error()) } else { Ok(process_id) }
+        if ok == 0 {
+            Err(io::Error::last_os_error())
+        } else {
+            Ok(process_id)
+        }
     }
 
     pub fn send(&mut self, envelope: &Envelope) -> Result<()> {
@@ -69,7 +93,13 @@ impl Connection {
                 serde_json::to_string(envelope).unwrap_or_default()
             );
         }
-        write_envelope(&mut self.file, envelope)
+        let frame = encode(envelope)?;
+        let writer = match &mut self.writer {
+            Some(writer) => writer,
+            None => self.writer.insert(Operation::new(&self.file)?),
+        };
+        writer.write_all(&frame)?;
+        Ok(())
     }
 
     /// Waits for an envelope, preserving fragments across individual polls.
@@ -85,41 +115,44 @@ impl Connection {
                 .partial_since
                 .is_some_and(|since| now - since >= FRAME_TIMEOUT)
             {
-                return Err(io::Error::new(io::ErrorKind::TimedOut, "incomplete pipe frame").into());
+                return Err(
+                    io::Error::new(io::ErrorKind::TimedOut, "incomplete pipe frame").into(),
+                );
             }
-            let available = self.available()? as usize;
-            if available > 0 {
-                self.read_available(available, now)?;
-                if !self.backlog.is_empty() {
-                    continue;
+            let until = self
+                .partial_since
+                .map_or(deadline, |start| deadline.min(start + FRAME_TIMEOUT));
+            let room = MAX_MESSAGE_BYTES + 4 - self.decoder.buffered_len();
+            let reader = match &mut self.reader {
+                Some(reader) => reader,
+                None => self.reader.insert(Reader::new(&self.file)?),
+            };
+            let result = reader.read(room, until.saturating_duration_since(Instant::now()));
+            let chunk = match result {
+                Ok(Some(chunk)) => chunk,
+                Ok(None) if until < deadline => continue,
+                Ok(None) => return Ok(None),
+                Err(e) if e.raw_os_error() == Some(ERROR_BROKEN_PIPE as i32) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::BrokenPipe,
+                        "manager closed the pipe",
+                    )
+                    .into());
                 }
-            }
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            if remaining.is_zero() {
+                Err(e) => return Err(e.into()),
+            };
+            let messages = self.decoder.push(chunk)?;
+            self.record_messages(messages, Instant::now());
+            if self.backlog.is_empty() && Instant::now() >= deadline {
                 return Ok(None);
-            }
-            if available == 0 {
-                std::thread::sleep(remaining.min(Duration::from_millis(2)));
             }
         }
     }
 
-    fn read_available(&mut self, available: usize, now: Instant) -> Result<()> {
-        // Leave room for a full-sized frame even if a second frame is already
-        // queued behind it. Only this thread consumes bytes from the handle.
-        let room = MAX_MESSAGE_BYTES + 4 - self.decoder.buffered_len();
-        let mut chunk = [0; READ_CHUNK_BYTES];
-        let to_read = available.min(room).min(READ_CHUNK_BYTES);
-        let count = self.file.read(&mut chunk[..to_read])?;
-        if count == 0 {
-            return Err(
-                io::Error::new(io::ErrorKind::UnexpectedEof, "pipe closed while reading").into(),
-            );
-        }
-        let messages = self.decoder.push(&chunk[..count])?;
+    fn record_messages(&mut self, messages: Vec<Envelope>, now: Instant) {
         if self.decoder.buffered_len() == 0 {
             self.partial_since = None;
-            self.decoder.trim_buffer(READ_CHUNK_BYTES);
+            self.decoder.trim_buffer(Reader::CHUNK);
         } else if self.partial_since.is_none() || !messages.is_empty() {
             self.partial_since = Some(now);
         }
@@ -132,7 +165,6 @@ impl Connection {
             }
         }
         self.backlog.extend(messages);
-        Ok(())
     }
 
     /// Sends a request and waits for its matching ack envelope.
@@ -190,32 +222,5 @@ impl Connection {
             "result": result,
         });
         self.send(&Envelope::new("ack", payload))
-    }
-
-    fn available(&self) -> io::Result<u32> {
-        let mut bytes = 0u32;
-        let ok = unsafe {
-            PeekNamedPipe(
-                self.file.as_raw_handle() as _,
-                std::ptr::null_mut(),
-                0,
-                std::ptr::null_mut(),
-                &mut bytes,
-                std::ptr::null_mut(),
-            )
-        };
-        if ok == 0 {
-            let error = io::Error::last_os_error();
-            // 109 = ERROR_BROKEN_PIPE: the peer closed, which is different from
-            // "no data yet" and must not be reported as an ack timeout.
-            if error.raw_os_error() == Some(109) {
-                return Err(io::Error::new(
-                    io::ErrorKind::BrokenPipe,
-                    "manager closed the pipe",
-                ));
-            }
-            return Err(error);
-        }
-        Ok(bytes)
     }
 }

@@ -938,13 +938,16 @@ export class PluginWindowManager {
           const pooledPrefs: Extract<FeaturePresentation, { type: 'window' }> = pooledFeatures.presentation?.type === 'window' ? pooledFeatures.presentation : { type: 'window' }
           pooled.blurBehavior = pooledPrefs.blurBehavior ?? (pooled.floatingDirect ? 'background' : 'temporary-hide')
           pooled.title = pooledFeatures.title || manifest.name
-          pooled.iconDataUrl = this.iconDataUrl(authority)
           const [initialWidth, initialHeight] = pooled.window.getContentSize()
           const contentTop = pooled.frameless ? 0 : TITLEBAR_HEIGHT
           pooled.runtime.setBounds({ x: 0, y: contentTop, width: initialWidth, height: Math.max(1, initialHeight - contentTop) })
           pooled.runtime.setVisible(!pooled.search.visible)
-          pooled.window.setTitle(pooled.title)
-          pooled.window.setIcon(this.icon(authority))
+          if (pooled.window.getTitle() !== pooled.title) pooled.window.setTitle(pooled.title)
+          // 同一功能、相同包哈希复用原窗口，已加载的图标仍然有效。首次解码失败时允许重试。
+          if (!pooled.iconDataUrl) {
+            pooled.iconDataUrl = this.iconDataUrl(authority)
+            pooled.window.setIcon(this.icon(authority))
+          }
           if (!pooled.frameless) this.publishChromeState(pooled)
           if (activeWindow !== undefined) pooled.lastActiveWindow = activeWindow
           pooled.runtime.resumeFromPool(authority, currentContext(), pooled.lastActiveWindow ?? null)

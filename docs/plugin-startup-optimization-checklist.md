@@ -56,8 +56,8 @@
 
 | 口径 | 指标名 | 起点 | 终点 | 当前值 | 目标 |
 |---|---|---|---|---|---|
-| 内部 trace | `warm_reopen_ms` | `plugin-authorize-start` | `target-window-presented` | **63.50 ms**（S1，2026-12-12）；历史值 15.93 ms（暖池计划 Phase 4，2026-12-06） | ≤ 25 ms |
-| 外部可见 | `visibleMs`（验收定义） | Rust 提交激活 | Windows 窗口显示事件 `EVENT_OBJECT_SHOW` | 54.53 ms（S1 事件复算） | ≤ 80 ms |
+| 内部 trace | `warm_reopen_ms` | `plugin-authorize-start` | `target-window-presented` | **42.32 ms**（阶段 B2，另计剥离 `prepare` 的宿主耗时 33.27 ms），S1 为 63.50 ms（2026-12-12），暖池计划 Phase 4 为 15.93 ms（2026-12-06） | ≤ 25 ms |
+| 外部可见 | `visibleMs`（验收定义） | Rust 提交激活 | Windows 窗口显示事件 `EVENT_OBJECT_SHOW` | **31.71 ms**（阶段 B2），S1 为 54.53 ms（事件复算） | ≤ 80 ms |
 
 **术语对照**：本文件的「阶段 1–4 / S1–S7」与 [暖池计划](2026-12-06-plugin-warm-reopen-optimization-plan.md) 的「Phase 0–4」是两份独立文档，编号不通用。
 
@@ -105,6 +105,14 @@ Windows 发行构建，剪贴板插件，每组 30 次。四组的失败、取�
 - [ ] 暖池内部 `warm_reopen_ms` P50 从 63.50 ms 降至 49.51 ms，目标仍为 ≤ 25 ms。
 - [ ] 首帧焦点 28/30，目标仍为 30/30。打开完成后内容区焦点为 30/30。
 - [x] 非聚焦悬浮窗回归通过，原生交接和回退路径均保持静默显示。
+
+### S1 后续优化：Overlapped Named Pipe 与暖池恢复精简
+
+- [x] `crates/webtools-ipc` 主通信管道的客户端和服务端统一使用 Win32 `FILE_FLAG_OVERLAPPED` 事件驱动，替换 `PeekNamedPipe` 和 `PIPE_NOWAIT` 轮询，补齐分片、超时、双向读写、取消和断连测试。
+- [x] 暖池恢复时复用同功能、同包哈希的窗口图标，标题未变化时跳过重设。`authToResume` P50 从 4.54 ms 降至 1.17 ms，缩短 74.2%。
+- [x] 冷启动和暖池各复测 30 次。暖池快捷键测试入口至显窗 P50 降至 33.20 ms，较 S1 累计缩短 58.3%。外部可见 P50 降至 31.71 ms，通过 ≤ 80 ms 验收。
+- [ ] 暖池内部 `warm_reopen_ms` P50 降至 42.32 ms，逐次剥离 `prepare` 后宿主耗时 P50 为 33.27 ms，仍高于 25 ms 目标。本机独立测得 `sleep(2 ms)` P50 为 2.535 ms。剩余交接耗时集中在 `EVENT_OBJECT_SHOW` 至 `target-window-presented` 的 15.54 ms，具体来源待拆解。
+- [ ] 首帧焦点 27/30，继续保留 30/30 验收要求。打开完成后 DOM 焦点 30/30。
 
 ### 验收方法
 

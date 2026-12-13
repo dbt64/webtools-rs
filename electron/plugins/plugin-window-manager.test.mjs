@@ -51,7 +51,7 @@ function focusHarness({ deferRuntimeOpen = false, shellSetsOpacity = false, warm
     focus() { this.focusCalls++; if (this.refuseFocus) return; for (const w of windows) if (w !== this && w.focused) w.blur(); this.focused = true; this.emit('focus') }
     blur() { this.focused = false; this.emit('blur') }
     minimize() { this.blur(); this.minimized = true; this.emit('minimize') }
-    setTitle(value) { this.title = value } setIcon() {} setBackgroundColor() {} setMenu() {}
+    getTitle() { return this.title } setTitle(value) { this.title = value } setIcon() {} setBackgroundColor() {} setMenu() {}
     setSkipTaskbar(value) { this.skipTaskbar = value } setAlwaysOnTop(value, level) { this.alwaysOnTop = value; this.alwaysOnTopLevel = level }
     setOpacity(value) { this.opacity = value }
     getBounds() { return this.bounds ?? { x: 20, y: 20, width: this.options.width ?? 960, height: this.options.height ?? 680 } }
@@ -61,7 +61,7 @@ function focusHarness({ deferRuntimeOpen = false, shellSetsOpacity = false, warm
   }
   const Windows = runInNewContext(`${source}\nPluginWindowManager`, { BrowserWindow: Window, DEFAULT_HOST_HEIGHT, DEFAULT_HOST_WIDTH,
     randomUUID: () => 'business-window-1', BridgeWireError: class extends Error {},
-    nativeImage: { createFromPath: () => ({ isEmpty: () => true }), createFromBuffer: () => ({ isEmpty: () => true }) },
+    nativeImage: { createFromPath: () => ({ isEmpty: () => true }), createFromBuffer: bytes => ({ isEmpty: () => !bytes.length, toDataURL: () => 'data:image/png;base64,' + bytes.toString('base64') }) },
     PLUGIN_WINDOW_CHROME_CHANNELS: { state: 'state' },
     isWebFeatureAuthority: () => true,
     screen: { getCursorScreenPoint: () => ({}), getDisplayNearestPoint: () => ({ workArea: { x: 0, y: 0, width: 1440, height: 900 } }) }, Date, console, process, setImmediate, setTimeout, clearTimeout })
@@ -863,6 +863,35 @@ test('warm pool keeps single hidden zero-authority window across Esc, counts tow
   assert.equal(win1.isDestroyed(), true)
   assert.equal(h.runtimes[0].closes, 1)
   assert.equal(h.owner.hasSurfaces, false)
+})
+
+test('warm resume reuses the verified feature icon and restores a changed native title only', async t => {
+  const h = focusHarness({ warmPoolTtlMs: 20_000 })
+  t.after(() => h.owner.closeAll())
+  let iconReads = 0
+  const open = () => {
+    const auth = h.makeAuthority()
+    auth.snapshot.manifest.features[0].icon = { kind: 'asset', path: 'icon.png' }
+    auth.snapshot.getResource = () => { iconReads++; return { bytes: Buffer.from('icon') } }
+    return h.owner.open(auth)
+  }
+  await open()
+  const win = h.windows[0]
+  const reads = iconReads
+  assert.ok(reads > 0)
+  const setIcon = t.mock.method(win, 'setIcon')
+  const setTitle = t.mock.method(win, 'setTitle')
+  for (const changed of [false, true]) {
+    assert.equal(h.owner.handleEscape(win), true)
+    await new Promise(resolve => setImmediate(resolve))
+    if (changed) win.title = 'temporary'
+    assert.equal(await open(), 'opened')
+    assert.equal(win.getTitle(), 'home')
+    assert.equal(setTitle.mock.callCount(), Number(changed))
+    assert.equal(setIcon.mock.callCount(), 0)
+    assert.equal(iconReads, reads)
+  }
+  assert.equal(h.runtimes[0].resumeCalls, 2)
 })
 
 test('warm pool enforces single-slot eviction, packageHash upgrade eviction, closePlugin preemption, and grace=0 bypass', async () => {

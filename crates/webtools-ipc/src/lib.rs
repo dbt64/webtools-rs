@@ -14,6 +14,7 @@ pub mod mcp;
 pub mod mcp_store;
 pub mod host;
 pub mod hotkey;
+mod overlapped;
 pub mod pipe;
 pub mod prewarm;
 pub mod projection;
