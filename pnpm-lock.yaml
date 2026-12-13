@@ -18,8 +18,8 @@ importers:
         specifier: 1.4.2
         version: 1.4.2
       webtools-plugin-sdk:
-        specifier: file:vendor/webtools-plugin-sdk-1.18.0.tgz
-        version: file:vendor/webtools-plugin-sdk-1.18.0.tgz
+        specifier: file:vendor/webtools-plugin-sdk-1.18.1.tgz
+        version: file:vendor/webtools-plugin-sdk-1.18.1.tgz
       yauzl:
         specifier: 3.4.0
         version: 3.4.0
@@ -1848,9 +1848,9 @@ packages:
   webcrypto-core@1.9.2:
     resolution: {integrity: sha512-gsXecm82UQNlTBURJGuqOWy1Ww08S3kZUcr3aOJS02Pk0xLtkfeUAVC0u0xhgdonFme80edSJUIJyuvL/7250Q==}
 
-  webtools-plugin-sdk@file:vendor/webtools-plugin-sdk-1.18.0.tgz:
-    resolution: {integrity: sha512-oEVYejTDPBaKSk+c6L5B/Jp7/DBA3PxcRbXAMEA/xR7icgzxstOyfhq4klXZX7xmCxsh9G3fS/Bwh6VSo4/aYw==, tarball: file:vendor/webtools-plugin-sdk-1.18.0.tgz}
-    version: 1.18.0
+  webtools-plugin-sdk@file:vendor/webtools-plugin-sdk-1.18.1.tgz:
+    resolution: {integrity: sha512-mYkz2kb6vEZcbY5xLWRzJCz1vxXPnRyqNmGhRPbVqFVL+5h9z8Z3HQ/yG/y7bGWy+mXqyCCDKqe7ccNrgdSaRg==, tarball: file:vendor/webtools-plugin-sdk-1.18.1.tgz}
+    version: 1.18.1
     engines: {node: '>=22.12'}
     hasBin: true
 
@@ -3745,7 +3745,7 @@ snapshots:
       asn1js: 3.0.10
       tslib: 2.8.1
 
-  webtools-plugin-sdk@file:vendor/webtools-plugin-sdk-1.18.0.tgz:
+  webtools-plugin-sdk@file:vendor/webtools-plugin-sdk-1.18.1.tgz:
     dependencies:
       yauzl: 3.4.0
 

@@ -1,6 +1,6 @@
 import { createHash, randomUUID } from 'node:crypto'
-import { lstat, open, readdir, rename, realpath } from 'node:fs/promises'
-import { isAbsolute, join, relative, sep } from 'node:path'
+import { lstat, open, readdir, rename } from 'node:fs/promises'
+import { join } from 'node:path'
 import { PLUGIN_CAPABILITIES, type InstalledPluginCapability, type PluginAIReviewDTO, type PluginActionResult, type PluginInstallResult, type PluginInvokeRequest, type PluginPageDTO, type PluginStatus, type PluginSummary, type PluginVersionChange } from '../../src/shared/plugin-contracts.ts'
 import { LIMITS, boundedString, compareVersions, opaqueKey, record, validPluginId, versionParts } from './manifest.ts'
 import { ManagedFs, SerialQueue } from './managed-fs.ts'
@@ -93,19 +93,18 @@ export class PluginManager {
       || this.intents.get(plugin.id)?.blocked) fail('PLUGIN_DISABLED')
     const identity = plugin.current
     const runtimeLogical = this.runtimePackageLogical(plugin.id, identity)
-    const runtimeRoot = await this.fs.path(runtimeLogical)
-    const preloadLogical = `${runtimeLogical}/${entryPath}`
-    const preloadPath = await this.fs.path(preloadLogical)
     const preloadResource = authority.snapshot.getResource(entryPath)
     if (!preloadResource) fail('INTEGRITY_FAILED')
-    await this.fs.assertSafe(preloadPath)
-    const canonicalRoot = await realpath(runtimeRoot)
-    const canonicalPreload = await realpath(preloadPath)
-    const fromRoot = relative(canonicalRoot, canonicalPreload)
-    if (isAbsolute(fromRoot) || fromRoot === '..' || fromRoot.startsWith(`..${sep}`)) fail('UNSAFE_PATH')
-    const localDataLogical = this.localDataLogical(plugin.id)
-    await this.fs.mkdir(localDataLogical)
-    const localDataPath = await this.fs.path(localDataLogical)
+    // Drain both walks before returning, even if one branch rejects.
+    const [runtime, localData] = await Promise.allSettled([
+      this.fs.resolveRuntimeFile(runtimeLogical, entryPath),
+      this.fs.ensureDirectory(this.localDataLogical(plugin.id)),
+    ])
+    if (runtime.status === 'rejected') throw runtime.reason
+    if (localData.status === 'rejected') throw localData.reason
+    if (!authority.isCurrent()) fail('UNAUTHORIZED')
+    const { canonicalPreload } = runtime.value
+    const localDataPath = localData.value
     const cacheKey = `${identity.version}\0${identity.hash}`
     const cached = this.validatedRuntimeCache.get(plugin.id)
     let preloadHash = cached && cached.key === cacheKey ? cached.preloadHashes.get(entryPath) : undefined

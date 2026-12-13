@@ -35,7 +35,7 @@ scripts/、docs/、tests/        构建工具、文档和测试
 
 需要 Windows x64、Rust 工具链、Visual Studio C++ 桌面开发工具、Node.js 22.12 以上和 pnpm 9.15.9。
 
-直接克隆本仓库即可。插件 SDK 1.18.0 随仓库提供，来源为 [webtools-plugin 0f7f05c](https://github.com/dbt64/webtools-plugin/tree/0f7f05c5a86e3e7c02cf4c744393a962e6e920f6/declarative-v1)。升级时在对应版本的 `declarative-v1` 下运行 `pnpm pack`，将含许可证的发行包放入 `vendor/`，更新 `package.json` 和锁文件，运行 `pnpm run toolchain:check`。
+直接克隆本仓库即可。插件 SDK 1.18.1 随仓库提供，来源为 [webtools-plugin 2988ff9](https://github.com/dbt64/webtools-plugin/tree/2988ff97a2d0457649764ab108025a077467b724/declarative-v1)。升级时在对应版本的 `declarative-v1` 下运行 `pnpm pack`，将含许可证的发行包放入 `vendor/`，更新 `package.json` 和锁文件，运行 `pnpm run toolchain:check`。
 
 ```powershell
 pnpm install --frozen-lockfile

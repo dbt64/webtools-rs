@@ -39,10 +39,14 @@ export class ManagedFs {
     this.canonicalRoot = await realpath(this.root)
     for (const dir of ['packages', 'runtime', 'local-data', 'config', 'data', 'cache', 'logs', 'staging']) await this.mkdir(dir)
   }
-  async assertSafe(target: string): Promise<void> {
-    const absolute = resolve(target); if (!this.canonicalRoot || !contained(this.root, absolute)) fail('UNSAFE_PATH')
+  private async checkRoot(): Promise<void> {
+    if (!this.canonicalRoot) fail('UNSAFE_PATH')
     const rootStat = await lstat(this.root)
     if (rootStat.isSymbolicLink() || !rootStat.isDirectory() || await realpath(this.root) !== this.canonicalRoot) fail('UNSAFE_PATH')
+  }
+  async assertSafe(target: string): Promise<void> {
+    const absolute = resolve(target); if (!contained(this.root, absolute)) fail('UNSAFE_PATH')
+    await this.checkRoot()
     let cursor = this.root
     for (const part of relative(this.root, absolute).split(sep).filter(Boolean)) {
       cursor = join(cursor, part)
@@ -52,6 +56,54 @@ export class ManagedFs {
         if (cursor !== absolute && !stat.isDirectory()) fail('UNSAFE_PATH')
       } catch (error) { if (!missing(error)) throw error; break }
     }
+  }
+  // Node entry points must exist. Only the independent local-data walk may
+  // create directories, one level at a time under a checked parent.
+  private async checkedDirectory(parent: string, part: string, create: boolean): Promise<string> {
+    const path = join(parent, part)
+    let stat
+    try { stat = await lstat(path) }
+    catch (error) {
+      if (!create || !missing(error)) throw error
+      try { await mkdir(path) }
+      catch (cause) { if ((cause as NodeJS.ErrnoException).code !== 'EEXIST') throw cause }
+      stat = await lstat(path)
+    }
+    if (stat.isSymbolicLink() || !stat.isDirectory()) fail('UNSAFE_PATH')
+    const canonical = await realpath(path)
+    if (!contained(parent, canonical) || canonical === parent) fail('UNSAFE_PATH')
+    return canonical
+  }
+  async ensureDirectory(logical: string): Promise<string> {
+    try {
+      validateManagedLogicalPath(logical)
+      if (logical.endsWith('/')) fail('UNSAFE_PATH')
+      await this.checkRoot()
+      let parent = this.canonicalRoot
+      for (const part of logical.split('/')) parent = await this.checkedDirectory(parent, part, true)
+      return join(this.root, logical)
+    } catch { fail('UNSAFE_PATH') }
+  }
+  async resolveRuntimeFile(runtime: string, entry: string): Promise<{ canonicalRoot: string; canonicalPreload: string }> {
+    try {
+      validateManagedLogicalPath(runtime)
+      validateManagedLogicalPath(entry)
+      validateManagedLogicalPath(runtime + '/' + entry)
+      if (entry.endsWith('/')) fail('UNSAFE_PATH')
+      await this.checkRoot()
+      let canonicalRoot = this.canonicalRoot
+      for (const part of runtime.split('/')) canonicalRoot = await this.checkedDirectory(canonicalRoot, part, false)
+      const parts = entry.split('/')
+      const file = parts.pop()!
+      let parent = canonicalRoot
+      for (const part of parts) parent = await this.checkedDirectory(parent, part, false)
+      const path = join(parent, file)
+      const stat = await lstat(path)
+      if (stat.isSymbolicLink() || !stat.isFile()) fail('UNSAFE_PATH')
+      const canonicalPreload = await realpath(path)
+      if (!contained(parent, canonicalPreload) || !contained(canonicalRoot, canonicalPreload)) fail('UNSAFE_PATH')
+      return { canonicalRoot, canonicalPreload }
+    } catch { fail('UNSAFE_PATH') }
   }
   async path(...parts: string[]): Promise<string> {
     const logical = parts.join('/'); validateManagedLogicalPath(logical)

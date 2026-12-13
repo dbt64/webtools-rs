@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdtemp, rm, writeFile, readFile, readdir } from 'node:fs/promises'
+import { mkdtemp, rm, writeFile, readFile, readdir, rename, symlink, unlink } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { PluginManager } from './plugin-manager.ts'
@@ -489,6 +489,39 @@ test('cached v3 web plugin skips redundant archive parsing while still rejecting
     () => env.manager.authorizeWebFeature({ pluginId: m.id, featureId: 'hello' }, env.session, () => Promise.resolve()),
     error => error.code === 'INTEGRITY_FAILED',
   )
+  env.manager.close()
+})
+
+test('resolveNodeRuntimePaths rejects junction replacements after authorization even on a preload hash hit', async t => {
+  const env = await setup(t)
+  const m = runtimeV3Manifest({
+    runtime: { kind: 'node', preload: 'runtime/preload.cjs' },
+    compatibility: { platforms: ['win32'], architectures: ['x64'], nodeAbi: process.versions.modules },
+    runtimeFiles: [
+      { path: 'web/index.html', role: 'web', mediaType: 'text/html' },
+      { path: 'runtime/preload.cjs', role: 'node-preload', mediaType: 'text/javascript' },
+    ],
+  })
+  await env.manager.install(runtimeV3Package(m, [
+    { name: 'web/index.html', data: '<!doctype html>' },
+    { name: 'runtime/preload.cjs', data: 'module.exports = {}' },
+  ]), env.session)
+  await env.manager.setEnabled(m.id, true, env.session)
+  const ticket = await env.manager.authorizeWebFeature({ pluginId: m.id, featureId: 'hello' }, env.session, async authority => {
+    const { packageHash, localDataPath } = await env.manager.resolveNodeRuntimePaths(authority)
+    const root = join(env.root, 'plugins')
+    const pkg = join(root, 'runtime', m.id, m.version, packageHash)
+    for (const path of [join(pkg, 'runtime'), pkg, join(root, 'runtime'), localDataPath, join(root, 'local-data')]) {
+      const moved = path + '-moved'
+      await rename(path, moved)
+      await symlink(moved, path, 'junction')
+      try { await assert.rejects(env.manager.resolveNodeRuntimePaths(authority), { code: 'UNSAFE_PATH' }) }
+      finally { await unlink(path); await rename(moved, path) }
+    }
+    authority.revoke()
+    await assert.rejects(env.manager.resolveNodeRuntimePaths(authority), { code: 'OPERATION_FAILED' })
+  })
+  await ticket.completion
   env.manager.close()
 })
 
