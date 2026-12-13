@@ -56,8 +56,8 @@
 
 | 口径 | 指标名 | 起点 | 终点 | 当前值 | 目标 |
 |---|---|---|---|---|---|
-| 内部 trace | `warm_reopen_ms` | `plugin-authorize-start` | `target-window-presented` | **42.32 ms**（阶段 B2，另计剥离 `prepare` 的宿主耗时 33.27 ms），S1 为 63.50 ms（2026-12-12），暖池计划 Phase 4 为 15.93 ms（2026-12-06） | ≤ 25 ms |
-| 外部可见 | `visibleMs`（验收定义） | Rust 提交激活 | Windows 窗口显示事件 `EVENT_OBJECT_SHOW` | **31.71 ms**（阶段 B2），S1 为 54.53 ms（事件复算） | ≤ 80 ms |
+| 内部 trace | `warm_reopen_ms` | `plugin-authorize-start` | `target-window-presented` | **35.54 ms**（阶段 E 60 次合计，剥离 `prepare` 为 26.59 ms）；阶段 B2 为 42.32 ms，S1 为 63.50 ms（2026-12-12），暖池计划 Phase 4 为 15.93 ms（2026-12-06） | ≤ 25 ms |
+| 外部可见 | `visibleMs`（验收定义） | Rust 提交激活 | Windows 窗口显示事件 `EVENT_OBJECT_SHOW` | **27.17 ms**（阶段 E 60 次合计）；阶段 B2 为 31.71 ms，S1 为 54.53 ms（事件复算） | ≤ 80 ms |
 
 **术语对照**：本文件的「阶段 1–4 / S1–S7」与 [暖池计划](2026-12-06-plugin-warm-reopen-optimization-plan.md) 的「Phase 0–4」是两份独立文档，编号不通用。
 
@@ -135,6 +135,17 @@ Windows 发行版，剪贴板 2.0.9、批量重命名 1.0.2。正式 120 次，�
 - [x] 四包水合压力下前台排队 88.65 → 11.41 ms，缩短 87.1%。S6、S2、S3、S5、S7 继续暂缓。
 - [ ] 暖池内部目标仍为 ≤ 25 ms。原组 21 次无可观察 rAF，保持显示器唤醒后补采的内部耗时为 35.13 ms，外部可见 27.79 ms。首帧焦点 22/30，目标仍为 30/30，打开后 DOM 焦点 30/30。
 - [ ] 继续观察冷启 `openedMs` P95 波动。阶段 C 为 936 ms，阶段 D 原组 1007 ms，补采 921 ms。
+
+### 阶段 E：暖池首帧焦点定位与交接恢复
+
+Windows 发行构建，剪贴板 2.0.9，保持显示器唤醒，连续两组各 30 次（合计 60 次暖池 + 60 次配套冷启）全部打开成功，无取消、未完成或时钟错误。
+
+- [x] 隔离探针定位根因：`WM_SETFOCUS` 到达顶层 `Chrome_WidgetWin_1` 时，Chromium 默认将焦点切回顶层外壳 `webContents`，导致已聚焦的插件 `WebContentsView` 短暂失焦。
+- [x] 在 [plugin-window-manager.ts](../electron/plugins/plugin-window-manager.ts#L588) 暖池交接路径监听一次性外壳 `focus` 事件，在回调退出或 [window-startup.ts](../electron/services/window-startup.ts#L52) 原生交接回执到达后立即恢复插件内容区焦点，并保证关闭/撤权/搜索栏可见/非聚焦悬浮窗下不误抢焦。
+- [x] 小探针 DOM 失焦持续时间 P50 从 7.45 ms 降至 1.40 ms（-81.2%）；正式连续两组暖池首帧焦点从 22/30（73.3%）提升至 **57/60（95.0%）**，打开完成后 DOM 焦点 60/60，首帧内容正确 60/60，窗口/视图/Bridge 重建均为 0。
+- [x] 暖池性能无明显退化：外部 Windows 显窗 P50 降至 **27.17 ms**（通过 ≤ 80 ms），打开完成 P50 降至 **43 ms**，内部 `warm_reopen_ms` 为 **35.54 ms**（剥离 `prepare` 为 26.59 ms）；非聚焦悬浮窗（真实 Win32 `WS_EX_NOACTIVATE` 与 Electron `focusable: false`）回归全部通过。
+- [ ] 首帧焦点 57/60 仍未达到 60/60 硬验收，暂以当前方案理性止损：剩余 3 次失焦均落在约 1.40 ms 的跨进程归还窗口内并在下一帧（约 17 ms）全部恢复，受限于 Chromium 双 `WebContents` 的 `WM_SETFOCUS` 切换边界，不为此引入延迟显窗或重构整套外壳。
+- [ ] 暖池内部 `warm_reopen_ms` ≤ 25 ms 目标继续保留记录。
 
 ### 验收方法
 

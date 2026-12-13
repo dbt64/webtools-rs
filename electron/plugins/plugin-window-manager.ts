@@ -87,7 +87,7 @@ export class PluginWindowManager {
     prepareLauncherFocus?(): Promise<boolean>
     focusLauncher?(): Promise<boolean>
     loadChrome?(window: BrowserWindow): Promise<void>
-    presentWindow?(window: BrowserWindow): Promise<void>
+    presentWindow?(window: BrowserWindow, afterSwap?: () => void): Promise<void>
     startupStage?(stage: string): void
     captureStartupContext?(): <T>(action: () => T) => T
     loadMenuOverlay?(view: WebContentsView): Promise<void>
@@ -585,6 +585,26 @@ export class PluginWindowManager {
     this.rememberFocused(entry)
     return entry.window.isFocused()
   }
+  private async presentWarmWindow(entry: WindowEntry, authority: WebFeatureAuthority): Promise<void> {
+    const { window } = entry
+    if (entry.focusable === false || entry.floatingDirect || entry.search.visible) {
+      return this.deps.presentWindow!(window)
+    }
+    // WM_SETFOCUS 可能把已聚焦的插件切回外壳。Chromium 在外壳 focus 回调内
+    // 尚未完成切换，退出回调后或收到原生交接回执时，先到的一方恢复内容焦点。
+    let pending = false
+    const restore = () => {
+      if (!pending) return
+      pending = false
+      if (!entry.closing && this.windows.get(entry.key) === entry && authority.isCurrent()
+        && !entry.search.visible && !window.isDestroyed() && window.isFocused()) entry.runtime.focus()
+    }
+    const shellFocus = () => { pending = true; setImmediate(restore) }
+    const shell = window.webContents
+    shell.once('focus', shellFocus)
+    try { await this.deps.presentWindow!(window, restore) }
+    finally { pending = false; shell.removeListener('focus', shellFocus) }
+  }
   private focusFeatureContent(entry: WindowEntry): void {
     if (entry.search.visible) {
       entry.search = { ...entry.search, focusToken: entry.search.focusToken + 1 }
@@ -962,7 +982,7 @@ export class PluginWindowManager {
           }
           // 原生窗口交接期间就可能绘制首帧，先为复用的内容区设置焦点。
           if (pooled.focusable !== false) this.focusFeatureContent(pooled)
-          if (this.deps.presentWindow) await runInStartupContext(() => this.deps.presentWindow!(pooled!.window))
+          if (this.deps.presentWindow) await runInStartupContext(() => this.presentWarmWindow(pooled!, authority))
           if (pooled.closing || pooled.window.isDestroyed() || this.windows.get(identity) !== pooled || !authority.isCurrent()) {
             return 'cancelled'
           }

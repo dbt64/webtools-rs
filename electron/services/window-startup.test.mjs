@@ -30,9 +30,26 @@ test('unfocusable floating handoff only shows inactive, including native fallbac
         focus() { assert.fail('unexpected focus') },
       }
       await withWindowRequest({ requestId: 'floating', entry: 'hotkey', pluginId: 'demo', startup: 'warm' },
-        () => presentWindow(window, async () => { calls.push('handoff'); return swapped }))
+        () => presentWindow(window, async () => { calls.push('handoff'); return swapped },
+          () => assert.fail('unexpected focus restoration')))
       assert.equal(calls[0], 'handoff')
       assert.ok(calls.includes('inactive'))
+    }
+  })
+})
+
+test('warm focus recovery runs at native acknowledgement before show, never on fallback', async () => {
+  await withTraceEnv(undefined, async () => {
+    for (const swapped of [true, false]) {
+      const calls = []
+      const window = {
+        isDestroyed: () => false, isMinimized: () => false, isFocusable: () => true,
+        setOpacity() { calls.push('opacity') }, showInactive() { calls.push('inactive') },
+        show() { calls.push('show') }, focus() { calls.push('focus') },
+      }
+      await withWindowRequest({ requestId: 'warm', entry: 'hotkey', pluginId: 'demo', startup: 'warm' },
+        () => presentWindow(window, async () => { calls.push('ack'); return swapped }, () => calls.push('restore')))
+      assert.deepEqual(calls, ['ack', swapped ? 'restore' : 'inactive', 'opacity', 'show', 'focus'])
     }
   })
 })

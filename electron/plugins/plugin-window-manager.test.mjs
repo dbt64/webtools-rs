@@ -865,6 +865,63 @@ test('warm pool keeps single hidden zero-authority window across Esc, counts tow
   assert.equal(h.owner.hasSurfaces, false)
 })
 
+test('warm handoff returns shell focus to the plugin before presentation completes', async t => {
+  let during = false
+  const h = focusHarness({ warmPoolTtlMs: 20_000, presentWindow: async (win, afterSwap) => {
+    win.show()
+    if (!during) return
+    win.focus()
+    const focus = t.mock.method(h.runtimes[0], 'focus')
+    win.webContents.emit('focus')
+    assert.equal(focus.mock.callCount(), 0, 'do not reenter Chromium focus dispatch')
+    if (during === 'event') await settleBlur()
+    afterSwap?.()
+    assert.equal(focus.mock.callCount(), 1)
+    await settleBlur()
+    assert.equal(focus.mock.callCount(), 1, 'the event and handoff must not both refocus')
+    focus.mock.restore()
+  } })
+  t.after(() => h.owner.closeAll())
+  await h.open()
+  const win = h.windows[0]
+  const listeners = win.webContents.listenerCount('focus')
+  for (during of ['event', 'ack']) {
+    assert.equal(h.owner.handleEscape(win), true)
+    await settleBlur()
+    await h.open()
+    assert.equal(win.webContents.listenerCount('focus'), listeners)
+  }
+})
+
+test('warm handoff does not redirect focus after revocation or on a non-focusable window', async t => {
+  for (const focusable of [false, true]) {
+    let resume
+    const h = focusHarness({ warmPoolTtlMs: 20_000, presentWindow: async (win, afterSwap) => {
+      if (!resume) { win.show(); return }
+      if (!focusable) assert.equal(afterSwap, undefined)
+      const focus = t.mock.method(h.runtimes[0], 'focus')
+      win.webContents.emit('focus')
+      resume.revoke()
+      afterSwap?.()
+      await settleBlur()
+      assert.equal(focus.mock.callCount(), 0)
+    } })
+    t.after(() => h.owner.closeAll())
+    const make = () => {
+      const auth = h.makeAuthority()
+      auth.snapshot.manifest.features[0].presentation.focusable = focusable
+      return auth
+    }
+    await h.owner.open(make())
+    const win = h.windows[0]
+    assert.equal(h.owner.handleEscape(win), true)
+    await settleBlur()
+    resume = make()
+    assert.equal(await h.owner.open(resume), 'cancelled')
+    assert.equal(win.webContents.listenerCount('focus'), 0)
+  }
+})
+
 test('warm resume reuses the verified feature icon and restores a changed native title only', async t => {
   const h = focusHarness({ warmPoolTtlMs: 20_000 })
   t.after(() => h.owner.closeAll())

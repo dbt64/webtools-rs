@@ -593,7 +593,7 @@ async function executeNativeManagerCommand(message: NativeManagerEnvelope): Prom
   await openTranslation2Window(command.requestId, command.text, command.source ?? 'launcher', command.handoffRequestId)
 }
 
-async function presentPluginWindow(window: BrowserWindow): Promise<void> {
+async function presentPluginWindow(window: BrowserWindow, afterSwap?: () => void): Promise<void> {
   if (window === managerWindow) traceWindowStartup('manager-page-usable')
   await presentWindow(window, async (requestId, target) => {
     const client = nativeManagerClient
@@ -604,7 +604,7 @@ async function presentPluginWindow(window: BrowserWindow): Promise<void> {
       } catch (error) { if (client.isConnected) throw error }
     }
     return false
-  })
+  }, afterSwap)
 }
 
 async function openTranslation2Window(requestId: string, text: string | null, entry = 'manager', handoffRequestId = requestId): Promise<void> {

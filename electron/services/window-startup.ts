@@ -50,7 +50,7 @@ export async function loadWindowShell(window: BrowserWindow, load: () => Promise
 }
 
 export async function presentWindow(window: BrowserWindow,
-  completeHandoff: (requestId: string, window: BrowserWindow) => Promise<boolean>): Promise<void> {
+  completeHandoff: (requestId: string, window: BrowserWindow) => Promise<boolean>, afterSwap?: () => void): Promise<void> {
   const context = request.getStore()
   if (context?.presented === window) return
   if (window.isDestroyed()) throw new Error('Plugin window closed before presentation.')
@@ -58,6 +58,7 @@ export async function presentWindow(window: BrowserWindow,
   // one Win32 batch. It validates ownership and never caches the HWND.
   const swapped = context ? await completeHandoff(context.requestId, window) : false
   if (window.isDestroyed()) return
+  if (swapped && afterSwap && window.isFocusable()) afterSwap()
   if (window.isMinimized()) window.restore()
   if (!swapped) window.showInactive()
   // NativeHost reveals the staged Electron HWND while hiding WPF. Keep
