@@ -35,7 +35,7 @@ function focusHarness({ deferRuntimeOpen = false, shellSetsOpacity = false, warm
   const runtimeVisibility = []
   class Window extends EventEmitter {
     constructor(options) { super(); this.options = options; this.visible = false; this.focused = false; this.minimized = false; this.destroyed = false; this.opacity = 1; this.showInactiveCalls = 0; this.showCalls = 0; this.focusCalls = 0;
-      this.webContents = Object.assign(new EventEmitter(), { setWindowOpenHandler() {}, isDestroyed() { return false }, send() {} }); windows.push(this) }
+      this.webContents = Object.assign(new EventEmitter(), { setWindowOpenHandler() {}, isDestroyed() { return false }, send() {}, focus() {} }); windows.push(this) }
     isDestroyed() { return this.destroyed }
     isMinimized() { return this.minimized }
     isMaximized() { return false }
@@ -920,6 +920,205 @@ test('warm handoff does not redirect focus after revocation or on a non-focusabl
     assert.equal(await h.owner.open(resume), 'cancelled')
     assert.equal(win.webContents.listenerCount('focus'), 0)
   }
+})
+
+test('warm handoff retries content focus on afterSwap when window.isFocused() was false during setImmediate', async t => {
+  let resuming = false
+  let checked = false
+  const h = focusHarness({ warmPoolTtlMs: 20_000, presentWindow: async (win, afterSwap) => {
+    win.show()
+    if (!resuming) return
+    const focus = t.mock.method(h.runtimes[0], 'focus')
+    // 窗口此时尚未被标记为 focused，但外壳已经收到 focus 事件
+    assert.equal(win.isFocused(), false)
+    win.webContents.emit('focus')
+    await settleBlur()
+    assert.equal(focus.mock.callCount(), 0, 'unfocused setImmediate attempt must not call runtime.focus()')
+    // 窗口随后真正获得焦点，原生交接回执到达，应允许重试一次
+    win.focus()
+    assert.equal(win.isFocused(), true)
+    afterSwap?.()
+    assert.equal(focus.mock.callCount(), 1, 'afterSwap must retry and restore plugin content focus once')
+    // 再次触发恢复机会，不得重复调用
+    afterSwap?.()
+    await settleBlur()
+    assert.equal(focus.mock.callCount(), 1, 'subsequent restore attempts must not refocus twice')
+    checked = true
+    focus.mock.restore()
+  } })
+  t.after(() => h.owner.closeAll())
+  await h.open()
+  const win = h.windows[0]
+  assert.equal(h.owner.handleEscape(win), true)
+  await settleBlur()
+  resuming = true
+  assert.equal(await h.open(), 'opened')
+  assert.equal(checked, true)
+  assert.equal(win.webContents.listenerCount('focus'), 0)
+})
+
+test('warm handoff revocation blocks focus restore even when the window is focused', async t => {
+  let resume
+  let checked = false
+  const h = focusHarness({ warmPoolTtlMs: 20_000, presentWindow: async (win, afterSwap) => {
+    win.show()
+    if (!resume) return
+    // 确保窗口处于真实聚焦、未关闭、未销毁且搜索栏不可见，使测试真正依赖 authority.isCurrent()
+    win.focus()
+    assert.equal(win.isFocused(), true)
+    assert.equal(win.isDestroyed(), false)
+    assert.equal(h.owner.getChromeState(win)?.search.visible, false)
+    const focus = t.mock.method(h.runtimes[0], 'focus')
+    win.webContents.emit('focus')
+    resume.revoke()
+    assert.equal(resume.isCurrent(), false)
+    afterSwap?.()
+    await settleBlur()
+    assert.equal(focus.mock.callCount(), 0, 'revoked authority must block focus restore even when focused')
+    checked = true
+    focus.mock.restore()
+  } })
+  t.after(() => h.owner.closeAll())
+  await h.owner.open(h.makeAuthority())
+  const win = h.windows[0]
+  assert.equal(h.owner.handleEscape(win), true)
+  await settleBlur()
+  resume = h.makeAuthority()
+  assert.equal(await h.owner.open(resume), 'cancelled')
+  assert.equal(checked, true)
+  assert.equal(win.webContents.listenerCount('focus'), 0)
+})
+
+test('warm handoff does not refocus or leak listeners when the window closes or is destroyed before restore', async t => {
+  for (const mode of ['close', 'destroy']) {
+    let resuming = false
+    let checked = false
+    const h = focusHarness({ warmPoolTtlMs: 20_000, presentWindow: async (win, afterSwap) => {
+      win.show()
+      if (!resuming) return
+      win.focus()
+      const focus = t.mock.method(h.runtimes[0], 'focus')
+      win.webContents.emit('focus')
+      if (mode === 'close') await h.owner.closePlugin('org.example.focus')
+      else win.destroy()
+      afterSwap?.()
+      await settleBlur()
+      assert.equal(focus.mock.callCount(), 0, `${mode} before restore must not refocus`)
+      checked = true
+      focus.mock.restore()
+    } })
+    t.after(() => h.owner.closeAll())
+    await h.open()
+    const win = h.windows[0]
+    assert.equal(h.owner.handleEscape(win), true)
+    await settleBlur()
+    resuming = true
+    assert.equal(await h.open(), 'cancelled')
+    assert.equal(checked, true)
+    assert.equal(win.webContents.listenerCount('focus'), 0)
+  }
+})
+
+test('warm handoff does not steal focus from the host search bar when search becomes visible before restore', async t => {
+  let resuming = false
+  let checked = false
+  const h = focusHarness({ warmPoolTtlMs: 20_000, presentWindow: async (win, afterSwap) => {
+    win.show()
+    if (!resuming) return
+    win.focus()
+    assert.equal(win.isFocused(), true)
+    const focus = t.mock.method(h.runtimes[0], 'focus')
+    win.webContents.emit('focus')
+    assert.equal(h.owner.applySearchUi(win, { type: 'show', placeholder: 'Search' }), null)
+    assert.equal(h.owner.getChromeState(win)?.search.visible, true)
+    afterSwap?.()
+    await settleBlur()
+    assert.equal(focus.mock.callCount(), 0, 'visible host search bar must block plugin content refocus')
+    checked = true
+    focus.mock.restore()
+  } })
+  t.after(() => h.owner.closeAll())
+  await h.open()
+  const win = h.windows[0]
+  assert.equal(h.owner.handleEscape(win), true)
+  await settleBlur()
+  resuming = true
+  assert.equal(await h.open(), 'opened')
+  assert.equal(checked, true)
+  assert.equal(win.webContents.listenerCount('focus'), 0)
+})
+
+test('warm handoff deduplicates focus restore across event-first, ack-first, and delayed-focus orders and bypasses floatingDirect', async t => {
+  for (const order of ['event-first', 'ack-first', 'ack-before-focus']) {
+    let resuming = false
+    let checked = false
+    const h = focusHarness({ warmPoolTtlMs: 20_000, presentWindow: async (win, afterSwap) => {
+      win.show()
+      if (!resuming) return
+      const focus = t.mock.method(h.runtimes[0], 'focus')
+      if (order === 'event-first') {
+        win.focus()
+        win.webContents.emit('focus')
+        await settleBlur()
+        assert.equal(focus.mock.callCount(), 1)
+        afterSwap?.()
+        await settleBlur()
+        assert.equal(focus.mock.callCount(), 1)
+      } else if (order === 'ack-first') {
+        win.focus()
+        win.webContents.emit('focus')
+        afterSwap?.()
+        assert.equal(focus.mock.callCount(), 1)
+        await settleBlur()
+        assert.equal(focus.mock.callCount(), 1)
+      } else {
+        assert.equal(win.isFocused(), false)
+        win.webContents.emit('focus')
+        afterSwap?.()
+        assert.equal(focus.mock.callCount(), 0)
+        win.focus()
+        await settleBlur()
+        assert.equal(focus.mock.callCount(), 1)
+        afterSwap?.()
+        assert.equal(focus.mock.callCount(), 1)
+      }
+      checked = true
+      focus.mock.restore()
+    } })
+    t.after(() => h.owner.closeAll())
+    await h.open()
+    const win = h.windows[0]
+    assert.equal(h.owner.handleEscape(win), true)
+    await settleBlur()
+    resuming = true
+    assert.equal(await h.open(), 'opened')
+    assert.equal(checked, true)
+    assert.equal(win.webContents.listenerCount('focus'), 0)
+  }
+
+  // floatingDirect 保持静默绕过，不绑定 afterSwap 与外壳焦点恢复监听
+  let floatingResuming = false
+  let floatingChecked = false
+  const hf = focusHarness({ warmPoolTtlMs: 20_000, presentWindow: async (win, afterSwap) => {
+    win.showInactive()
+    if (!floatingResuming) return
+    assert.equal(afterSwap, undefined)
+    assert.equal(win.webContents.listenerCount('focus'), 0)
+    floatingChecked = true
+  } })
+  t.after(() => hf.owner.closeAll())
+  const makeFloating = () => {
+    const auth = hf.makeAuthority({ blurBehavior: 'background' })
+    auth.snapshot.manifest.features[0].presentation = { type: 'window', windowStyle: 'floating', blurBehavior: 'background' }
+    return auth
+  }
+  await hf.owner.open(makeFloating())
+  const fwin = hf.windows[0]
+  assert.equal(hf.owner.handleEscape(fwin), true)
+  await settleBlur()
+  floatingResuming = true
+  assert.equal(await hf.owner.open(makeFloating()), 'opened')
+  assert.equal(floatingChecked, true)
 })
 
 test('warm resume reuses the verified feature icon and restores a changed native title only', async t => {

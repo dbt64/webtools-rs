@@ -595,9 +595,14 @@ export class PluginWindowManager {
     let pending = false
     const restore = () => {
       if (!pending) return
+      if (entry.closing || this.windows.get(entry.key) !== entry || !authority.isCurrent()
+        || entry.search.visible || window.isDestroyed()) {
+        pending = false
+        return
+      }
+      if (!window.isFocused()) return
       pending = false
-      if (!entry.closing && this.windows.get(entry.key) === entry && authority.isCurrent()
-        && !entry.search.visible && !window.isDestroyed() && window.isFocused()) entry.runtime.focus()
+      entry.runtime.focus()
     }
     const shellFocus = () => { pending = true; setImmediate(restore) }
     const shell = window.webContents
