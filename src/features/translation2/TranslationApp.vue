@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch, toRaw } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import {
   AlertTriangle,
   ArrowLeft,
@@ -28,25 +28,20 @@ import logoDark from '@/assets/brand/logo-dark.svg'
 import logoLight from '@/assets/brand/logo-light.svg'
 import { applyTheme } from '@/shared/theme.ts'
 import { TRANSLATION_LANGUAGES, type TranslationLanguageCode, type TranslationSourceLanguage } from '@/shared/translation-contracts.ts'
-import { isAIProviderId } from '@/shared/ai-config.ts'
 import TranslationServiceEditor from './TranslationServiceEditor.vue'
 import type { AIProviderId } from '@/shared/ai-config.ts'
 import type { Translation2Bootstrap } from '@/shared/translation2-ipc.ts'
-import type {
-  Translation2ServiceSelection,
-  Translation2TabSelection,
-  Translation2WebsiteProviderId,
-  Translation2WorkspaceSettings,
-} from '@/shared/translation2-contracts.ts'
-import { parseTranslation2ImportedApiDefinition } from '@/shared/translation2-contracts.ts'
+import type { Translation2TabSelection, Translation2WebsiteProviderId } from '@/shared/translation2-contracts.ts'
 import {
   applyTranslation2Open,
   buildTranslation2ServiceGroups,
   buildTranslation2Tabs,
   createTranslation2ViewState,
-  isTranslation2RequestCurrent,
-  translation2ResultKey,
 } from './translation2-view-model.ts'
+import { buildTranslation2ProviderCards } from './translation2-provider-cards.ts'
+import { useTranslationRequest } from './useTranslationRequest.ts'
+import { useTranslationWorkspace } from './useTranslationWorkspace.ts'
+import { useImportedTranslationServices } from './useImportedTranslationServices.ts'
 
 const props = defineProps<{ initialBootstrap: Translation2Bootstrap | null }>()
 const bootstrap = ref(props.initialBootstrap)
@@ -60,26 +55,8 @@ const editorTarget = ref('')
 const openSelect = ref<'src' | 'tgt' | 'srv' | null>(null)
 const copied = ref(false)
 const initCopied = ref(false)
-const importPanelOpen = ref(false)
-const importFile = ref<HTMLInputElement | null>(null)
-const importedDefinition = ref<unknown | null>(null)
-const importedFileName = ref('')
-const importedName = ref('')
-const importedSecret = ref('')
-const importedSecretVisible = ref(false)
-const importedTested = ref(false)
-const importedBusy = ref(false)
-const importedMessage = ref('')
-const importedIsError = ref(false)
-const editingServiceId = ref('')
-const editingName = ref('')
-const editingSecret = ref('')
-const editingSecretVisible = ref(false)
 const websiteSyncNotice = ref('')
 const websiteStatus = ref<{ providerId: string; phase: string; message: string } | null>(null)
-const draggingWebsiteId = ref<Translation2WebsiteProviderId | null>(null)
-const dropTargetWebsiteId = ref<Translation2WebsiteProviderId | null>(null)
-const dropAfterWebsite = ref(false)
 const websitePane = ref<HTMLElement | null>(null)
 const sourceLanguage = ref<TranslationSourceLanguage>(props.initialBootstrap?.languageDefaults.sourceLanguage ?? 'auto')
 const targetLanguage = ref<TranslationLanguageCode>(props.initialBootstrap?.languageDefaults.targetLanguage ?? 'zh-CN')
@@ -88,127 +65,115 @@ const state = reactive(createTranslation2ViewState(props.initialBootstrap?.open 
 let removeOpened: (() => void) | undefined
 let removeWebsiteState: (() => void) | undefined
 let tabRevision = 0
-let settingsWrite: Promise<void> = Promise.resolve()
 let tabSelectionPending = false
-let importedDraftRevision = 0
-let importedTestedRevision = -1
 let websiteResizeObserver: ResizeObserver | undefined
-let autoTranslateTimer: ReturnType<typeof window.setTimeout> | undefined
-let lastAutoTranslateSignature = ''
-let lastCompletedResultKey = ''
 
 const workspace = computed(() => bootstrap.value?.settings)
 const tabs = computed(() => (bootstrap.value ? buildTranslation2Tabs(bootstrap.value.settings, bootstrap.value.websites) : []))
-const orderedWebsites = computed(() => workspace.value?.websiteOrder.flatMap(id => bootstrap.value?.websites.find(provider => provider.id === id) ?? []) ?? [])
-const visibleWebsiteCount = computed(() => workspace.value?.visibleWebsiteIds.length ?? 0)
 const serviceGroups = computed(() => (bootstrap.value ? buildTranslation2ServiceGroups(bootstrap.value.settings, bootstrap.value.aiProviders, bootstrap.value.machineConfigured) : []))
-const importedServices = computed(() => workspace.value?.machineServices.filter(item => !item.builtIn) ?? [])
-const definitionSummary = computed(() => {
-  if (!importedDefinition.value || typeof importedDefinition.value !== 'object') return null
-  const value = importedDefinition.value as Record<string, unknown>
-  return {
-    name: typeof value.name === 'string' ? value.name : '',
-    endpoint: typeof value.endpoint === 'string' ? value.endpoint : '',
-    auth: value.auth && typeof value.auth === 'object' && 'kind' in value.auth ? String((value.auth as Record<string, unknown>).kind) : '',
-  }
-})
-const selectedServiceValue = computed({
-  get: () => {
-    const selected = workspace.value?.selectedService
-    return selected ? (selected.kind === 'ai' ? `ai:${selected.providerId}` : `machine:${selected.instanceId}`) : ''
-  },
-  set: value => { void selectService(value) },
-})
-const selectedCatalogService = computed(() => {
-  const selected = workspace.value?.selectedService
-  if (!selected) return ''
-  if (selected.kind === 'ai') return `ai:${selected.providerId}`
-  const service = workspace.value?.machineServices.find(item => item.id === selected.instanceId)
-  return service?.adapterId === 'deepl' ? 'deepl' : ''
-})
 const busy = computed(() => state.request !== null)
 const activeTab = computed(() => workspace.value?.activeTab ?? { kind: 'webtools' as const })
 const activeTabId = computed(() => (activeTab.value.kind === 'webtools' ? 'webtools' : activeTab.value.providerId))
 const activeWebsiteName = computed(() => tabs.value.find(tab => tab.id === activeTabId.value)?.label ?? '网站')
 const canTranslate = computed(() => state.sourceText.trim().length > 0 && state.sourceText.length <= 20_000 && !busy.value)
-const activeProviderItem = computed(() => serviceGroups.value.flatMap(group => group.items).find(item => item.id === selectedServiceValue.value) ?? null)
-const activeProviderLabel = computed(() => activeProviderItem.value?.label ?? '未选择服务')
 const languages = TRANSLATION_LANGUAGES.map(item => ({ value: item.code, label: item.label }))
 const sourceLangLabel = computed(() => (sourceLanguage.value === 'auto' ? '自动识别' : languages.find(l => l.value === sourceLanguage.value)?.label ?? sourceLanguage.value))
 const targetLangLabel = computed(() => languages.find(l => l.value === targetLanguage.value)?.label ?? targetLanguage.value)
-const providerCards = computed(() => {
-  if (!bootstrap.value) return []
-  const aiCards = bootstrap.value.aiProviders.map(p => ({
-    id: `ai:${p.id}`,
-    editTarget: p.id,
-    badge: p.id === 'custom' ? 'API' : p.name.slice(0, 2).toUpperCase(),
-    name: p.name,
-    model: p.model || '未设置模型',
-    configured: p.configured,
-    note: p.id === 'custom' ? '自定义 OpenAI 兼容地址' : '共享 AI 凭据互通',
-  }))
-  const machineItems = serviceGroups.value.find(g => g.kind === 'machine')?.items ?? []
-  const machineCards = machineItems.map(item => {
-    const rawId = item.id.slice('machine:'.length)
-    const svc = workspace.value?.machineServices.find(m => m.id === rawId)
-    const isDeepL = svc?.adapterId === 'deepl'
-    const isBuiltin = svc?.builtIn ?? false
-    return {
-      id: item.id,
-      editTarget: isDeepL ? `deepl:${rawId}` : '',
-      badge: isBuiltin ? 'MM' : isDeepL ? 'DL' : 'API',
-      name: item.label,
-      model: isBuiltin ? '免配置内置' : isDeepL ? 'DeepL API' : '自定义 JSON',
-      configured: item.configured,
-      note: isBuiltin ? '零配置内置 · 每次 <= 500 字节' : isDeepL ? '机器翻译实例' : '自定义接口映射',
-    }
-  })
-  return [...aiCards, ...machineCards]
+const providerCards = computed(() => buildTranslation2ProviderCards(bootstrap.value, serviceGroups.value))
+
+const {
+  draggingWebsiteId,
+  dropTargetWebsiteId,
+  dropAfterWebsite,
+  orderedWebsites,
+  visibleWebsiteCount,
+  selectedServiceValue,
+  selectedCatalogService,
+  applyWorkspace,
+  updateWorkspace,
+  selectService,
+  toggleWebsite,
+  startWebsiteDrag,
+  dragOverWebsite,
+  dropWebsite,
+  endWebsiteDrag,
+  reorderWebsite,
+  moveWebsiteByKeyboard,
+  handleProviderTabKeydown,
+  restoreDefaults,
+} = useTranslationWorkspace({
+  bootstrap,
+  workspace,
+  activeTab,
+  state,
+  selectTab,
+  scheduleAutoTranslate: reuseCompleted => scheduleAutoTranslate(reuseCompleted),
+})
+
+const activeProviderItem = computed(() => serviceGroups.value.flatMap(group => group.items).find(item => item.id === selectedServiceValue.value) ?? null)
+const activeProviderLabel = computed(() => activeProviderItem.value?.label ?? '未选择服务')
+
+const {
+  clearAutoTranslateTimer,
+  cancelPendingTranslation,
+  scheduleAutoTranslate,
+  translate,
+  cancel,
+  sourceChanged,
+  pickSourceLanguage,
+  pickTargetLanguage,
+  swapLanguages,
+  pasteFromClipboard,
+  clearSourceText,
+  copyResult,
+} = useTranslationRequest({
+  state,
+  sourceLanguage,
+  targetLanguage,
+  selectedServiceValue,
+  activeTab,
+  canTranslate,
+  copied,
+  openSelect,
+})
+
+const {
+  importPanelOpen,
+  importFile,
+  importedDefinition,
+  importedFileName,
+  importedName,
+  importedSecret,
+  importedSecretVisible,
+  importedTested,
+  importedBusy,
+  importedMessage,
+  importedIsError,
+  editingServiceId,
+  editingName,
+  editingSecret,
+  editingSecretVisible,
+  importedServices,
+  definitionSummary,
+  chooseDefinition,
+  importedSecretEdited,
+  testImportedDraft,
+  saveImported,
+  testImported,
+  toggleImported,
+  beginEditImported,
+  saveImportedEdit,
+  deleteImported,
+} = useImportedTranslationServices({
+  bootstrap,
+  workspace,
+  applyWorkspace,
+  scheduleAutoTranslate,
+  serviceSaved,
 })
 
 function replaceState(next: ReturnType<typeof createTranslation2ViewState>): void {
   Object.assign(state, next)
-}
-
-function cancelPendingTranslation(): void {
-  if (autoTranslateTimer !== undefined) {
-    window.clearTimeout(autoTranslateTimer)
-    autoTranslateTimer = undefined
-  }
-  const request = state.request
-  if (request) void window.translation2.cancel(request.id)
-  state.request = null
-  state.contentGeneration += 1
-}
-
-function invalidateResult(): void {
-  cancelPendingTranslation()
-  state.result = ''
-  state.error = ''
-  copied.value = false
-}
-
-function resultKey(): string {
-  return translation2ResultKey(state.sourceText, sourceLanguage.value, targetLanguage.value, selectedServiceValue.value)
-}
-
-function translationSignature(): string {
-  return JSON.stringify([
-    state.openGeneration, state.contentGeneration, state.sourceText.trim(),
-    sourceLanguage.value, targetLanguage.value, selectedServiceValue.value,
-  ])
-}
-
-function scheduleAutoTranslate(reuseCompleted = false): void {
-  if (reuseCompleted && state.result && lastCompletedResultKey === resultKey()) return
-  invalidateResult()
-  if (activeTab.value.kind !== 'webtools' || !canTranslate.value) return
-  const signature = translationSignature()
-  autoTranslateTimer = window.setTimeout(() => {
-    autoTranslateTimer = undefined
-    if (signature !== translationSignature() || !canTranslate.value || signature === lastAutoTranslateSignature) return
-    void translate(true)
-  }, 500)
 }
 
 function publishWebsiteBounds(): void {
@@ -267,158 +232,6 @@ async function selectTab(tab: Translation2TabSelection, force = false): Promise<
   if (tab.kind === 'webtools') scheduleAutoTranslate(true)
 }
 
-async function toggleWebsite(providerId: Translation2WebsiteProviderId, visible: boolean): Promise<void> {
-  if (!visible && activeTab.value.kind === 'website' && activeTab.value.providerId === providerId) {
-    await selectTab({ kind: 'webtools' })
-  }
-  return updateWorkspace(next => {
-    next.visibleWebsiteIds = visible
-      ? [...new Set([...next.visibleWebsiteIds, providerId])].sort((a, b) => next.websiteOrder.indexOf(a) - next.websiteOrder.indexOf(b))
-      : next.visibleWebsiteIds.filter(id => id !== providerId)
-  })
-}
-
-function startWebsiteDrag(event: DragEvent, providerId: Translation2WebsiteProviderId): void {
-  draggingWebsiteId.value = providerId
-  dropTargetWebsiteId.value = null
-  if (!event.dataTransfer) return
-  event.dataTransfer.effectAllowed = 'move'
-  event.dataTransfer.setData('text/plain', providerId)
-}
-
-function dragOverWebsite(event: DragEvent, providerId: Translation2WebsiteProviderId): void {
-  if (!draggingWebsiteId.value) return
-  if (draggingWebsiteId.value === providerId) {
-    dropTargetWebsiteId.value = null
-    dropAfterWebsite.value = false
-    return
-  }
-  event.preventDefault()
-  if (event.dataTransfer) event.dataTransfer.dropEffect = 'move'
-  dropTargetWebsiteId.value = providerId
-  const target = event.currentTarget
-  if (!(target instanceof HTMLElement)) return
-  const bounds = target.getBoundingClientRect()
-  dropAfterWebsite.value = target.classList.contains('provider-tab')
-    ? event.clientX >= bounds.left + bounds.width / 2
-    : event.clientY >= bounds.top + bounds.height / 2
-}
-
-function dropWebsite(event: DragEvent, targetId: Translation2WebsiteProviderId, visibleOnly: boolean): void {
-  event.preventDefault()
-  const requestedId = event.dataTransfer?.getData('text/plain') ?? ''
-  const sourceId = workspace.value?.websiteOrder.find(id => id === requestedId) ?? draggingWebsiteId.value
-  const target = event.currentTarget
-  const bounds = target instanceof HTMLElement ? target.getBoundingClientRect() : null
-  const horizontal = target instanceof HTMLElement && target.classList.contains('provider-tab')
-  const after = bounds
-    ? (horizontal ? event.clientX >= bounds.left + bounds.width / 2 : event.clientY >= bounds.top + bounds.height / 2)
-    : false
-  if (sourceId) void reorderWebsite(sourceId, targetId, after, visibleOnly)
-  endWebsiteDrag()
-}
-
-function endWebsiteDrag(): void {
-  draggingWebsiteId.value = null
-  dropTargetWebsiteId.value = null
-  dropAfterWebsite.value = false
-}
-
-function reorderWebsite(
-  sourceId: Translation2WebsiteProviderId,
-  targetId: Translation2WebsiteProviderId,
-  after: boolean,
-  visibleOnly: boolean,
-): Promise<void> {
-  if (sourceId === targetId) return Promise.resolve()
-  return updateWorkspace(next => {
-    const order = visibleOnly
-      ? next.websiteOrder.filter(id => next.visibleWebsiteIds.includes(id))
-      : [...next.websiteOrder]
-    const sourceIndex = order.indexOf(sourceId)
-    if (sourceIndex < 0 || !order.includes(targetId)) return
-    order.splice(sourceIndex, 1)
-    const targetIndex = order.indexOf(targetId)
-    order.splice(targetIndex + Number(after), 0, sourceId)
-    if (visibleOnly) {
-      let visibleIndex = 0
-      next.websiteOrder = next.websiteOrder.map(id => (next.visibleWebsiteIds.includes(id) ? order[visibleIndex++] : id))
-    } else {
-      next.websiteOrder = order
-    }
-    next.visibleWebsiteIds.sort((left, right) => next.websiteOrder.indexOf(left) - next.websiteOrder.indexOf(right))
-  })
-}
-
-function moveWebsiteByKeyboard(event: KeyboardEvent, providerId: Translation2WebsiteProviderId, visibleOnly: boolean): void {
-  if (event.target !== event.currentTarget || !event.ctrlKey || !event.shiftKey || !['ArrowLeft', 'ArrowRight'].includes(event.key)) return
-  event.preventDefault()
-  const settings = workspace.value
-  if (!settings) return
-  const order = visibleOnly
-    ? settings.websiteOrder.filter(id => settings.visibleWebsiteIds.includes(id))
-    : settings.websiteOrder
-  const index = order.indexOf(providerId)
-  const direction = event.key === 'ArrowLeft' ? -1 : 1
-  const targetId = order[index + direction]
-  if (targetId) void reorderWebsite(providerId, targetId, direction > 0, visibleOnly)
-}
-
-function handleProviderTabKeydown(event: KeyboardEvent, tab: (typeof tabs.value)[number]): void {
-  if (tab.kind === 'website' && event.ctrlKey && event.shiftKey && ['ArrowLeft', 'ArrowRight'].includes(event.key)) {
-    moveWebsiteByKeyboard(event, tab.id as Translation2WebsiteProviderId, true)
-    return
-  }
-  if (!['ArrowLeft', 'ArrowRight'].includes(event.key) || event.altKey || event.ctrlKey || event.metaKey) return
-  const tablist = event.currentTarget instanceof HTMLElement ? event.currentTarget.parentElement : null
-  const elements = Array.from(tablist?.querySelectorAll<HTMLButtonElement>('[role="tab"]') ?? [])
-  const index = elements.indexOf(event.currentTarget as HTMLButtonElement)
-  if (index < 0 || elements.length < 2) return
-  event.preventDefault()
-  const direction = event.key === 'ArrowLeft' ? -1 : 1
-  elements[(index + direction + elements.length) % elements.length]?.focus()
-}
-
-function updateWorkspace(change: (settings: Translation2WorkspaceSettings) => void): Promise<void> {
-  const operation = settingsWrite.then(async () => {
-    if (!workspace.value) return
-    const next = structuredClone(toRaw(workspace.value))
-    change(next)
-    const result = await window.translation2.updateSettings(next)
-    if (!result.ok) {
-      state.error = result.error.message
-      return
-    }
-    applyWorkspace(result.data)
-  }).catch(() => {
-    state.error = '设置未能保存，请重试。'
-  })
-  settingsWrite = operation
-  return operation
-}
-
-function applyWorkspace(settings: Translation2WorkspaceSettings, configured?: Record<string, boolean>): void {
-  if (!bootstrap.value) return
-  bootstrap.value = {
-    ...bootstrap.value,
-    settings,
-    machineConfigured: configured ?? bootstrap.value.machineConfigured,
-  }
-}
-
-async function selectService(value: string): Promise<void> {
-  if (value === selectedServiceValue.value) return
-  let selected: Translation2ServiceSelection | null = null
-  if (value.startsWith('machine:')) selected = { kind: 'machine', instanceId: value.slice('machine:'.length) }
-  if (value.startsWith('ai:')) {
-    const providerId = value.slice('ai:'.length)
-    if (isAIProviderId(providerId)) selected = { kind: 'ai', providerId }
-  }
-  if (!selected) return
-  await updateWorkspace(next => { next.selectedService = selected! })
-  scheduleAutoTranslate()
-}
-
 function pickEngineFromMenu(item: { id: string; configured: boolean }): void {
   openSelect.value = null
   if (!item.configured) {
@@ -431,304 +244,10 @@ function pickEngineFromMenu(item: { id: string; configured: boolean }): void {
   void selectService(item.id)
 }
 
-async function translate(automatic = false): Promise<void> {
-  if (autoTranslateTimer !== undefined) {
-    window.clearTimeout(autoTranslateTimer)
-    autoTranslateTimer = undefined
-  }
-  if (!canTranslate.value) return
-  const signature = translationSignature()
-  const completedKey = resultKey()
-  if (automatic && signature === lastAutoTranslateSignature) return
-  if (automatic) lastAutoTranslateSignature = signature
-  const token = { id: crypto.randomUUID(), contentGeneration: state.contentGeneration }
-  state.request = token
-  state.result = ''
-  state.error = ''
-  let result: Awaited<ReturnType<typeof window.translation2.translate>>
-  try {
-    result = await window.translation2.translate({
-      requestId: token.id,
-      text: state.sourceText,
-      sourceLanguage: sourceLanguage.value,
-      targetLanguage: targetLanguage.value,
-    })
-  } catch {
-    if (!isTranslation2RequestCurrent(state, token)) return
-    state.request = null
-    state.error = '翻译请求未完成，请检查网络和当前服务配置后重试。'
-    return
-  }
-  if (!isTranslation2RequestCurrent(state, token)) return
-  state.request = null
-  if (result.ok) {
-    state.result = result.data.translation
-    lastCompletedResultKey = completedKey
-  } else {
-    state.error = result.error.message
-  }
-}
-
-async function cancel(): Promise<void> {
-  const request = state.request
-  if (!request) return
-  state.request = null
-  await window.translation2.cancel(request.id)
-}
-
-function sourceChanged(): void { scheduleAutoTranslate() }
-function languageChanged(): void { scheduleAutoTranslate() }
-
-function pickSourceLanguage(code: TranslationSourceLanguage): void {
-  openSelect.value = null
-  if (sourceLanguage.value === code) return
-  sourceLanguage.value = code
-  languageChanged()
-}
-
-function pickTargetLanguage(code: TranslationLanguageCode): void {
-  openSelect.value = null
-  if (targetLanguage.value === code) return
-  targetLanguage.value = code
-  languageChanged()
-}
-
-function swapLanguages(): void {
-  if (sourceLanguage.value === 'auto') return
-  const source = sourceLanguage.value
-  sourceLanguage.value = targetLanguage.value
-  targetLanguage.value = source
-  scheduleAutoTranslate()
-}
-
-async function pasteFromClipboard(): Promise<void> {
-  try {
-    const text = await navigator.clipboard.readText()
-    if (!text) return
-    state.sourceText = text.slice(0, 20_000)
-    sourceChanged()
-  } catch {
-    // Ignore clipboard read denial
-  }
-}
-
-function clearSourceText(): void {
-  state.sourceText = ''
-  invalidateResult()
-}
-
-async function copyResult(): Promise<void> {
-  if (!state.result) return
-  await navigator.clipboard.writeText(state.result)
-  copied.value = true
-  window.setTimeout(() => { copied.value = false }, 1200)
-}
-
 async function copyInitError(): Promise<void> {
   await navigator.clipboard.writeText(`TRANSLATION2_BOOTSTRAP_FAILED: ${fatalError.value || 'Translation 2.0 暂不可用。'}`)
   initCopied.value = true
   window.setTimeout(() => { initCopied.value = false }, 1400)
-}
-
-async function restoreDefaults(): Promise<void> {
-  await settingsWrite
-  if (activeTab.value.kind === 'website') await selectTab({ kind: 'webtools' })
-  const result = await window.translation2.restoreDefaults()
-  if (!result.ok) {
-    state.error = result.error.message
-    return
-  }
-  applyWorkspace(result.data)
-  scheduleAutoTranslate()
-}
-
-async function chooseDefinition(event: Event): Promise<void> {
-  importedMessage.value = ''
-  importedIsError.value = false
-  invalidateImportedDraftTest()
-  const file = (event.target as HTMLInputElement).files?.[0]
-  if (!file) return
-  if (file.size > 64 * 1024) {
-    importedIsError.value = true
-    importedMessage.value = '定义文件超过 64 KiB。'
-    return
-  }
-  try {
-    const parsedDefinition = parseTranslation2ImportedApiDefinition(JSON.parse(await file.text()))
-    invalidateImportedDraftTest()
-    importedDefinition.value = parsedDefinition
-    if (!importedDefinition.value) {
-      importedIsError.value = true
-      importedMessage.value = '定义格式不支持或包含明文凭据。请将 API Key 从定义中移除，并填写在独立密钥输入框。'
-      return
-    }
-    importedFileName.value = file.name
-    const value = importedDefinition.value as Record<string, unknown>
-    importedName.value = typeof value.name === 'string' ? value.name : ''
-    importPanelOpen.value = true
-  } catch {
-    invalidateImportedDraftTest()
-    importedDefinition.value = null
-    importedIsError.value = true
-    importedMessage.value = '定义文件不是有效 JSON。'
-  }
-  ;(event.target as HTMLInputElement).value = ''
-}
-
-function invalidateImportedDraftTest(message?: string): void {
-  importedDraftRevision++
-  importedTestedRevision = -1
-  importedTested.value = false
-  if (message !== undefined) {
-    importedIsError.value = false
-    importedMessage.value = message
-  }
-}
-
-function importedSecretEdited(): void {
-  const tested = importedTested.value || importedTestedRevision >= 0
-  invalidateImportedDraftTest(tested ? '凭据已更改，请重新测试。' : undefined)
-}
-
-async function testImportedDraft(): Promise<void> {
-  if (!importedDefinition.value || importedBusy.value) return
-  const testedRevision = importedDraftRevision
-  importedBusy.value = true
-  importedIsError.value = false
-  importedMessage.value = '正在使用无敏感测试文本测试服务…'
-  try {
-    const result = await window.translation2.testImportedDraft({
-      definition: structuredClone(toRaw(importedDefinition.value)),
-      secret: importedSecret.value,
-    })
-    if (testedRevision !== importedDraftRevision) {
-      importedTested.value = false
-      importedTestedRevision = -1
-      importedIsError.value = true
-      importedMessage.value = '服务配置已更改，请重新测试。'
-      return
-    }
-    importedTested.value = result.ok
-    importedTestedRevision = result.ok ? testedRevision : -1
-    importedIsError.value = !result.ok
-    importedMessage.value = result.ok ? '连接测试通过。' : result.error.message
-  } catch {
-    importedTested.value = false
-    importedTestedRevision = -1
-    importedIsError.value = true
-    importedMessage.value = testedRevision === importedDraftRevision ? '测试请求未完成，请稍后重试。' : '服务配置已更改，请重新测试。'
-  } finally {
-    importedBusy.value = false
-  }
-}
-
-async function saveImported(): Promise<void> {
-  if (!importedDefinition.value || !importedTested.value || importedTestedRevision !== importedDraftRevision || importedBusy.value) return
-  importedBusy.value = true
-  try {
-    const result = await window.translation2.saveImported({
-      definition: structuredClone(toRaw(importedDefinition.value)),
-      name: importedName.value,
-      secret: importedSecret.value,
-    })
-    if (!result.ok) {
-      importedIsError.value = true
-      importedMessage.value = result.error.message
-      return
-    }
-    const selected = result.data.selectedService
-    const configured = { ...(bootstrap.value?.machineConfigured ?? {}) }
-    if (selected.kind === 'machine') configured[selected.instanceId] = true
-    applyWorkspace(result.data, configured)
-    importedDefinition.value = null
-    importedFileName.value = ''
-    importedName.value = ''
-    importedSecret.value = ''
-    importedTested.value = false
-    importedTestedRevision = -1
-    importPanelOpen.value = false
-    importedIsError.value = false
-    importedMessage.value = '翻译服务已保存并选中。'
-    scheduleAutoTranslate()
-  } catch {
-    importedIsError.value = true
-    importedMessage.value = '保存请求未完成，请稍后重试。'
-  } finally {
-    importedBusy.value = false
-  }
-}
-
-async function testImported(instanceId: string): Promise<void> {
-  importedIsError.value = false
-  importedMessage.value = '正在测试已保存的服务…'
-  const result = await window.translation2.testImported(instanceId)
-  if (!result.ok) {
-    importedIsError.value = true
-    importedMessage.value = result.error.message
-    return
-  }
-  applyWorkspace(result.data.settings)
-  importedIsError.value = false
-  importedMessage.value = '连接测试通过。'
-}
-
-async function toggleImported(instanceId: string, enabled: boolean): Promise<void> {
-  const result = await window.translation2.updateImported(instanceId, { enabled })
-  if (!result.ok) {
-    importedIsError.value = true
-    importedMessage.value = result.error.message
-    return
-  }
-  applyWorkspace(result.data)
-  scheduleAutoTranslate()
-}
-
-function beginEditImported(instanceId: string, name: string): void {
-  editingServiceId.value = instanceId
-  editingName.value = name
-  editingSecret.value = ''
-  editingSecretVisible.value = false
-}
-
-async function saveImportedEdit(): Promise<void> {
-  if (!editingServiceId.value || importedBusy.value) return
-  importedBusy.value = true
-  try {
-    const input: { name: string; secret?: string } = { name: editingName.value }
-    if (editingSecret.value) input.secret = editingSecret.value
-    const result = await window.translation2.updateImported(editingServiceId.value, input)
-    if (!result.ok) {
-      importedIsError.value = true
-      importedMessage.value = result.error.message
-      return
-    }
-    applyWorkspace(result.data)
-    editingServiceId.value = ''
-    editingSecret.value = ''
-    await serviceSaved(null)
-    importedIsError.value = false
-    importedMessage.value = '服务信息已更新，请重新测试。'
-  } catch {
-    importedIsError.value = true
-    importedMessage.value = '保存请求未完成，请稍后重试。'
-  } finally {
-    importedBusy.value = false
-  }
-}
-
-async function deleteImported(instanceId: string): Promise<void> {
-  const result = await window.translation2.deleteImported(instanceId)
-  if (!result.ok) {
-    importedIsError.value = true
-    importedMessage.value = result.error.message
-    return
-  }
-  const configured = { ...(bootstrap.value?.machineConfigured ?? {}) }
-  delete configured[instanceId]
-  applyWorkspace(result.data, configured)
-  importedIsError.value = false
-  importedMessage.value = '翻译服务已删除。'
-  scheduleAutoTranslate()
 }
 
 function closeWindow(): void { void window.translation2.close() }
@@ -845,7 +364,7 @@ onBeforeUnmount(() => {
   window.removeEventListener?.('pointerdown', onGlobalPointerDown)
   window.removeEventListener?.('keydown', onGlobalKeydown)
   ++tabRevision
-  if (autoTranslateTimer !== undefined) window.clearTimeout(autoTranslateTimer)
+  clearAutoTranslateTimer()
   removeWebsiteState?.()
   removeOpened?.()
   websiteResizeObserver?.disconnect()
