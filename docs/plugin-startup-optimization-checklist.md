@@ -11,7 +11,7 @@
 | 1. 固定测试版本 | P1-4 固定仓库内 SDK，阶段 D 升至 1.18.1。 | 发行包来源与校验步骤见 [README](../README.md#L38)。 |
 | 2. 修复稳定性问题 | 5 项 P1 和 7 项 P2 已实现。 | 第 3 节分别说明桌面验证与自动化测试覆盖范围。 |
 | 3. 建立基线并逐项对照 | S1 完成。使用原统计脚本复算历史记录，四组各 30 次。 | 120 次均成功，统计值与第 2 节基线一致。首键 A/B 为独立实验，已停止，只有基线版 1 个有效样本，无法比较版本。 |
-| 4. 按测量结果选做 | 已采纳 S4 核心优化。S2、S3、S5、S6、S7 暂缓。 | 保留阶段 E 的性能与焦点差距记录，不追加实验。 |
+| 4. 按测量结果选做 | 已采纳 S4 核心优化和 S2 显式声明。S3、S5、S6、S7 保留现状，依据见第 2 节。 | 保留阶段 E 的性能与焦点差距记录，不追加首键实验。 |
 
 本次统一回归使用 `1a7e270` 加工作区焦点修复和测试。工具链与类型检查通过，Rust 340 项通过、22 项忽略。Node 首轮 786/787 通过，P1-4 外部作者安装用例因当前镜像缺少 `yauzl@3.4.0` 离线索引失败。单独将该进程的 `npm_config_registry` 指向已有缓存的 `https://registry.npmjs.org/` 后，原用例离线复测通过。未更改全局源或跳过安装校验。下文耗时均为历史发行版测量值。
 
@@ -35,10 +35,19 @@
 
 - [x] **S1 分场景建立基线。** 用 `WEBTOOLS_STARTUP_TRACE_DIR` 和[启动追踪](../electron/services/window-startup.ts)记录 Rust 收到激活、创建进程、外壳创建起止、窗口可见、插件内容首帧、首次可交互和握手结果。分别记录进程是否已启动、目标插件是否首次打开、是否命中暖池。现有 [cold/warm 标记](../electron/main.ts#L459) 仅表示此前是否呈现过目标。
   - 以 `requestId` 关联请求，用进程 ID 和启动时间关联早于请求的预热事件。跨进程用 `unixMs` 对齐时间线。进程内耗时分别用 Rust `Instant` 和 Electron `performance.now()`，禁止将两个进程的单调时间直接相减。记录时钟跳变异常，不记录输入或剪贴板内容。
-- [ ] **S2 消除未订阅插件的等待。** 先完成 P1-4，再联动宿主与 SDK。插件完成首屏所需的异步挂载和生命周期注册后，显式上报初始化完成及是否需要 `onPrepareShow`。仅在当前实例明确声明无需回调时立即放行。不得根据桥接就绪或暂未收到订阅推断无回调。
+- [x] **S2 消除未订阅插件的等待。** SDK 1.19.0 提供可选的 [markInitialized](plugin-development.md#L30)。插件在异步挂载和首屏监听器注册后调用，只有当前实例明确声明无需回调才提前结束等待。已有订阅优先于迟到声明。
   - 已订阅时等待匹配的 `prepareId` 回执，保留超时保护。旧 SDK 或未明确上报的实例沿用现有有界等待。覆盖 Vue `onMounted`、动态导入后注册、旧实例迟到回执、超时、关闭、取消及暖池恢复，检查旧帧、闪烁和重复进入。
 
-**隔离测量**　[冷启调用](../electron/plugins/plugin-window-manager.ts#L1129) 传入 120 ms 订阅等待和 260 ms 回执超时，[运行时](../electron/plugins/web-plugin-runtime.ts#L630) 将订阅定时器上限设为 100 ms。在 Node 中提取原函数并模拟未订阅的就绪运行时，五次耗时为 114.37、109.43、113.62、111.41、105.09 ms，中位数 111.41 ms。零等待对照一次为 0.02 ms。只有未订阅或晚订阅的路径涉及这段等待，完整窗口的收益还需实测。
+**S2 隔离测量**　[冷启调用](../electron/plugins/plugin-window-manager.ts#L1163) 传入 120 ms 订阅等待和 260 ms 回执超时，[运行时](../electron/plugins/web-plugin-runtime.ts#L632) 将订阅定时器上限设为 100 ms。Node 中使用 SDK 和宿主运行时、模拟窗口与 IPC，30 对无回调样本的等待 P50 / P95 从 107.95 / 115.06 ms 降至 0.52 / 0.82 ms。仅测准备等待，未测整窗或真实框架渲染。剪贴板和批量重命名已有回调，仍执行准备流程。
+
+**其他选做项的判断**　复核阶段 D 的记录，以下项目不改产品行为。
+
+| 项目 | 决定依据 |
+|---|---|
+| S3 | 30 次冷启窗口创建 P50 为 30.19 ms，最大 49.64 ms。即使全计作独占等待也低于 80 ms 试验门槛。 |
+| S5 | 冷启与进程已运行首开的归档读取 P50 分别为 6.54、7.28 ms。没有冷盘收益证据，暂不增加搜索时的额外读盘。 |
+| S6 | 30 次四包水合压力样本中，前台排队期间后续后台包抢先进入的次数为 0。调整队列顺序无法缩短在途校验。 |
+| S7 | 受控连续重开不能代表日常命中率和内存开销。保留 20 秒上限和 90 秒默认宽限期。 |
 
 - [ ] **S6 减少后台任务抢占。** [后台加载](../electron/plugins/plugin-manager.ts#L378)已逐包让出事件循环，仍与前台授权共用[串行队列](../electron/plugins/managed-fs.ts#L8)。先区分前台耗时来自正在处理的包，还是尚未开始的后台请求。仅在后一种情况下尝试让后台提交下一包前先检查前台等待情况。
   - 不打断在途校验，不越过安装、更新、禁用、授权撤销等状态变更。保持同一插件的操作顺序。验证连续打开插件时前台排队 P95、后台最终完成时间和禁用后无法激活。若等待主要来自在途任务，优先评估 S4。
@@ -183,7 +192,7 @@ Windows 发行构建，剪贴板 2.0.9，保持显示器唤醒，连续两组各
 | [x] P1-1 | [历史索引读取失败会误删图片](../prototype/slint-launcher/src/clipboard_history.rs#L162) | 主索引不可读时暂停写入并重试。损坏时验证备份、隔离原件，保护备份未记录的原图和缩略图。使用[原子替换](../crates/webtools-ipc/src/state.rs#L593)，提交成功后再执行配额淘汰。 |
 | [x] P1-2 | [本地 IPC 参数错误会走重连路径](../crates/webtools-ipc/src/session.rs#L581) | [选择](../crates/webtools-ipc/src/projection.rs#L389)和发送复用 [MAX_ITEMS = 64](../crates/webtools-ipc/src/contract.rs#L17)。先校验再获取请求所有权，单次拒绝并释放关联会话，传输中断后不重放已尝试的命令。 |
 | [x] P1-3 | [图标刷新覆盖并发编辑](../electron/services/website-service.ts#L146)，已复现 | 在写入队列内取最新条目，核对原 URL 后仅写图标。并发改名、移动、换网址或删除时保留最新用户操作。 |
-| [x] P1-4 | [SDK 依赖同级目录](../package.json#L28)，隔离安装报 ENOENT | 引用 [SDK 1.18.1 发行包](../vendor/webtools-plugin-sdk-1.18.1.tgz)，锁文件含 SHA-512 校验值。[README](../README.md#L38) 记录来源提交和升级流程。 |
+| [x] P1-4 | [SDK 依赖同级目录](../package.json#L28)，隔离安装报 ENOENT | 引用 [SDK 1.19.0 发行包](../vendor/webtools-plugin-sdk-1.19.0.tgz)，锁文件含 SHA-512 校验值。[README](../README.md#L38) 记录来源和升级流程。 |
 | [x] P1-5 | [暖池恢复后浏览器剪贴板权限仍读取旧授权](../electron/plugins/plugin-runtime-session.ts#L56)，静态审查。默认配置下符合条件的插件可进入暖池，影响常用复用路径和 S7 验收。 | 权限检查与权限请求均通过回调读取当前实例授权，保留前台手势要求。验证首次允许、[入池撤权](../electron/plugins/web-plugin-runtime.ts#L700)、[恢复后换新授权](../electron/plugins/web-plugin-runtime.ts#L736)及授权取消后拒绝。复用原窗口和视图。 |
 | [x] P2-1 | [抽样哈希漏记剪贴板文本](../prototype/slint-launcher/src/clipboard.rs#L1350)，已复现 | 文本和文件路径使用完整哈希，必要时比对内容。两段仅第 2 字符不同的 4096 字节文本均须保留。 |
 | [x] P2-2 | [长查询跳过网址别名](../prototype/slint-launcher/src/index.rs#L1292)，[短查询的别名截断至 128 字符](../prototype/slint-launcher/src/search.rs#L491)，已复现 | 原有评分未命中时，[补查完整归一化网址](../prototype/slint-launcher/src/visual.rs#L483)，保留拼音键上限。覆盖 80、81 字符查询和 128、129 字符 URL，另测长路径尾部唯一词。 |
@@ -201,13 +210,15 @@ Windows 发行构建，剪贴板 2.0.9，保持显示器唤醒，连续两组各
 
 ### P1-2 拒绝与重连验收
 
-- [本地参数校验](../crates/webtools-ipc/src/session.rs#L596)失败时，普通调用返回 `INVALID_INVOCATION`，快速预览返回拒绝。[回执超时](../crates/webtools-ipc/src/session.rs#L1869)仍通过传输错误路径处理。
-- [已连接命令](../prototype/slint-launcher/src/host_runtime.rs#L1247)和[重连后待执行命令](../prototype/slint-launcher/src/host_runtime.rs#L1166)遇到传输错误均释放请求并丢弃已尝试的操作。耗尽预算后等待新命令，避免下一次激活与监管线程退出发生竞争。
-- 已覆盖 64 项选择与发送、65 项本地拒绝、已发送后管道断开、启动失败重试耗尽及下一次请求。待补完整回执超时、真实 Electron PID、提示次数和窗口交接验证。
+- [本地参数校验](../crates/webtools-ipc/src/session.rs#L620)失败时，普通调用返回 `INVALID_INVOCATION`，快速预览返回拒绝。[回执超时](../crates/webtools-ipc/src/session.rs#L2057)仍通过传输错误路径处理。
+- [已连接命令](../prototype/slint-launcher/src/host_runtime.rs#L1323)和[重连后待执行命令](../prototype/slint-launcher/src/host_runtime.rs#L1242)遇到传输错误均释放请求并丢弃已尝试的操作。耗尽预算后等待新命令，避免下一次激活与监管线程退出发生竞争。
+- 64/65 项桌面验证中 Electron PID 保持不变，拒绝后的待交接请求已清空。自动化覆盖已发送后管道断开、启动失败重试耗尽及下一次请求。
+- 2026-12-17 [完整回执超时测试](../prototype/slint-launcher/src/host_runtime.rs#L627)通过。测试对端收到调用后保持命名管道连接但不回复，30 秒后得到 `ack timeout`，清理后无剩余所有权、仅一个匹配的 `SessionEnded`，原管道无重复调用。事件计数不代表屏幕实际提示次数，后者未实测。
+- 此用例需等待生产超时，默认跳过。单独执行 `cargo test --locked -p slint-launcher delivered_invoke_ack_timeout_releases_request_and_ends_session_once -- --ignored`。
 
 ## 4. 后续维护
 
-- [ ] 为 Rust、TypeScript、插件 SDK 共用一组协议边界样本，优先覆盖文本字节数、文件数量、可选字段和旧缓存。
+- [x] [共用协议样本](../tests/fixtures/feature-boundaries.json)由 [Rust 测试](../crates/webtools-ipc/tests/feature_boundaries.rs)和 [TypeScript 与 SDK 集成测试](../tests/plugin-sdk-integration/feature-boundaries.test.mjs)读取。覆盖 UTF-8 字节边界、0/1/64/65 项文件、可选字段及缺少 `over` 的旧投影。原生入口按 300/3000 字节限长，宿主限制整条消息大小，SDK 校验内部上下文，样本分别记录各层预期。发送前拒绝显式为空的可选对象和缺少选中文本或含额外字段的快速预览请求。
 - [ ] 用同一套生命周期测试覆盖冷启动、展示中取消、暖池恢复、禁用、热重载和退出。明确哪个组件负责结束请求和释放窗口。
 - [ ] 为持久化模块统一约定读取失败处理、备份恢复、原子替换和队列内合并。为故障恢复与并发写入增加测试。
 - [ ] 逐步拆分 app.rs、visual.rs、host_runtime.rs、session.rs、index.rs 和 TranslationApp.vue。优先隔离进程监管、查询排序、选区捕获与翻译请求，保持重构和性能改动分批验证。

@@ -1,0 +1,43 @@
+{
+  "request": {
+    "requestId": "6528d127-0182-4a60-9e4b-8c89070c50f0",
+    "ref": { "pluginId": "org.example.editor", "featureId": "legacy-manager-page" },
+    "source": "launcher"
+  },
+  "text": [
+    { "source": "launcher-input", "unit": "字", "count": 100, "bytes": 300, "native": true, "host": true, "sdk": true },
+    { "source": "launcher-input", "unit": "字", "count": 100, "suffix": "x", "bytes": 301, "native": false, "host": true, "sdk": true },
+    { "source": "launcher-input", "unit": "x", "count": 301, "bytes": 301, "native": false, "host": false, "sdk": false },
+    { "source": "selected-text", "unit": "😀", "count": 750, "bytes": 3000, "native": true, "host": true, "sdk": true },
+    { "source": "selected-text", "unit": "😀", "count": 750, "suffix": "x", "bytes": 3001, "native": false, "host": true, "sdk": true },
+    { "source": "clipboard", "unit": "x", "count": 32768, "bytes": 32768, "native": false, "host": false, "sdk": true },
+    { "source": "clipboard", "unit": "x", "count": 32769, "bytes": 32769, "native": false, "host": false, "sdk": false }
+  ],
+  "files": [
+    { "count": 0, "valid": false },
+    { "count": 1, "valid": true },
+    { "count": 64, "valid": true },
+    { "count": 65, "valid": false }
+  ],
+  "optional": [
+    { "name": "omitted", "fields": {}, "valid": true },
+    { "name": "null context", "fields": { "context": null }, "valid": false },
+    { "name": "null active window", "fields": { "activeWindow": null }, "valid": false },
+    { "name": "null quick result", "fields": { "quickResult": null }, "valid": false },
+    { "name": "preview without selection", "fields": { "source": "super-panel", "quickResult": { "version": 1 } }, "valid": false },
+    { "name": "selected preview", "fields": { "source": "super-panel", "quickResult": { "version": 1 }, "context": { "type": "text", "source": "selected-text", "text": "hello", "capturedAtUnixMs": 1 } }, "valid": true },
+    { "name": "unknown preview field", "fields": { "source": "super-panel", "quickResult": { "version": 1, "extra": true }, "context": { "type": "text", "source": "selected-text", "text": "hello", "capturedAtUnixMs": 1 } }, "valid": false }
+  ],
+  "legacyProjection": {
+    "projectionVersion": 2,
+    "hostSessionId": "2e83e777-81e5-47bb-8a5e-1f52e5d7bd34",
+    "revision": 1,
+    "generatedAtUnixMs": 1791296400000,
+    "features": [{
+      "ref": { "pluginId": "org.example.editor", "featureId": "legacy-manager-page" },
+      "pluginName": "Editor Tools", "title": "Editor", "commands": ["editor"],
+      "acceptedContexts": [], "iconToken": "plugin",
+      "featureKind": "declarative-compatibility", "group": "plugin-features"
+    }]
+  }
+}

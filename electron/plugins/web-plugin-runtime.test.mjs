@@ -1020,7 +1020,7 @@ test('Zero-Authority warm pool revokes all capabilities during hide, aborts auto
   assert.equal(notifyCount, 1)
 })
 
-test('prepareForShow handles skipped, completed, mismatched prepareId, timeout, waitForSubscribe, and pool/close abort', async t => {
+async function prepareShowHarness(t) {
   const { PluginManager } = await import('./plugin-manager.ts')
   const { mkdtemp, rm } = await import('node:fs/promises'); const { tmpdir } = await import('node:os')
   const root = await mkdtemp(join(tmpdir(), 'webtools-prepare-show-')); t.after(() => rm(root, { recursive: true, force: true }))
@@ -1057,6 +1057,36 @@ test('prepareForShow handles skipped, completed, mismatched prepareId, timeout, 
   )
   const responseFor = id => contents.sent.map(item => item.message).find(msg => msg.type === 'response' && msg.requestId === id)
   const prepareEvents = () => contents.sent.map(item => item.message).filter(msg => msg.type === 'event' && msg.event === 'lifecycle.prepareShow')
+  return { h, manager, manifest, firstAuthority, sendReq, responseFor, prepareEvents }
+}
+
+test('only an explicit no-listener signal releases a cold wait and a later subscription wins', async t => {
+  const { h, sendReq, responseFor, prepareEvents } = await prepareShowHarness(t)
+  h.runtime.notifyEnter()
+  const cold = () => h.runtime.prepareForShow(260, { waitForSubscribeMs: 120 })
+  let settled = false
+  const pending = cold().then(value => { settled = true; return value })
+  await new Promise(resolve => setImmediate(resolve))
+  assert.equal(settled, false)
+  sendReq('1', 'lifecycle.prepareSkip')
+  await waitUntil(() => Boolean(responseFor('1')))
+  assert.equal(responseFor('1').ok, true)
+  assert.equal(await pending, 'skipped')
+  const immediate = await Promise.race([cold(), new Promise(resolve => setImmediate(() => resolve('still waiting')))])
+  assert.equal(immediate, 'skipped')
+  assert.equal(prepareEvents().length, 0)
+  sendReq('2', 'lifecycle.prepareSubscribe')
+  await waitUntil(() => Boolean(responseFor('2')))
+  sendReq('3', 'lifecycle.prepareSkip')
+  await waitUntil(() => Boolean(responseFor('3')))
+  const subscribed = cold()
+  await waitUntil(() => prepareEvents().length === 1)
+  sendReq('4', 'lifecycle.prepareComplete', { prepareId: prepareEvents()[0].payload.prepareId })
+  assert.equal(await subscribed, 'completed')
+})
+
+test('prepareForShow handles skipped, completed, mismatched prepareId, timeout, waitForSubscribe, and pool/close abort', async t => {
+  const { h, manager, manifest, firstAuthority, sendReq, responseFor, prepareEvents } = await prepareShowHarness(t)
 
   // 1) 未订阅时零等待直接 skipped
   assert.equal(await h.runtime.prepareForShow(), 'skipped')
@@ -1096,6 +1126,9 @@ test('prepareForShow handles skipped, completed, mismatched prepareId, timeout, 
   await waitUntil(() => Boolean(responseFor('4')) && Boolean(responseFor('5')))
   assert.equal(responseFor('4').error.code, 'STALE_RUNTIME')
   assert.equal(responseFor('5').error.code, 'STALE_RUNTIME')
+  sendReq('6', 'lifecycle.prepareSkip')
+  await waitUntil(() => Boolean(responseFor('6')))
+  assert.equal(responseFor('6').error.code, 'STALE_RUNTIME')
 
   // 5) 暖池唤醒后等待期间 authority.revoke 立即 aborted
   let secondAuthority = null

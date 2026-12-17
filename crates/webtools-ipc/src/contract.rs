@@ -83,9 +83,11 @@ pub fn is_valid_feature_invoke(payload: &Value) -> bool {
         return false;
     }
 
-    let context = object.get("context").filter(|value| !value.is_null());
-    let active_window = object.get("activeWindow").filter(|value| !value.is_null());
-    let quick = object.get("quickResult").filter(|value| !value.is_null());
+    // Match the Manager's closed request shape: optional fields may be omitted,
+    // but a present field must contain a valid value.
+    let context = object.get("context");
+    let active_window = object.get("activeWindow");
+    let quick = object.get("quickResult");
 
     if object.keys().any(|key| {
         !matches!(
@@ -97,17 +99,17 @@ pub fn is_valid_feature_invoke(payload: &Value) -> bool {
     }
 
     if let Some(quick) = quick {
-        let version = quick.get("version").and_then(Value::as_u64);
-        if version != Some(1) || source != "super-panel" {
+        if source != "super-panel"
+            || !context.is_some_and(is_selected_text)
+            || !quick.as_object().is_some_and(|fields| fields.len() == 1)
+            || quick.get("version").and_then(Value::as_u64) != Some(1)
+        {
             return false;
         }
     }
 
     if let Some(context) = context {
         if !is_valid_context(context, source) {
-            return false;
-        }
-        if quick.is_some() && !is_selected_text(context) {
             return false;
         }
     }

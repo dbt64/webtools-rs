@@ -56,7 +56,7 @@ interface RuntimeInstance {
   readonly generation: number
   readonly view: WebContentsView
   lifecycleSubscribed?: boolean
-  prepareShowSubscribed?: boolean
+  prepareShowMode?: 'subscribed' | 'skip'
   prepareSeq?: number
   prepareSubscribeWaiters?: Set<() => void>
   pendingPrepareShow?: {
@@ -450,9 +450,11 @@ export class WebPluginRuntime {
           }
           return null
         }
-        if (request.method === 'lifecycle.prepareSubscribe') {
+        if (request.method === 'lifecycle.prepareSubscribe' || request.method === 'lifecycle.prepareSkip') {
           if (this.active !== runtime || runtime.state !== 'READY') throw new BridgeWireError('RUNTIME_CLOSED')
-          runtime.prepareShowSubscribed = true
+          // An actual subscription always wins, including over a delayed initialization signal.
+          if (request.method === 'lifecycle.prepareSubscribe') runtime.prepareShowMode = 'subscribed'
+          else runtime.prepareShowMode ??= 'skip'
           if (runtime.prepareSubscribeWaiters?.size) {
             const waiters = [...runtime.prepareSubscribeWaiters]
             runtime.prepareSubscribeWaiters.clear()
@@ -616,7 +618,7 @@ export class WebPluginRuntime {
       return 'skipped'
     }
     const waitSubscribeMs = options?.waitForSubscribeMs ?? 0
-    if (!runtime.prepareShowSubscribed && Number.isFinite(waitSubscribeMs) && waitSubscribeMs > 0) {
+    if (runtime.prepareShowMode === undefined && Number.isFinite(waitSubscribeMs) && waitSubscribeMs > 0) {
       await new Promise<void>(resolve => {
         const waiters = runtime.prepareSubscribeWaiters ?? (runtime.prepareSubscribeWaiters = new Set())
         let done = false
@@ -635,7 +637,7 @@ export class WebPluginRuntime {
     if (this.active !== runtime || runtime.state !== 'READY' || !runtime.bridge || runtime.view.webContents.isDestroyed()) {
       return 'aborted'
     }
-    if (!runtime.prepareShowSubscribed) return 'skipped'
+    if (runtime.prepareShowMode !== 'subscribed') return 'skipped'
     this.settlePendingPrepareShow(runtime, 'aborted')
     const prepareId = `prepare-${runtime.generation}-${runtime.prepareSeq = (runtime.prepareSeq ?? 0) + 1}`
     const entryCount = runtime.entryCount && runtime.entryCount >= 1 ? runtime.entryCount : 1

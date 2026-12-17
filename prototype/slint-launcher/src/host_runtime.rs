@@ -623,6 +623,50 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "waits for the production 30-second feature-invoke acknowledgement deadline"]
+    fn delivered_invoke_ack_timeout_releases_request_and_ends_session_once() {
+        let pipe = format!("WebTools.ack-timeout.{}", webtools_ipc::new_request_id());
+        let server = webtools_ipc::PipeServer::bind(&pipe).unwrap();
+        let (done, wait_for_timeout) = mpsc::channel();
+        let manager = std::thread::spawn(move || {
+            let mut client =
+                webtools_ipc::Connection::connect(&pipe, Duration::from_secs(5)).unwrap();
+            for _ in 0..2 {
+                let sync = client.next_event(Duration::from_secs(5)).unwrap().unwrap();
+                assert_eq!(sync.kind, "host-ownership-sync");
+                client.reply(&sync, true, Some(serde_json::json!({"exiting":false}))).unwrap();
+            }
+            let message = client.next_event(Duration::from_secs(5)).unwrap().unwrap();
+            assert_eq!(message.kind, "feature-invoke");
+            // Keep the pipe open without acknowledging delivery. A disconnect would
+            // exercise a different failure path and could mask a missing deadline.
+            wait_for_timeout.recv_timeout(Duration::from_secs(40)).unwrap();
+            assert!(client.poll(Duration::from_millis(50)).unwrap().is_none());
+        });
+        let ownership = webtools_ipc::HostOwnership::default();
+        let id = webtools_ipc::new_request_id();
+        ownership.begin_session(&id);
+        let command = HostCommand::invoke_launcher("test.plugin".into(), "open".into(), None)
+            .with_request_ownership(Some(id.clone()));
+        let mut session = webtools_ipc::HostSession::with_ownership(
+            server.accept().unwrap(),
+            webtools_ipc::state::LauncherStateStore::memory(),
+            ownership.clone(),
+        );
+        let (events, receiver) = mpsc::channel();
+        let started = Instant::now();
+        let error = run(command.clone(), &mut session, &ownership, &events).unwrap_err();
+        assert!(matches!(error, webtools_ipc::ProtocolError::Malformed("ack timeout")));
+        assert!(started.elapsed() >= Duration::from_secs(30));
+        discard_pending_command(command, &ownership, &events, &error.to_string());
+        assert!(!ownership.has_owners());
+        assert!(matches!(receiver.try_recv(), Ok(HostEvent::SessionEnded(value)) if value == id));
+        assert!(receiver.try_recv().is_err());
+        done.send(()).unwrap();
+        manager.join().unwrap();
+    }
+
+    #[test]
     fn invoke_ack_releases_only_the_transferred_session_on_success_or_failure() {
         for accepted in [true, false] {
             let ownership = webtools_ipc::HostOwnership::default();

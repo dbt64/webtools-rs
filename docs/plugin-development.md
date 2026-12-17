@@ -27,6 +27,8 @@ The optional [Selected Text Actions example](https://github.com/dbt64/webtools-p
 
 Web/Node 页面通过 `connectWebTools().lifecycle` 订阅当前 Feature 页面的生命周期。Node 无界面命令仍沿用原有一次调用模型。
 
+SDK 1.19.0 支持可选的 `await host.lifecycle.markInitialized()`。在首屏所需的动态导入、异步挂载和监听器注册**全部完成后**调用一次。没有 `onPrepareShow` 监听器时，宿主收到声明即可结束订阅等待。已订阅时仍等待准备回调。若在 Vue 的异步 `onMounted` 中注册监听器，请等该异步任务结束再声明；仅等待 `host.lifecycle.ready` 不足以确认挂载完成。无法确定时可省略此调用，宿主沿用有界等待。
+
 ```js
 const host = connectWebTools()
 const offInitialize = host.lifecycle.onInitialize(() => { /* bridge ready，初始化页面资源 */ })
