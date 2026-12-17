@@ -31,6 +31,7 @@ interface WindowEntry {
   loading: boolean
   previousTemporaryTarget?: TemporaryTarget
   warmPooled?: boolean
+  pendingResume?: WebFeatureAuthority
   warmPoolTimer?: ReturnType<typeof setTimeout>
   chromeReady: Promise<void>
   menuOverlay?: WebContentsView
@@ -390,6 +391,7 @@ export class PluginWindowManager {
       if (existing !== entry) void this.closeEntry(existing)
     }
     this.windows.delete(entry.key)
+    entry.pendingResume = undefined
     entry.warmPooled = true
     this.warmPool.set(entry.key, entry)
     this.closeMenuOverlay(entry)
@@ -958,6 +960,7 @@ export class PluginWindowManager {
       if (canReusePool) {
         this.clearWarmPoolEntry(pooled)
         this.windows.set(identity, pooled)
+        pooled.pendingResume = authority
         try {
           const pooledFeatures = manifest.features.find(item => item.id === authority.featureId)!
           const pooledPrefs: Extract<FeaturePresentation, { type: 'window' }> = pooledFeatures.presentation?.type === 'window' ? pooledFeatures.presentation : { type: 'window' }
@@ -982,13 +985,17 @@ export class PluginWindowManager {
           const prepared = await pooled.runtime.prepareForShow()
           traceStage('plugin-prepare-show-done')
           traceStage(`plugin-prepare-show-${prepared}`)
+          if (pooled.pendingResume !== authority) return 'cancelled'
           if (prepared === 'aborted' || pooled.closing || pooled.window.isDestroyed() || this.windows.get(identity) !== pooled || !authority.isCurrent()) {
+            if (!pooled.retiringForReload) await this.closeEntry(pooled)
             return 'cancelled'
           }
           // 原生窗口交接期间就可能绘制首帧，先为复用的内容区设置焦点。
           if (pooled.focusable !== false) this.focusFeatureContent(pooled)
           if (this.deps.presentWindow) await runInStartupContext(() => this.presentWarmWindow(pooled!, authority))
+          if (pooled.pendingResume !== authority) return 'cancelled'
           if (pooled.closing || pooled.window.isDestroyed() || this.windows.get(identity) !== pooled || !authority.isCurrent()) {
+            if (!pooled.retiringForReload) await this.closeEntry(pooled)
             return 'cancelled'
           }
           this.focus(pooled)
@@ -996,9 +1003,12 @@ export class PluginWindowManager {
           this.deps.onSurfacesChanged()
           return 'opened'
         } catch (error) {
+          if (pooled.pendingResume !== authority) return 'cancelled'
           if (authority.isCurrent() && pooled.runtime.status.state !== 'READY') authority.revoke()
           await this.closeEntry(pooled)
           throw error
+        } finally {
+          if (pooled.pendingResume === authority) pooled.pendingResume = undefined
         }
       }
       await this.closeEntry(pooled)
@@ -1012,6 +1022,9 @@ export class PluginWindowManager {
     const dockRight = preferences.dock === 'right'
     if (entry && entry.packageHash === authority.snapshot.packageHash && entry.runtime.status.state === 'READY') {
       traceStage('plugin-existing-window')
+      // A second activation can abort the pending prepare barrier. Its predecessor
+      // must not close the same runtime out from under the new presentation.
+      entry.pendingResume = undefined
       try {
         // 仅在收到新的 activeWindow 时刷新，避免从 Manager 再次激活把已有外部窗口快照误清空为 null
         if (activeWindow !== undefined) entry.lastActiveWindow = activeWindow

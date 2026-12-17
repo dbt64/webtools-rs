@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto'
 import type { InstalledPluginCapability, PluginStatus } from '../../src/shared/plugin-contracts.ts'
 import { PLUGIN_CAPABILITIES } from '../../src/shared/plugin-contracts.ts'
 import type { CapabilityV2 } from 'webtools-plugin-sdk/internal/runtime/manifest-v2.mjs'
@@ -53,10 +54,16 @@ export class PluginRegistry {
   readonly fs: ManagedFs
   constructor(fs: ManagedFs) { this.fs = fs }
   async load(): Promise<RegistryData | null> {
-    try { return validateRegistry(parseStrictJson(new TextDecoder('utf-8', { fatal: true }).decode(await this.fs.read('registry.json', 1024 * 1024)))) }
+    let bytes: Buffer
+    try { bytes = await this.fs.read('registry.json', 1024 * 1024) }
     catch (error) {
       if (isMissing(error)) return null
-      if (error instanceof Error && 'code' in error && error.code === 'UNSAFE_PATH') throw error
+      throw error
+    }
+    try { return validateRegistry(parseStrictJson(new TextDecoder('utf-8', { fatal: true }).decode(bytes))) }
+    catch {
+      // Never restore grants from stale metadata. Keep evidence before rebuilding disabled entries.
+      await this.fs.atomicBytes(`registry.json.corrupt-${randomUUID()}`, bytes)
       return null
     }
   }

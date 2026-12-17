@@ -1,5 +1,6 @@
-import { copyFile, mkdir, readFile, rename, writeFile } from 'node:fs/promises'
-import { dirname } from 'node:path'
+import { randomUUID } from 'node:crypto'
+import { readFile, writeFile } from 'node:fs/promises'
+import { replaceLocalFile } from './atomic-file.ts'
 import { createDefaultAppData, DEFAULT_SEARCH_ENGINES, type AppData, type AppSettings, type BookmarkFolder, type WebsiteEntry } from '../../src/shared/domain.ts'
 import { sanitizeAppSearchMemory } from '../../src/shared/app-search-memory.ts'
 import { normalizeSharedAISettings } from '../../src/shared/ai-config.ts'
@@ -99,67 +100,99 @@ export function migrateV1ToV2(input: unknown): AppData {
   return result
 }
 
+async function readOptional(path: string): Promise<Buffer | undefined> {
+  try { return await readFile(path) }
+  catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return undefined
+    throw error
+  }
+}
+
+function decode(bytes: Buffer): unknown {
+  try { return JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(bytes)) }
+  catch { return undefined }
+}
+
 export class DataStore {
   private readonly filePath: string
   private data: AppData = createDefaultAppData()
-  private pendingWrite: Promise<void> = Promise.resolve()
+  private pending: Promise<void> = Promise.resolve()
+  private loaded = false
   private recoveryMessage: string | null = null
   constructor(filePath: string) { this.filePath = filePath }
 
-  async load(): Promise<AppData> {
-    let bytes: Buffer
-    try { bytes = await readFile(this.filePath) } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error
-      this.data = createDefaultAppData()
-      await this.persist(this.data)
+  private enqueue(operation: () => Promise<AppData>): Promise<AppData> {
+    const result = this.pending.then(operation)
+    this.pending = result.then(() => undefined, () => undefined)
+    return result
+  }
+
+  load(): Promise<AppData> {
+    return this.enqueue(async () => {
+      this.loaded = false
+      this.recoveryMessage = null
+      this.data = await this.readOrRecover()
+      this.loaded = true
       return this.snapshot()
+    })
+  }
+
+  private async readOrRecover(): Promise<AppData> {
+    const bytes = await readOptional(this.filePath)
+    const parsed = bytes && decode(bytes)
+    if (validV2(parsed)) return normalizeV2(parsed)
+    if (isRecord(parsed) && typeof parsed.version === 'number' && parsed.version > 2) {
+      throw new Error('本地数据版本较新，请使用新版 WebTools 打开。')
     }
-    let parsed: unknown
-    try { parsed = JSON.parse(bytes.toString('utf8')) } catch { return this.recoverCorrupt() }
-    if (validV2(parsed)) { this.data = normalizeV2(parsed); return this.snapshot() }
-    if (validV1(parsed)) {
+    if (bytes && validV1(parsed)) {
       const backupPath = `${this.filePath}.v1.bak`
       try {
-        await mkdir(dirname(this.filePath), { recursive: true })
-        try {
-          const existingBackup = await readFile(backupPath)
-          if (!existingBackup.equals(bytes)) throw new Error('旧版数据备份已存在且与当前数据不一致；为避免覆盖备份，迁移已停止。')
-        } catch (error) {
-          if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error
-          await writeFile(backupPath, bytes, { flag: 'wx' })
-        }
-        this.data = migrateV1ToV2(parsed)
-        await this.persist(this.data)
+        const existingBackup = await readOptional(backupPath)
+        if (!existingBackup) await writeFile(backupPath, bytes, { flag: 'wx', flush: true })
+        else if (!existingBackup.equals(bytes)) throw new Error('旧版数据备份已存在且与当前数据不一致；为避免覆盖备份，迁移已停止。')
+        const migrated = migrateV1ToV2(parsed)
+        await this.persist(migrated)
         this.recoveryMessage = `旧版数据已迁移；原始数据备份位于 ${backupPath}`
-        return this.snapshot()
+        return migrated
       } catch (error) {
         this.recoveryMessage = `数据迁移失败，原始文件已保留：${error instanceof Error ? error.message : '未知错误'}`
         throw new Error(this.recoveryMessage)
       }
     }
-    return this.recoverCorrupt()
+    const backup = await readOptional(`${this.filePath}.bak`)
+    let recovered: AppData
+    if (backup) {
+      const previous = decode(backup)
+      if (!validV2(previous)) throw new Error('本地数据及备份均不可用，已停止写入并保留原文件。')
+      recovered = normalizeV2(previous)
+      this.recoveryMessage = '已从上一版备份恢复本地数据。'
+    } else {
+      recovered = createDefaultAppData()
+    }
+    if (bytes) {
+      const copy = `${this.filePath}.corrupt-${randomUUID()}`
+      await writeFile(copy, bytes, { flag: 'wx', flush: true })
+      this.recoveryMessage = `${this.recoveryMessage ?? '已恢复默认设置。'}损坏的原文件保存在 ${copy}`
+    }
+    await this.persist(recovered)
+    return recovered
   }
 
   getRecoveryMessage(): string | null { return this.recoveryMessage }
   snapshot(): AppData { return structuredClone(this.data) }
   async update(mutator: (current: AppData) => AppData): Promise<AppData> {
-    const operation = this.pendingWrite.then(async () => { const next = mutator(this.snapshot()); await this.persist(next); this.data = next; return structuredClone(next) })
-    this.pendingWrite = operation.then(() => undefined, () => undefined)
+    const operation = this.enqueue(async () => {
+      if (!this.loaded) throw new Error('本地数据尚未加载。')
+      const next = structuredClone(mutator(this.snapshot()))
+      if (!validV2(next)) throw new Error('本地数据格式无效。')
+      await replaceLocalFile(`${this.filePath}.bak`, JSON.stringify(this.data))
+      await this.persist(next)
+      this.data = next
+      return this.snapshot()
+    })
     try { return await operation } catch { throw new Error('无法保存本机数据，请检查磁盘空间和文件权限。') }
   }
-  private async recoverCorrupt(): Promise<AppData> {
-    const backupPath = `${this.filePath}.corrupt-${Date.now()}`
-    try { await copyFile(this.filePath, backupPath) } catch { /* preserve original when copying is unavailable */ }
-    this.recoveryMessage = `本地数据格式损坏，已尝试保留原文件副本：${backupPath}`
-    this.data = createDefaultAppData()
-    // Do not overwrite the only recoverable source when a backup could not be made.
-    try { await readFile(backupPath); await this.persist(this.data) } catch { throw new Error(this.recoveryMessage) }
-    return this.snapshot()
-  }
   private async persist(data: AppData): Promise<void> {
-    await mkdir(dirname(this.filePath), { recursive: true })
-    const tempPath = `${this.filePath}.tmp`
-    await writeFile(tempPath, JSON.stringify(data, null, 2), 'utf8')
-    await rename(tempPath, this.filePath)
+    await replaceLocalFile(this.filePath, JSON.stringify(data, null, 2))
   }
 }

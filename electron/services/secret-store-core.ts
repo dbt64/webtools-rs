@@ -1,5 +1,5 @@
-import { mkdir, readFile, rename, writeFile } from 'node:fs/promises'
-import { dirname } from 'node:path'
+import { readFile } from 'node:fs/promises'
+import { replaceLocalFile } from './atomic-file.ts'
 
 export interface SecretCipher {
   isAvailable(): Promise<boolean>
@@ -122,10 +122,7 @@ export class SecretStoreCore {
   }
 
   private async writeStored(stored: Record<string, string>): Promise<void> {
-    await mkdir(dirname(this.filePath), { recursive: true })
-    const tempPath = `${this.filePath}.tmp`
-    await writeFile(tempPath, JSON.stringify(stored), 'utf8')
-    await rename(tempPath, this.filePath)
+    await replaceLocalFile(this.filePath, JSON.stringify(stored))
   }
 
   private assertValidKey(key: string): void {
