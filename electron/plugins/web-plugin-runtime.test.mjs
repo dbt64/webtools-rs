@@ -1143,3 +1143,131 @@ test('prepareForShow handles skipped, completed, mismatched prepareId, timeout, 
   secondAuthority.revoke()
   assert.equal(await waitingRevoke, 'aborted')
 })
+
+test('D1 Runtime: 跳板打开/复用/暖池重入严格绑定窗口上下文代次与可信前台新手势，阻止自动二次跳转与失焦跳转', async t => {
+  const { mkdtemp, rm } = await import('node:fs/promises')
+  const { tmpdir } = await import('node:os')
+  const { PluginManager } = await import('./plugin-manager.ts')
+  const root = await mkdtemp(join(tmpdir(), 'wt-runtime-d1-'))
+  t.after(() => rm(root, { recursive: true, force: true }))
+  const manager = new PluginManager({
+    userData: root,
+    hostVersion: '0.1.0',
+    confirm: async () => true,
+    externalOpen: async () => {},
+    clipboardWrite: () => {},
+    ai: { complete: async () => ({ text: 'ok', providerName: 'Mock', providerId: 'mock', model: 'mock' }), getDefaultProviderInfo: async () => ({ providerName: 'Mock', model: 'mock' }) },
+  })
+  await manager.initialize()
+  t.after(() => manager.close())
+
+  const manifest = runtimeV3Manifest({
+    id: 'org.example.d1-runtime',
+    requestedCapabilities: ['clipboard.write', 'plugin.navigation'],
+    features: [{
+      id: 'hello',
+      title: 'Hello',
+      entry: { kind: 'web-bundle', document: 'web/index.html' },
+      requiredCapabilities: ['clipboard.write'],
+      optionalCapabilities: ['plugin.navigation'],
+      acceptedContexts: [{ type: 'none', sources: [] }],
+    }],
+  })
+  await manager.install(runtimeV3Package(manifest), manager.session)
+  await manager.setEnabled(manifest.id, true, manager.session)
+
+  const redirected = []
+  const h = harness(true, true, undefined, () => ({
+    store: manager.store,
+    effects: {
+      confirm: async () => true,
+      isAIConfigured: async () => false,
+      completeAI: async () => ({ text: '' }),
+      clipboardWrite: () => {},
+      redirectFeature: async input => { redirected.push(input) },
+    },
+  }))
+  t.after(() => h.runtime.close())
+  const waitUntil = async (fn, tries = 50) => {
+    for (let i = 0; i < tries; i++) {
+      if (fn()) return
+      await new Promise(resolve => setImmediate(resolve))
+    }
+    throw new Error('Timed out waiting for bridge response')
+  }
+
+  let auth1
+  await (await manager.authorizeWebFeature({ pluginId: manifest.id, featureId: 'hello' }, manager.session, async a => {
+    auth1 = a
+    await h.runtime.openAuthority(a, undefined, { redirectDepth: 1 })
+  })).completion
+  const view = h.views[0]
+  view.getBounds = () => ({ x: 0, y: 0, width: 960, height: 620 })
+  const sendReq = (id, method, payload) => {
+    h.ipcMain.emit(PLUGIN_BRIDGE_CLIENT_ROUTE, { sender: view.webContents, senderFrame: view.webContents.mainFrame },
+      encodeMessage({ type: 'request', protocolMajor: 1, requestId: id, method, payload }, 'client'))
+  }
+  const responseFor = id => view.webContents.sent
+    .map(item => item.message)
+    .find(msg => msg?.type === 'response' && msg.requestId === id)
+
+  const redirectPayload = { pluginId: 'webtools.translation', featureId: 'translate-text', context: { type: 'text', text: '测试文本😀' } }
+
+  // 1) 跳板直开 (redirectDepth=1) 无真实用户点击 -> 拦截 LIMIT_EXCEEDED (REDIRECT_DEPTH_EXCEEDED)
+  sendReq('1', 'host.redirect', redirectPayload)
+  await waitUntil(() => Boolean(responseFor('1')))
+  assert.equal(responseFor('1').ok, false)
+  assert.equal(responseFor('1').error.code, 'LIMIT_EXCEEDED')
+
+  // 2) 真实前台鼠标点击 -> 仅允许一次独立跳转，且 depth 归零为 0 透传给目标
+  view.webContents.emit('before-mouse-event', {}, { type: 'mouseDown', x: 10, y: 10 })
+  sendReq('2', 'host.redirect', redirectPayload)
+  await waitUntil(() => Boolean(responseFor('2')))
+  assert.equal(responseFor('2').ok, true)
+  assert.equal(redirected.length, 1)
+  assert.equal(redirected[0].depth, 0)
+  assert.equal(redirected[0].context.text, '测试文本😀')
+
+  // 3) 同一次手势内自动第二次跳转 -> 被拦截 LIMIT_EXCEEDED
+  sendReq('3', 'host.redirect', redirectPayload)
+  await waitUntil(() => Boolean(responseFor('3')))
+  assert.equal(responseFor('3').ok, false)
+  assert.equal(responseFor('3').error.code, 'LIMIT_EXCEEDED')
+  assert.equal(redirected.length, 1)
+
+  // 4) 窗口复用 updateContext(..., redirectDepth=1) 立即清空旧手势
+  view.webContents.emit('before-mouse-event', {}, { type: 'mouseDown', x: 12, y: 12 })
+  h.runtime.updateContext(undefined, null, 1)
+  sendReq('4', 'host.redirect', redirectPayload)
+  await waitUntil(() => Boolean(responseFor('4')))
+  assert.equal(responseFor('4').ok, false)
+  assert.equal(responseFor('4').error.code, 'LIMIT_EXCEEDED')
+
+  // 5) 失焦窗口即使有点击也拒绝
+  view.webContents.emit('before-mouse-event', {}, { type: 'mouseDown', x: 14, y: 14 })
+  h.window.isFocused = () => false
+  sendReq('5', 'host.redirect', redirectPayload)
+  await waitUntil(() => Boolean(responseFor('5')))
+  assert.equal(responseFor('5').ok, false)
+  h.window.isFocused = () => true
+
+  // 6) 暖池挂起 + 重入 (redirectDepth=1)：旧手势作废，新点击可独立跳转一次
+  assert.equal(h.runtime.suspendToPool(), true)
+  let auth2
+  await (await manager.authorizeWebFeature({ pluginId: manifest.id, featureId: 'hello' }, manager.session, async a => {
+    auth2 = a
+    h.runtime.resumeFromPool(a, undefined, null, 1)
+  })).completion
+  sendReq('6', 'host.redirect', redirectPayload)
+  await waitUntil(() => Boolean(responseFor('6')))
+  assert.equal(responseFor('6').ok, false)
+  assert.equal(responseFor('6').error.code, 'LIMIT_EXCEEDED')
+
+  view.webContents.emit('before-mouse-event', {}, { type: 'mouseDown', x: 16, y: 16 })
+  sendReq('7', 'host.redirect', redirectPayload)
+  await waitUntil(() => Boolean(responseFor('7')))
+  assert.equal(responseFor('7').ok, true)
+  assert.equal(redirected.length, 2)
+  assert.equal(auth1.isCurrent(), false)
+  auth2.revoke()
+})

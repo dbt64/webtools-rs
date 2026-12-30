@@ -33,7 +33,36 @@ pub const PLUGIN_HOST_CAPABILITIES: &[&str] = &[
     "active-window-context-v1",
     "plugin-input-sim-v1",
     "plugin-screen-pixel-v1",
+    "feature-invoke-interactive-defer-v1",
+    "feature-invoke-interactive-defer-v2",
 ];
+
+pub const FEATURE_INVOKE_DEFAULT_TIMEOUT: Duration = Duration::from_secs(30);
+pub const FEATURE_INVOKE_HARD_WALL_TIMEOUT: Duration = Duration::from_secs(210);
+
+pub(super) struct PendingFeatureInvoke {
+    pub wire_request_id: String,
+    pub business_request_id: String,
+    pub started_at: Instant,
+    pub deadline: Instant,
+    pub deferred: bool,
+}
+
+#[derive(Debug, Clone)]
+pub enum BeginFeatureInvokeOutcome {
+    Immediate(Ack),
+    Pending {
+        wire_request_id: String,
+        business_request_id: String,
+    },
+}
+
+#[derive(Debug, Clone)]
+pub struct CompletedFeatureInvoke {
+    pub wire_request_id: String,
+    pub business_request_id: String,
+    pub outcome: std::result::Result<Ack, String>,
+}
 
 #[derive(Debug, Clone, Default)]
 pub struct HelloInfo {
@@ -140,6 +169,10 @@ pub struct HostSession {
     input_sim_handler: Option<InputSimHandler>,
     screen_pixel_handler: Option<ScreenPixelHandler>,
     active_window_negotiated: bool,
+    interactive_invoke_defer_negotiated: bool,
+    interactive_invoke_defer_v2_negotiated: bool,
+    pending_feature_invokes: BTreeMap<String, PendingFeatureInvoke>,
+    completed_feature_invokes: Vec<CompletedFeatureInvoke>,
     next_active_window: Option<serde_json::Value>,
     scheduled_tasks: Option<Arc<Mutex<crate::scheduled_tasks::ScheduledTasks>>>,
     mcp_handler: Option<McpHandler>,
@@ -287,6 +320,10 @@ impl HostSession {
             input_sim_handler: None,
             screen_pixel_handler: None,
             active_window_negotiated: false,
+            interactive_invoke_defer_negotiated: false,
+            interactive_invoke_defer_v2_negotiated: false,
+            pending_feature_invokes: BTreeMap::new(),
+            completed_feature_invokes: Vec::new(),
             next_active_window: None,
         }
     }
@@ -340,6 +377,9 @@ impl Drop for HostSession {
         for pending in self.pending_mcp.values() { self.ownership.complete(&pending.request.call_id); }
         for request_id in self.pending_quick_invokes.values() {
             self.ownership.complete(request_id);
+        }
+        for pending in self.pending_feature_invokes.values() {
+            self.ownership.complete(&pending.business_request_id);
         }
     }
 }

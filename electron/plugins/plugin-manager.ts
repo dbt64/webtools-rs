@@ -610,7 +610,9 @@ export class PluginManager {
           && !this.intents.get(row.id)?.blocked && !['invalid', 'incompatible', 'faulted'].includes(row.status)
           && row.current.hash === snapshot.packageHash && row.current.version === snapshot.manifest.version
           && feature.requiredCapabilities.every(cap => isWebCapabilityImplemented(cap as import('webtools-plugin-sdk/internal/runtime/manifest-v2.mjs').CapabilityV2, snapshot.manifest) && row.requested.includes(cap as InstalledPluginCapability) && row.granted.includes(cap as InstalledPluginCapability))
-          && (!capability || isWebCapabilityImplemented(capability, snapshot.manifest) && (feature.requiredCapabilities as readonly string[]).includes(capability)
+          && (!capability || isWebCapabilityImplemented(capability, snapshot.manifest)
+            && ((feature.requiredCapabilities as readonly string[]).includes(capability)
+              || ((feature.optionalCapabilities as readonly string[] | undefined)?.includes(capability) ?? false))
             && row.requested.includes(capability) && row.granted.includes(capability))
       }
       if (!current()) fail('PERMISSION_DENIED')

@@ -55,11 +55,11 @@ await host.lifecycle.ready
 
 ### P4 接口速查与使用场景
 
-以下能力供 Manifest v3 Web 页面通过 `connectWebTools()` 使用；需要权限的能力要同时在插件 `requestedCapabilities` 和对应 Feature 的 `requiredCapabilities` 中声明，并由用户授权。`system`、`files` 等命名空间是可选的，应先判断是否存在。Node 无界面命令使用其自身的 Node SDK 接口，不应假设页面窗口 API 在命令处理器中可用。
+以下能力供 Manifest v3 Web 页面通过 `connectWebTools()` 使用；需要权限的能力要同时在插件 `requestedCapabilities` 和对应 Feature 的 `requiredCapabilities`（或 SDK 1.21.0+ 的 `optionalCapabilities`）中声明，并由用户授权。`system`、`files` 等命名空间是可选的，应先判断是否存在。Node 无界面命令使用其自身的 Node SDK 接口，不应假设页面窗口 API 在命令处理器中可用。
 
 | 场景 | 接口 | 权限 |
 | --- | --- | --- |
-| 用户选择文件或文件夹、用系统程序打开 | `files.select`、`files.openPath` | `system.file.select`、`system.path.open` |
+| 用户选择文件或文件夹、用系统程序打开、受控导出 TXT | `files.select`、`files.openPath`、`files.saveText` | `system.file.select`、`system.path.open`、`system.file.save` |
 | 读写系统剪贴板文字、图片、文件 | `clipboard.readText/readImage/readFiles`、`writeText/writeImage/writeFiles` | `clipboard.current.read`、`clipboard.write` |
 | 把文字粘贴回原应用 | `system.pasteText` | `system.input.paste` |
 | 发送 Windows 通知 | `system.notify` | `system.notification` |
@@ -559,3 +559,20 @@ module.exports = ({ mcpInput, signal }) => {
 SDK 与生成器的版本、Manifest/插件包格式和 Electron 原生 ABI 是独立概念。当前配套工具、仓库外使用方式及验证边界见 [开发工具与兼容](p6-toolchain-compatibility.md)，正式作者兼容指南随 SDK 一起提供：[版本与兼容](https://github.com/dbt64/webtools-plugin/blob/main/declarative-v1/docs/version-compatibility.md)。已有插件与用户数据不因工具升级而迁移。
 
 已安装插件的升级、配置默认值，以及 v1 与 v3 之间的数据和授权边界，见 [已安装插件与用户数据兼容](p6-installed-plugin-compatibility.md)。
+
+
+## 原生区域截图能力（SDK 1.20.0+）
+
+- **适用范围**：Manifest v3 `runtime.kind === 'node'` 插件（Web 窗口与 Node Command），复用既有 `system.screen.capture` 权限；纯 Web Runtime 不开放任意本地文件读取，调用返回 `NOT_AVAILABLE`。
+- **Web 窗口调用**：`connection.system.captureRegion({ hidePluginWindow?: boolean })` 返回 `{ status: 'cancelled' }` 或 `{ status: 'captured', captureId, filePath, width, height }`，使用完毕后调用 `connection.system.releaseCapture(captureId)` 立即释放受控临时 PNG。
+- **Node Command 调用**：`invocation.webtools.system.captureRegion({ hidePluginWindow: false })` 与 `releaseCapture(captureId)`，并按授权同时提供 `system.image.transform`、`system.notify`、`host.redirect` 及 `invocation.getRemainingBudgetMs?.()`；真实完成选区后宿主在主进程私有内存签发限定用途 `CaptureFollowUpGrant`，允许随后执行一次受控 `clipboard.writeText` 或 `host.redirect`（详见 [docs/native-region-capture.md](native-region-capture.md)）。
+
+## 可选权限、受控文本导出与窗口新手势跳转（SDK 1.21.0+）
+
+- **Feature `optionalCapabilities` 与 `host.capabilities()`**：Feature 可在 `optionalCapabilities` 中声明非必需启动能力（须在插件顶层 `requestedCapabilities` 中声明且不与 `requiredCapabilities` 重叠）。未授权可选权限不会阻塞 Feature 启动或隐藏入口；每次能力调用仍由宿主实时复核声明、授权、撤权与前台手势。Web 页面可随时调用零权限只读接口 `await client.host.capabilities()` 获取 `{ required, optional, granted, supportedMethods }` 以区分「旧宿主不支持」与「新宿主未授权」。
+- **窗口真实前台新手势跳转（`host.redirect`）**：从跳板或前序重定向进入（`redirectDepth >= 1`）的 Web 插件主窗，不得自动再次重定向，也不得借用 `CaptureFollowUpGrant`；但当用户在当前活跃窗口上下文中产生由宿主主进程直接捕获的真实前台新手势（如真实点击翻译按钮或非重复快捷键）时，该次单步 `host.redirect` 按新会话步起算（允许一次新的用户主动跳转），同一手势不得连续跳转，窗口上下文切换、热复用或失焦即失效。
+- **受控文本导出（`system.file.save` / `files.saveText`）**：最小独立导出权限（不隐式复用 `system.file.select` 或 `system.path.open`）。Web 页面仅传入 `{ text, suggestedName? }`（UTF-8 上限 `8 MiB`，`suggestedName` 仅允许纯 `.txt` 文件名，拒绝路径分隔符、控制字符与 Windows 保留名）。宿主校验前台手势、串行防重入与 `20 次/分钟` 限流后弹出原生另存为对话框，并严格区分「新建目标」与「已确认替换的既有目标」：
+  - **新建目标**：同目录独占临时文件（`wx`）原样 UTF-8 写入并 `sync`/`close`，最后检查后零 `await` 同步复核取消、撤权、窗口归属与请求级 `contextEpoch`（同窗热复用换上下文立即失效），再以目标已存在即返回 `EEXIST` 的同卷硬链接（`link`）原子发布并移除临时名；文件系统不支持硬链接时安全报 `REPLACE_FAILED`，绝不降级为无条件覆盖或删除原文件。
+  - **覆盖既有目标**：选中既有路径不视为无条件覆盖许可，经宿主原生确认框展示当前文件字节数与修改时间取得明确确认并绑定确认时的身份与内容指纹（`dev`/`ino`/`size`/`mtime`/`ctime` 及内容 SHA-256）；提交前发现目标消失、类型变更、同名替换或内容修改立即中止返回 `TARGET_CONFLICT`/`INVALID_TARGET`。最后检查完成后零 `await` 同步复核再调用 `rename`（注：常规文件 API 的 `rename` 覆盖不具备 OS 级单原语 CAS，极小 OS 级窗口仍属系统边界）。
+  - **异步拒绝与临时文件清理边界**：`WebHostCapabilities` 对底层保存任务挂载双向结算观察分支，确保同步抛错、对话框异步拒绝及外层提前取消/换上下文后的底层迟到拒绝均零 `unhandledRejection`，并在底层任务真正结算前保持串行互斥槽位不提前放开。独占创建临时文件后在写入前从已打开句柄提取 `dev`/`ino` 可靠身份（不退回按路径认领）；首次与每轮清理前均对临时名执行不跟随链接的 `lstat` 核验，仅当仍为普通文件且身份一致时才紧接执行 `unlink`（注：按路径复核与删除之间仍存在常规 OS 级竞态窗口）。身份失配、原身份不可用、目录或符号链接均保守停止零盲删；可重试的核验或删除占用在单次保存共享最多 3 轮预算内退避重试（`20ms / 60ms`），核验失败的轮次不执行删除。持续失败或无法安全清理时保留真实业务结果并至多输出一次仅含固定阶段、白名单错误码与轮数的脱敏诊断（不含路径、文件名、正文、错误原文或文件标识）；该极端边界下磁盘仍可能残留本次创建的临时文件名。
+  - 调用仅返回 `{ status: 'saved', bytesWritten }`、`{ status: 'cancelled' }` 或 `{ status: 'failed', code }` 三态，绝不向页面返回任何本地文件路径；提交前取消、失败、撤权或换上下文均尝试清理临时文件且绝不破坏已有原文件。

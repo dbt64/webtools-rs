@@ -531,7 +531,9 @@ mod tests {
         let mut session = webtools_ipc::HostSession::with_ownership(server.accept().unwrap(),
             webtools_ipc::state::LauncherStateStore::memory(), ownership.clone());
         let (events, receiver) = mpsc::channel();
-        run(command, &mut session, &ownership, &events).unwrap();
+        let mut pending_invokes = std::collections::HashMap::new();
+        run(command, &mut session, &mut pending_invokes, &ownership, &events).unwrap();
+        assert!(pending_invokes.is_empty());
         manager.join().unwrap();
         assert!(!ownership.has_owners());
         assert!(matches!(receiver.try_recv(), Ok(HostEvent::SessionEnded(value)) if value == id));
@@ -563,7 +565,20 @@ mod tests {
         let command = HostCommand::invoke_launcher_with_selection("test.plugin".into(), "open".into(), selection)
             .with_request_ownership(None);
         let (events, _) = mpsc::channel();
-        assert!(run(command, &mut session, &ownership, &events).is_err());
+        let mut pending_invokes = std::collections::HashMap::new();
+        run(command, &mut session, &mut pending_invokes, &ownership, &events).unwrap();
+        // 对端收到 feature-invoke 后直接断连：后续 pump 检测到断连，退出时清理挂起与 ownership
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let mut saw_err = false;
+        while Instant::now() < deadline {
+            if session.pump(Duration::from_millis(20)).is_err() {
+                saw_err = true;
+                break;
+            }
+        }
+        assert!(saw_err);
+        dispatch::discard_pending_invokes(&mut pending_invokes, &ownership, &events);
+        drop(session);
         manager.join().unwrap();
         assert!(!ownership.has_owners());
     }
@@ -600,11 +615,14 @@ mod tests {
             ownership.clone(),
         );
         let (events, receiver) = mpsc::channel();
+        let mut pending_invokes = std::collections::HashMap::new();
         let started = Instant::now();
-        let error = run(command.clone(), &mut session, &ownership, &events).unwrap_err();
-        assert!(matches!(error, webtools_ipc::ProtocolError::Malformed("ack timeout")));
+        run(command.clone(), &mut session, &mut pending_invokes, &ownership, &events).unwrap();
+        while !pending_invokes.is_empty() {
+            let _ = session.pump(Duration::from_millis(25));
+            dispatch::settle_completed_invokes(&mut session, &mut pending_invokes, &ownership, &events).unwrap();
+        }
         assert!(started.elapsed() >= Duration::from_secs(30));
-        discard_pending_command(command, &ownership, &events, &error.to_string());
         assert!(!ownership.has_owners());
         assert!(matches!(receiver.try_recv(), Ok(HostEvent::SessionEnded(value)) if value == id));
         assert!(receiver.try_recv().is_err());
@@ -656,7 +674,14 @@ mod tests {
                 ownership.clone(),
             );
             let (events, receiver) = mpsc::channel();
-            run(command, &mut session, &ownership, &events).unwrap();
+            let mut pending_invokes = std::collections::HashMap::new();
+            run(command, &mut session, &mut pending_invokes, &ownership, &events).unwrap();
+            let wait_deadline = Instant::now() + Duration::from_secs(3);
+            while !pending_invokes.is_empty() && Instant::now() < wait_deadline {
+                session.pump(Duration::from_millis(20)).unwrap();
+                dispatch::settle_completed_invokes(&mut session, &mut pending_invokes, &ownership, &events).unwrap();
+            }
+            assert!(pending_invokes.is_empty());
             if accepted {
                 assert!(matches!(
                     receiver.recv().unwrap(),

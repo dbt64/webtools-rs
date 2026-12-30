@@ -168,6 +168,32 @@ impl NativeApp {
             false
         }
     }
+    /// 为即将收起表面（如快捷面板触发后台图片/文件命令）分配独立请求所有权会话，
+    /// 确保面板立即关闭并释放表面 session 后，后台命令在 Electron 侧仍持有保活租约直至执行结束。
+    pub(super) fn command_with_dedicated_session(&self, command: HostCommand) -> bool {
+        let request_session = webtools_ipc::new_request_id();
+        self.ownership.begin_session(&request_session);
+        let command = command.with_request_ownership(Some(request_session.clone()));
+        if let Some(id) = command.request_id() {
+            crate::startup::trace_window(
+                "activation",
+                Some(id),
+                self.runtime.borrow().as_ref().and_then(HostRuntime::electron_pid),
+            );
+        }
+        self.prefetch_cancelled.store(true, Ordering::Relaxed);
+        self.ensure_manager();
+        if let Some(runtime) = self.runtime.borrow().as_ref() {
+            if runtime.handle().send(command).is_ok() {
+                return true;
+            }
+        }
+        self.ownership.end_session(&request_session);
+        if let Some(runtime) = self.runtime.borrow().as_ref() {
+            let _ = runtime.handle().send(HostCommand::SyncOwnership);
+        }
+        false
+    }
     pub(super) fn open_manager_page(&self, section: &'static str) {
         self.open_manager_target(HostCommand::open_page(section));
     }
@@ -265,6 +291,15 @@ impl NativeApp {
             .filter(|pending| pending.request_id == request_id)
             .cloned()
         else {
+            // 后台命令（如面板已提前收起后的「文字识别+翻译」「OCR 表格/公式识别」跳板）
+            // 经 host.redirect 打开目标窗口时无 pending_handoff；若当前无活跃原生表面，
+            // 同样验证 Electron 进程身份并协助将目标窗口可靠置前聚焦。
+            if self.pending_handoff.borrow().is_none()
+                && self.state.borrow().active == Surface::Hidden
+                && !self.state.borrow().is_pending()
+            {
+                return visual::show_target_and_hide_surface(handle, process_id, 0);
+            }
             return false;
         };
         let source = if self.state.borrow().active == pending.source {

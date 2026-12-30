@@ -108,7 +108,7 @@ export class WebPluginBridge {
     }
     if (this.pending.size >= 16) { this.reply(id, 'LIMIT_EXCEEDED'); return }
     const controller = new AbortController()
-    const timeout = capability?.method === 'files.select' || capability?.method === 'tasks.request' ? Infinity : capability?.method === 'ai.stream' ? 120_000 : capability?.method === 'ai.complete' ? 60_000 : 30_000
+    const timeout = capability?.method === 'files.select' || capability?.method === 'files.saveText' || capability?.method === 'tasks.request' || capability?.method === 'system.captureRegion' ? Infinity : capability?.method === 'ai.stream' ? 120_000 : capability?.method === 'ai.complete' ? 60_000 : 30_000
     const entry: Pending = { event, controller, deadline: this.now() + timeout,
       timer: Number.isFinite(timeout) ? setTimeout(() => this.finish(id, entry, 'TIMEOUT'), timeout) : undefined }
     this.pending.set(id, entry)

@@ -40,6 +40,10 @@ export interface FeatureInvocationDependencies {
   publishQuickResult?(payload: FeatureQuickResultPayload): Promise<void>
   clearQuickResult?(binding: FeatureResultControl): Promise<void>
   quickResultEffects?(binding: FeatureResultControl, signal: AbortSignal): NodeCommandOptions['effects']
+  onInteractiveCaptureStart?(
+    requestId: string,
+    request: { readonly interactionBudgetMs: number; readonly remainingHardWallMs: number },
+  ): void | number | Promise<void | number>
   now?: () => number
 }
 
@@ -165,9 +169,19 @@ export class FeatureInvocationService {
       try {
         if (this.deps.activateWebFeature) {
           const binding = { requestId: request.requestId, ref: request.ref }
-          const options: NodeCommandOptions | undefined = request.quickResult ? { resultTarget: 'super-panel', signal: entry.abort.signal,
-            effects: this.deps.quickResultEffects?.(binding, entry.abort.signal) } : undefined
-          if (options) this.displayed = null
+          const onInteractiveCaptureStart = this.deps.onInteractiveCaptureStart
+            ? (captureReq: { readonly interactionBudgetMs: number; readonly remainingHardWallMs: number }) =>
+                this.deps.onInteractiveCaptureStart!(request.requestId, captureReq)
+            : undefined
+          const options: NodeCommandOptions | undefined = request.quickResult
+            ? {
+                resultTarget: 'super-panel',
+                signal: entry.abort.signal,
+                effects: this.deps.quickResultEffects?.(binding, entry.abort.signal),
+                onInteractiveCaptureStart,
+              }
+            : (onInteractiveCaptureStart ? { signal: entry.abort.signal, onInteractiveCaptureStart } : undefined)
+          if (request.quickResult) this.displayed = null
           const outcome = await this.deps.activateWebFeature(request.ref, runtimeContext(age()), request.source, options, request.activeWindow)
           if (entry.abort.signal.aborted || this.replay.get(request.requestId) !== entry) return result(request.requestId, 'cancelled', 'cancelled')
           if (request.quickResult && outcome?.status === 'completed' && outcome.result) {

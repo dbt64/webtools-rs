@@ -789,7 +789,7 @@ test('storage.secrets isolates per plugin, enforces 4KB/64KB quotas and key form
   await assert.rejects(() => denied.call('storage.secrets.list', null), e => e.code === 'PERMISSION_DENIED')
 })
 
-test('capability tables strictly agree across SDK CAPABILITIES_V3, schema enum, V3_CAPABILITIES, and IMPLEMENTED_WEB_CAPABILITIES (26 items)', async () => {
+test('capability tables strictly agree across SDK CAPABILITIES_V3, schema enum, V3_CAPABILITIES, and IMPLEMENTED_WEB_CAPABILITIES (27 items)', async () => {
   const { readFile } = await import('node:fs/promises')
   const { CAPABILITIES_V3 } = await import('webtools-plugin-sdk/manifest')
   const { V3_CAPABILITIES } = await import('./plugin-registry.ts')
@@ -797,7 +797,7 @@ test('capability tables strictly agree across SDK CAPABILITIES_V3, schema enum, 
   const schemaV3 = JSON.parse(await readFile(new URL(import.meta.resolve('webtools-plugin-sdk/manifest.schema.v3.json')), 'utf8'))
 
   const expected = [...CAPABILITIES_V3].sort()
-  assert.equal(expected.length, 26)
+  assert.equal(expected.length, 27)
   assert.deepEqual([...schemaV3.$defs.capability.enum].sort(), expected)
   assert.deepEqual([...V3_CAPABILITIES].sort(), expected)
   assert.deepEqual([...IMPLEMENTED_WEB_CAPABILITIES].sort(), expected)

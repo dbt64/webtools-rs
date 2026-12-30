@@ -55,6 +55,7 @@ import { ElectronHostOwnership, type HostOwnershipSnapshot } from './services/el
 import { IdleQuitController, parseIdleGraceMs } from './services/idle-quit-controller.ts'
 import { parseNativeManagerCommand, readSafeClipboardHistoryImageBytes } from './services/native-manager-commands'
 import { FeatureInvocationService } from './services/feature-invocation-service'
+import { createInteractiveInvokeDeferHandler } from './services/interactive-invoke-defer'
 import { overlayNativeLauncherSettings, projectWebsitesForNative } from './services/native-launcher-settings'
 import { resolveManagerTestProfile } from './services/manager-test-options'
 import { createElectronPluginHost } from './plugins/electron-plugin-host'
@@ -85,8 +86,11 @@ import { Translation2WebsiteHost, isAllowedTranslationWebsiteUrl } from './plugi
 import { TRANSLATION2_IPC_CHANNELS } from '../src/shared/translation2-ipc.ts'
 import type { Translation2WebsiteProviderId } from '../src/shared/translation2-contracts.ts'
 import { PluginThemeController } from './plugins/plugin-theme-controller.ts'
-import { FeatureActivationService, FeaturePresentationRouter, resolveRedirectTextContext } from './services/feature-activation.ts'
+import { FeatureActivationService, FeaturePresentationRouter } from './services/feature-activation.ts'
+import { createFeatureRedirectHandler } from './services/feature-redirect.ts'
 import { NodeCommandExecutionAdapter } from './plugins/node-command-execution.ts'
+import { CaptureResourceRegistry } from './plugins/capture-resource-registry.ts'
+import { RegionCaptureRateLimiter } from './plugins/region-capture-rate-limiter.ts'
 import { registerTranslation2Handlers } from './ipc/translation2-handlers.ts'
 import { parseSuperPanelSettingsStatus, type SuperPanelSettings } from '../src/shared/super-panel-settings.ts'
 
@@ -226,6 +230,7 @@ async function dispatchScheduledTaskOperation(method: 'request' | 'list' | 'remo
     ...(method === 'request' ? { request: payload } : method === 'remove' ? payload as { code: string } : {}) }, 10_000)
 }
 let commandCapabilityEffects: Omit<WebCapabilityEffects, 'hasForegroundGesture'> | null = null
+let captureResources: CaptureResourceRegistry | null = null
 let effectsForWindow: ((getWindow: () => BrowserWindow | null) => Omit<WebCapabilityEffects, 'hasForegroundGesture'>) | null = null
 let electronHostReady = false
 let activationInFlight = 0
@@ -593,7 +598,7 @@ async function executeNativeManagerCommand(message: NativeManagerEnvelope): Prom
   await openTranslation2Window(command.requestId, command.text, command.source ?? 'launcher', command.handoffRequestId)
 }
 
-async function presentPluginWindow(window: BrowserWindow, afterSwap?: () => void): Promise<void> {
+async function presentPluginWindow(window: BrowserWindow, afterSwap?: () => void, canActivate?: () => boolean): Promise<void> {
   if (window === managerWindow) traceWindowStartup('manager-page-usable')
   await presentWindow(window, async (requestId, target) => {
     const client = nativeManagerClient
@@ -604,7 +609,7 @@ async function presentPluginWindow(window: BrowserWindow, afterSwap?: () => void
       } catch (error) { if (client.isConnected) throw error }
     }
     return false
-  }, afterSwap)
+  }, afterSwap, canActivate)
 }
 
 async function openTranslation2Window(requestId: string, text: string | null, entry = 'manager', handoffRequestId = requestId): Promise<void> {
@@ -1016,6 +1021,9 @@ app.whenReady().then(async () => {
     [app.getPath('userData'), process.env.USERPROFILE ?? '', __dirname, dirname(process.execPath)],
     [nativePipeAuthenticationToken ?? '', ...Object.entries(process.env).filter(([name]) => /TOKEN|SECRET|PASSWORD|API_KEY/i.test(name)).map(([, value]) => value ?? '')],
   )
+  captureResources = new CaptureResourceRegistry()
+  const activeCaptureResources = captureResources
+  const regionCaptureRateLimiter = new RegionCaptureRateLimiter()
   const createFeatureRuntime = (getWindow: () => BrowserWindow | null) => new WebPluginRuntime(getWindow, {},
     (authority, owner) => {
       const store = authority?.development ? pluginDevelopment?.capabilityStore(authority) : pluginManager?.store
@@ -1029,7 +1037,7 @@ app.whenReady().then(async () => {
     (window, point) => pluginWindows?.handlePluginMouseDown(window, point), traceWindowStartup,
     (window, action) => pluginWindows?.applySearchUi(window, action),
     (window, id, request) => pluginWindows ? pluginWindows.dispatchPluginWindow(window, id, request) : Promise.reject(new Error('Window manager unavailable')),
-    { subscribe: subscribeClipboardHistory, unsubscribe: unsubscribeClipboardHistory }, bindWindowStartupTrace)
+    { subscribe: subscribeClipboardHistory, unsubscribe: unsubscribeClipboardHistory }, bindWindowStartupTrace, activeCaptureResources, regionCaptureRateLimiter)
   executeScheduledPluginTask = async payload => {
     if (!payload || typeof payload !== 'object' || Array.isArray(payload)) throw new Error('Invalid scheduled execution')
     const task = payload as Record<string, unknown>
@@ -1121,7 +1129,7 @@ app.whenReady().then(async () => {
       const store = authority.development ? pluginDevelopment?.capabilityStore(authority) : pluginManager?.store
       if (!store || !commandCapabilityEffects) throw new Error('Command Host capabilities unavailable.')
       return { store, effects: { ...commandCapabilityEffects, scheduledTasks: dispatchScheduledTaskOperation } }
-    }, diagnostics: runtimeDiagnostics, onOwnershipChanged: maybeQuitIdleElectronHost,
+    }, diagnostics: runtimeDiagnostics, captureResources: activeCaptureResources, regionCaptureRateLimiter, onOwnershipChanged: maybeQuitIdleElectronHost,
     onCleanupFailed: () => { console.error('[plugins] Command cleanup failed; exiting this Electron Host.'); app.quit() },
   })
   featureActivation = new FeatureActivationService(async (ref, dispatch) => {
@@ -1446,39 +1454,16 @@ app.whenReady().then(async () => {
       }
       await returnToNativeLauncher()
     },
-    redirectFeature: async input => {
-      const currentDepth = input.depth ?? 0
-      if (currentDepth >= 1) {
-        throw Object.assign(new Error('Redirect depth exceeded'), { code: 'REDIRECT_DEPTH_EXCEEDED' })
-      }
-      if (!featureActivation) {
-        throw Object.assign(new Error('Feature activation unavailable'), { code: 'NOT_AVAILABLE' })
-      }
-      let context: InvocationTextContext | undefined
-      if (input.context?.type === 'text') {
-        const resolved = featureRegistry?.resolve({ pluginId: input.pluginId, featureId: input.featureId })
-        const acceptedContexts = resolved?.feature.sourceKind === 'runtime-v3'
-          ? resolved.feature.acceptedContexts
-          : resolved?.feature.sourceKind === 'built-in'
-            ? [{ type: 'text' as const, sources: ['selected-text' as const] }, { type: 'none' as const, sources: [] as const }]
-            : []
-        context = resolveRedirectTextContext(acceptedContexts, input.context.text)
-      } else if (input.context?.type === 'files' || input.context?.type === 'directories') {
-        const itemKind = input.context.type === 'files' ? 'file' : 'directory'
-        context = {
-          type: input.context.type,
-          source: 'explorer-selection',
-          items: input.context.paths.map(path => ({ kind: itemKind, path })),
-          ageMs: 0,
-        }
-      }
-      await featureActivation.activate({
-        ref: { pluginId: input.pluginId, featureId: input.featureId },
-        surface: 'manager',
-        redirectDepth: currentDepth + 1,
-        ...(context ? { context } : {}),
-      })
-    },
+    redirectFeature: createFeatureRedirectHandler({
+      resolveFeature: ref => featureRegistry?.resolve(ref) ?? null,
+      isTranslationEnabled: () => builtinTranslationLifecycle?.isEnabled() ?? false,
+      isTranslationWindowReady: () => Boolean(translationWindow),
+      openTranslation: (requestId, text) => openTranslation2Window(requestId, text, 'plugin-redirect'),
+      activateFeature: request => {
+        if (!featureActivation) throw Object.assign(new Error('Feature activation unavailable'), { code: 'NOT_AVAILABLE' })
+        return featureActivation.activate(request)
+      },
+    }),
     readClipboardFiles: async () => {
       if (!nativeManagerClient?.supportsClipboardFilesV1) {
         throw Object.assign(new Error('Native clipboard files pipe unavailable'), { code: 'NOT_AVAILABLE' })
@@ -1539,7 +1524,7 @@ app.whenReady().then(async () => {
     },
     deleteRuntimeData: async pluginId => { await webPluginRuntime?.clearPluginData(pluginId); await clearPluginBrowserData(pluginId) },
     clearTemporaryWindowTarget: pluginId => pluginWindows?.clearInstalledTemporaryTarget(pluginId),
-    closeFeatureWindows: async pluginId => { await Promise.all([pluginWindows?.closePlugin(pluginId), pluginCommands?.cancelPlugin(pluginId)]) } }, runtimeAcceptanceHostOverrides)
+    closeFeatureWindows: async pluginId => { await Promise.all([pluginWindows?.closePlugin(pluginId), pluginCommands?.cancelPlugin(pluginId), activeCaptureResources.releaseForPlugin(pluginId)]) } }, runtimeAcceptanceHostOverrides)
   webCapabilityEffects = pluginHost.webEffects
   effectsForWindow = pluginHost.webEffectsForWindow
   commandCapabilityEffects = pluginHost.commandEffects
@@ -1656,7 +1641,7 @@ app.whenReady().then(async () => {
     isWebFeature: ref => pluginDevelopment?.ownsPlugin(ref.pluginId) || (pluginManager?.isWebPackage(ref.pluginId) ?? false),
     activateWebFeature: async (ref, context, surface = 'launcher', quickResult, activeWindow) => {
       if (!featureActivation) throw new Error('Feature activation unavailable')
-      if (quickResult && pluginDevelopment?.ownsPlugin(ref.pluginId)) {
+      if (quickResult?.resultTarget && pluginDevelopment?.ownsPlugin(ref.pluginId)) {
         let outcome: FeatureActivationOutcome | undefined
         const ticket = await pluginDevelopment.authorizeFeature(ref, async (authority, current) => {
           outcome = await featureActivation!.activateAuthorized(authority, surface, context, quickResult, current, activeWindow)
@@ -1667,6 +1652,7 @@ app.whenReady().then(async () => {
       }
       return featureActivation.activate({ ref, surface, context, quickResult, activeWindow })
     },
+    onInteractiveCaptureStart: createInteractiveInvokeDeferHandler(() => nativeManagerClient),
     supportsQuickResult: () => nativeManagerClient?.supportsQuickResult ?? false,
     publishQuickResult: async payload => { await nativeManagerClient!.request('feature-result-v1', payload, 5000) },
     clearQuickResult: async binding => { await nativeManagerClient!.request('feature-result-clear-v1', binding, 5000) },
@@ -1800,6 +1786,14 @@ app.on('before-quit', event => {
       await translationWindow?.close()
       await pluginWindows?.closeAll()
       await pluginCommands?.closeAll()
+      const captureCleanup = await Promise.race([
+        captureResources?.releaseAll().catch(() => null) ?? Promise.resolve(null),
+        new Promise<null>(resolve => { const t = setTimeout(() => resolve(null), 5_000); t.unref?.() }),
+      ])
+      if (captureCleanup && captureCleanup.pending > 0) {
+        const codes = [...new Set(captureResources?.listPending().map(item => item.lastErrorCode) ?? [])]
+        console.warn(`[capture] ${captureCleanup.pending} temporary capture(s) still pending cleanup on exit (codes: ${codes.join(',') || 'UNKNOWN'}); deferred to next startup sweep.`)
+      }
       await webPluginRuntime?.close()
     })().finally(() => app.quit())
     return

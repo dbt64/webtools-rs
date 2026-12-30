@@ -1,13 +1,28 @@
 import type { UtilityProcess, ForkOptions } from 'electron'
+import { randomUUID } from 'node:crypto'
 import { dirname, join } from 'node:path'
 import { validateCapabilityRequest, type WindowContextInfo } from 'webtools-plugin-sdk/internal/web/capability-methods.mjs'
 import { WebHostCapabilities, type InvocationTextContext, type WebCapabilityEffects } from './web-host-capabilities.ts'
-import type { WebFeatureAuthority } from './web-feature-authority.ts'
+import type { WebFeatureAuthority, WebCapability } from './web-feature-authority.ts'
 import type { PluginStore } from './plugin-store.ts'
 import type { NodePluginRuntimeDescriptor } from './node-plugin-preload-bootstrap.ts'
 import type { PluginRuntimeDiagnostics } from './plugin-runtime-diagnostics.ts'
 import { nextRuntimeGeneration } from './runtime-generation.ts'
 import { hasExactResultFields, parseFeatureTextResult, type FeatureTextResult } from '../../src/shared/feature-quick-result-contracts.ts'
+import { CaptureResourceRegistry } from './capture-resource-registry.ts'
+import { RegionCaptureRateLimiter } from './region-capture-rate-limiter.ts'
+import { CaptureFollowUpGrantSlot } from './capture-follow-up-grant.ts'
+import { ExecutionBudget, type ExecutionBudgetOptions } from './execution-budget.ts'
+
+const COMMAND_CAPABILITIES: readonly WebCapability[] = [
+  'system.media.image',
+  'system.screen.capture',
+  'system.notification',
+  'plugin.navigation',
+  'sharedAI.complete',
+  'clipboard.write',
+  'external.open',
+]
 
 export type NodeCommandOutcome = { readonly status: 'completed'; readonly result?: FeatureTextResult; readonly externalOpened?: true; readonly mcpResult?: Record<string, unknown> } | { readonly status: 'cancelled' }
 export interface NodeCommandOptions {
@@ -18,6 +33,8 @@ export interface NodeCommandOptions {
   readonly effects?: Partial<Omit<WebCapabilityEffects, 'hasForegroundGesture'>>
   readonly initiatedByRedirect?: boolean
   readonly redirectDepth?: number
+  readonly onInteractiveCaptureStart?: (request: { readonly interactionBudgetMs: number; readonly remainingHardWallMs: number }) => void | number | Promise<void | number>
+  readonly budgetOverrides?: Partial<Pick<ExecutionBudgetOptions, 'normalBudgetMs' | 'hardWallBudgetMs' | 'maxInteractionBudgetMs' | 'postCaptureReserveMs' | 'postCaptureComputeBudgetMs' | 'finalCleanupReserveMs' | 'now'>>
 }
 
 interface CommandExecution {
@@ -30,15 +47,22 @@ const executionError = (code: string, message: string) => Object.assign(new Erro
 /** Runtime 2.0 Node command adapter: validated materialization and existing Host capabilities. */
 export class NodeCommandExecutionAdapter {
   private readonly active = new Set<CommandExecution>()
+  private readonly captureResources: CaptureResourceRegistry
+  private readonly regionCaptureRateLimiter: RegionCaptureRateLimiter
   private closed = false
   constructor(private readonly deps: {
     fork(modulePath: string, options: ForkOptions): UtilityProcess
     resolve(authority: WebFeatureAuthority): Promise<Omit<NodePluginRuntimeDescriptor, 'generation'>>
     capabilities(authority: WebFeatureAuthority): { store: PluginStore; effects: Omit<WebCapabilityEffects, 'hasForegroundGesture'> }
     diagnostics: PluginRuntimeDiagnostics
+    captureResources?: CaptureResourceRegistry
+    regionCaptureRateLimiter?: RegionCaptureRateLimiter
     onOwnershipChanged(): void
     onCleanupFailed(): void
-  }) {}
+  }) {
+    this.captureResources = deps.captureResources ?? new CaptureResourceRegistry()
+    this.regionCaptureRateLimiter = deps.regionCaptureRateLimiter ?? new RegionCaptureRateLimiter()
+  }
   get hasActiveWork(): boolean { return this.active.size > 0 }
   async execute(authority: WebFeatureAuthority, context?: InvocationTextContext, options: NodeCommandOptions = {}, activeWindow?: WindowContextInfo | null): Promise<NodeCommandOutcome> {
     const manifest = authority.snapshot.manifest
@@ -59,10 +83,15 @@ export class NodeCommandExecutionAdapter {
     this.active.add(execution); this.deps.onOwnershipChanged()
     const removeRevoke = authority.onRevoke(() => abort.abort())
     const generation = nextRuntimeGeneration()
+    const invocationId = randomUUID()
     this.deps.diagnostics.begin(manifest.id, generation, feature.id)
     const receivedAt = Date.now()
     let timedOut = false
-    const deadline = setTimeout(() => { timedOut = true; abort.abort() }, 30_000)
+    const executionBudget = new ExecutionBudget({
+      ...options.budgetOverrides,
+      onTimeout: () => { timedOut = true; abort.abort() },
+    })
+    const followUpGrantSlot = new CaptureFollowUpGrantSlot()
     let child: UtilityProcess | undefined
     let capabilities: WebHostCapabilities | undefined
     let exited = false
@@ -74,11 +103,27 @@ export class NodeCommandExecutionAdapter {
     let externalOpened = false
     try {
       const dependencies = this.deps.capabilities(authority)
-      let gesture = !options.task && options.mcpInput === undefined && !options.initiatedByRedirect
+      const allowInteractiveCapture = !options.task && options.mcpInput === undefined && !options.initiatedByRedirect
+      let gesture = allowInteractiveCapture
       capabilities = new WebHostCapabilities({ authority, store: dependencies.store,
         context: context ? { ...context, ageMs: context.ageMs + Date.now() - receivedAt } : undefined,
         activeWindow: activeWindow ?? null,
         redirectDepth: options.redirectDepth ?? (options.initiatedByRedirect ? 1 : 0),
+        now: options.budgetOverrides?.now,
+        captureResources: this.captureResources,
+        regionCaptureRateLimiter: this.regionCaptureRateLimiter,
+        executionBudget,
+        followUpGrantSlot,
+        runtimeGeneration: generation,
+        invocationId,
+        allowCaptureFollowUp: allowInteractiveCapture,
+        disallowRegionCapture: !allowInteractiveCapture,
+        onInteractiveCaptureStart: options.onInteractiveCaptureStart,
+        onInteractiveCaptureSettled: ({ remainingComputeMs }) => {
+          if (child && !exited && !abort.signal.aborted) {
+            try { child.postMessage({ type: 'budget-update', remainingMs: remainingComputeMs }) } catch {}
+          }
+        },
         isRuntimeCurrent: () => this.active.has(execution) && !abort.signal.aborted && authority.isCurrent(),
         effects: { ...dependencies.effects, ...options.effects, hasForegroundGesture: () => { const available = gesture; gesture = false; return available } },
       })
@@ -111,10 +156,11 @@ export class NodeCommandExecutionAdapter {
           if (abort.signal.aborted) { cancel(); return }
           try {
             child!.postMessage({ type: 'start', descriptor: { ...descriptor, generation },
+              remainingBudgetMs: executionBudget.getRemainingComputeMs(),
               ...(options.task ? { task: options.task } : {}),
               ...(options.mcpInput !== undefined ? { mcpInput: options.mcpInput } : {}),
               ...(options.resultTarget ? { resultTarget: options.resultTarget } : {}),
-              capabilities: ['sharedAI.complete', 'clipboard.write', 'external.open'].filter(cap => authority.isCurrent(cap as 'sharedAI.complete' | 'clipboard.write' | 'external.open')) })
+              capabilities: COMMAND_CAPABILITIES.filter(cap => authority.isCurrent(cap)) })
           } catch { reject(executionError('COMMAND_START_FAILED', 'Command execution could not start.')) }
         })
         child!.on('error', () => reject(executionError('COMMAND_PROCESS_ERROR', 'Command utility process reported a fatal error.')))
@@ -180,7 +226,7 @@ export class NodeCommandExecutionAdapter {
         timestamp: Date.now(), runtimeGeneration: generation })
       throw error
     } finally {
-      clearTimeout(deadline); removeRevoke(); abort.abort(); capabilities?.dispose(); authority.revoke()
+      executionBudget.dispose(); followUpGrantSlot.revoke(); removeRevoke(); abort.abort(); capabilities?.dispose(); authority.revoke()
       options.signal?.removeEventListener('abort', cancelInput)
       try {
         if (child && !exited) {
@@ -197,8 +243,12 @@ export class NodeCommandExecutionAdapter {
           try { await Promise.race([exit, new Promise<never>((_, reject) => { timer = setTimeout(() => reject(new Error('Command process cleanup timed out.')), 5000) })]) }
           finally { clearTimeout(timer) }
         }
+        await this.captureResources.releaseForInvocation(invocationId)
         resolveDone()
-      } catch (error) { rejectDone(error); this.deps.onCleanupFailed(); throw error }
+      } catch (error) {
+        await this.captureResources.releaseForInvocation(invocationId).catch(() => {})
+        rejectDone(error); this.deps.onCleanupFailed(); throw error
+      }
       finally { child?.removeAllListeners(); this.active.delete(execution); this.deps.onOwnershipChanged() }
     }
     if (terminalError) throw terminalError

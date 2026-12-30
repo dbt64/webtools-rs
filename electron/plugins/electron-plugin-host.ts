@@ -1,14 +1,15 @@
 import { app, clipboard, ClipboardItem, desktopCapturer, dialog, nativeImage, Notification, screen, shell, type BrowserWindow, type WebContents } from 'electron'
 import { lstat, open } from 'node:fs/promises'
 import { spawn } from 'node:child_process'
-import { extname } from 'node:path'
+import { extname, join } from 'node:path'
+import { NativeRegionCapture, selectNativeRegion } from '../services/native-region-capture.ts'
 import type { DataStore } from '../services/data-store.ts'
 import type { SharedAIService } from '../services/shared-ai-service.ts'
 import { electronCipher } from '../services/secret-store.ts'
 import { PluginManager } from './plugin-manager.ts'
 import type { PluginConsent } from './permission-broker.ts'
 import { formatPluginConsentDetail } from './plugin-consent-view.ts'
-import { LIMITS } from './manifest.ts'
+import { LIMITS_V3 } from 'webtools-plugin-sdk/internal/runtime-v3/manifest-v3.mjs'
 import { fail } from './errors.ts'
 import type { ScreenDisplayInfo, WebCapabilityEffects } from './web-host-capabilities.ts'
 import { completeSharedAIForWeb } from './web-host-capabilities.ts'
@@ -16,6 +17,7 @@ import { pluginRuntimeSession } from './plugin-runtime-session.ts'
 import { transcodeMedia } from './media-transcode.ts'
 import { createPluginWorkflowEffects } from './plugin-workflow-effects.ts'
 import { readClipboardImage } from './clipboard-image.ts'
+import { formatSanitizedCleanupWarning, saveControlledTextWithHostDialogs } from './safe-text-export.ts'
 
 const KNOWN_SYSTEM_PATH_NAMES: ReadonlySet<string> = new Set([
   'desktop', 'downloads', 'documents', 'pictures', 'music', 'videos', 'temp',
@@ -107,10 +109,19 @@ export function createElectronPluginHost(deps: { userData: string; hostVersion: 
     const path = result.filePaths[0]; if (extname(path).toLowerCase() !== '.wtplugin') fail('INVALID_PACKAGE')
     const file = await open(path, 'r')
     try {
-      const stat = await file.stat(); if (!stat.isFile() || !stat.size || stat.size > LIMITS.archive) fail('INVALID_PACKAGE')
-      const chunks: Buffer[] = []; let total = 0
-      for (;;) { const buffer = Buffer.alloc(Math.min(65536, LIMITS.archive + 1 - total)); const { bytesRead } = await file.read(buffer); if (!bytesRead) break; total += bytesRead; if (total > LIMITS.archive) fail('INVALID_PACKAGE'); chunks.push(buffer.subarray(0, bytesRead)) }
-      return Buffer.concat(chunks)
+      // The manifest version is unknown until validateIncomingPackage dispatches
+      // to the per-version validator. Use the SDK's outer archive limit here.
+      const stat = await file.stat()
+      if (!stat.isFile() || !stat.size || stat.size > LIMITS_V3.archive) fail('INVALID_PACKAGE')
+      const bytes = Buffer.alloc(stat.size)
+      let offset = 0
+      while (offset < bytes.length) {
+        const { bytesRead } = await file.read(bytes, offset, Math.min(1024 * 1024, bytes.length - offset))
+        if (!bytesRead) fail('INVALID_PACKAGE')
+        offset += bytesRead
+      }
+      if ((await file.read(Buffer.alloc(1))).bytesRead) fail('INVALID_PACKAGE')
+      return bytes
     } finally { await file.close() }
   }
   const notifications = new Set<Electron.Notification>()
@@ -229,8 +240,23 @@ export function createElectronPluginHost(deps: { userData: string; hostVersion: 
     return dragFallbackIcon
   }
   const mediaBusy = new WeakSet<BrowserWindow>()
+  const executable = deps.nativeHostExecutable
+  const regionCapture = executable
+    ? new NativeRegionCapture(join(deps.userData, 'temp', 'captures'), (signal, options) => selectNativeRegion(executable, signal, options))
+    : undefined
+  void regionCapture?.sweep().catch(() => console.warn('Temporary capture cleanup failed'))
   const webEffectsForWindow = (getWindow: () => BrowserWindow | null): Omit<WebCapabilityEffects, 'hasForegroundGesture'> => ({
     ...webEffects, confirm: (request, signal) => confirmForWindow(getWindow, request, signal),
+    ...(regionCapture && !acceptance?.webEffects?.captureRegion ? {
+      captureRegion: (options, signal) => regionCapture.capture({
+        signal,
+        hideWindow: options.hidePluginWindow === false ? undefined : (getWindow() ?? undefined),
+        interactionBudgetMs: options.interactionBudgetMs,
+        onInteractionStarted: options.onInteractionStarted,
+        onSelectionConfirmed: options.onSelectionConfirmed,
+        onCancelled: options.onCancelled,
+      }),
+    } : {}),
     hideCurrentWindow: async () => {
       if (deps.hideWindow) { await deps.hideWindow(getWindow()); return }
       const w = getWindow()
@@ -315,9 +341,54 @@ export function createElectronPluginHost(deps: { userData: string; hostVersion: 
       }))
       return result.canceled ? [] : result.filePaths
     },
+    saveText: async (input, mayCommit, signal) => {
+      const w = getWindow()
+      if (!w || w.isDestroyed()) return { status: 'failed', code: 'ABORTED' }
+      return saveControlledTextWithHostDialogs({
+        text: input.text,
+        suggestedName: input.suggestedName,
+        mayCommit: () => !w.isDestroyed() && mayCommit(),
+        signal,
+        showSaveDialog: safeSuggestedName => pluginRuntimeSession.withHostDialog(w, () => dialog.showSaveDialog(w, {
+          title: '导出纯文本文件',
+          defaultPath: safeSuggestedName,
+          filters: [{ name: '纯文本文件 (*.txt)', extensions: ['txt'] }],
+        })),
+        showOverwriteDialog: async info => {
+          const modified = Number.isFinite(info.mtimeMs) ? new Date(info.mtimeMs).toLocaleString() : '未知'
+          const choice = await pluginRuntimeSession.withHostDialog(w, () => dialog.showMessageBox(w, {
+            type: 'warning',
+            title: '确认替换现有文件',
+            message: `目标文件“${info.fileName}”已存在，是否替换当前版本？`,
+            detail: `当前文件大小：${info.size} 字节；修改时间：${modified}。选择取消将保留原文件。`,
+            buttons: ['替换文件', '取消'],
+            defaultId: 1,
+            cancelId: 1,
+            noLink: true,
+          }))
+          return choice.response === 0
+        },
+        onTempCleanupError: diagnostic => {
+          console.warn(formatSanitizedCleanupWarning(diagnostic))
+        },
+      })
+    },
   })
-  const commandEffects = { ...webEffects, confirm: (request: PluginConsent, signal?: AbortSignal) => confirmForWindow(() => null, request, signal, true) }
-  return { manager, choosePackage, webEffects, webEffectsForWindow, commandEffects }
+  const commandEffects: Omit<WebCapabilityEffects, 'hasForegroundGesture'> = {
+    ...webEffects,
+    confirm: (request: PluginConsent, signal?: AbortSignal) => confirmForWindow(() => null, request, signal, true),
+    ...(regionCapture && !acceptance?.webEffects?.captureRegion ? {
+      captureRegion: (options, signal) => regionCapture.capture({
+        signal,
+        // Node Command 无插件主窗，忽略 hidePluginWindow，绝不隐藏 Manager 或其他插件窗口。
+        interactionBudgetMs: options.interactionBudgetMs,
+        onInteractionStarted: options.onInteractionStarted,
+        onSelectionConfirmed: options.onSelectionConfirmed,
+        onCancelled: options.onCancelled,
+      }),
+    } : {}),
+  }
+  return { manager, choosePackage, webEffects, webEffectsForWindow, commandEffects, regionCapture }
 }
 
 function clipboardFiles(executable: string | undefined, input: object): Promise<unknown> {

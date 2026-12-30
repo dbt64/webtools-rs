@@ -50,7 +50,8 @@ export async function loadWindowShell(window: BrowserWindow, load: () => Promise
 }
 
 export async function presentWindow(window: BrowserWindow,
-  completeHandoff: (requestId: string, window: BrowserWindow) => Promise<boolean>, afterSwap?: () => void): Promise<void> {
+  completeHandoff: (requestId: string, window: BrowserWindow) => Promise<boolean>, afterSwap?: () => void,
+  canActivate?: () => boolean): Promise<void> {
   const context = request.getStore()
   if (context?.presented === window) return
   if (window.isDestroyed()) throw new Error('Plugin window closed before presentation.')
@@ -58,6 +59,14 @@ export async function presentWindow(window: BrowserWindow,
   // one Win32 batch. It validates ownership and never caches the HWND.
   const swapped = context ? await completeHandoff(context.requestId, window) : false
   if (window.isDestroyed()) return
+  if (canActivate && !canActivate()) {
+    // Native presentation can precede the IPC reply. Sync the staged opacity, but
+    // don't undo a user blur, hide or minimize, even on the fallback path.
+    window.setOpacity(1)
+    if (context) context.presented = window
+    traceWindowStartup('target-window-yielded')
+    return
+  }
   if (swapped && afterSwap && window.isFocusable()) afterSwap()
   if (window.isMinimized()) window.restore()
   if (!swapped) window.showInactive()

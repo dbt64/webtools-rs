@@ -1337,3 +1337,309 @@ test('focusCurrentTemporaryWindowAndWait awaits prepareForShow before revealing 
   assert.deepEqual(order, ['prepare-start', 'prepare-done', 'win-show'])
   await h.owner.closeAll()
 })
+
+test('F01 handleInput routes Escape and Ctrl+D across attached/detached, warm-pool, modal dialog, repeat, and IME composing states', async t => {
+  const h = focusHarness({
+    warmPoolTtlMs: 20_000,
+  })
+  t.after(() => h.owner.closeAll())
+  await h.open('temporary-hide')
+  const win = h.windows[0]
+
+  // 1) IME 组合态下 Escape 与 Ctrl+D 均不得被宿主拦截
+  let prevented = 0
+  const emitShell = input => win.webContents.emit('before-input-event', { preventDefault() { prevented++ } }, { type: 'keyDown', ...input })
+
+  emitShell({ key: 'Escape', isComposing: true })
+  assert.equal(prevented, 0, 'IME composing Escape must pass through to renderer')
+  assert.equal(win.isVisible(), true)
+
+  emitShell({ key: 'd', control: true, isComposing: true })
+  assert.equal(prevented, 0, 'IME composing Ctrl+D must pass through without toggling detached mode')
+  assert.equal(h.owner.getChromeState(win)?.mode, 'attached')
+
+  // 2) 自动重复按键（长按 Escape / Ctrl+D）均不得被宿主消费
+  emitShell({ key: 'Escape', isAutoRepeat: true })
+  emitShell({ key: 'd', control: true, isAutoRepeat: true })
+  assert.equal(prevented, 0)
+  assert.equal(h.owner.getChromeState(win)?.mode, 'attached')
+
+  // 3) 原生宿主模态框期间 Escape 不得关闭或隐藏窗口
+  h.setDialogs(true)
+  emitShell({ key: 'Escape' })
+  assert.equal(prevented, 0, 'Escape while host modal dialog is open must not hide/close window')
+  assert.equal(win.isVisible(), true)
+  h.setDialogs(false)
+
+  // 4) 普通 attached 窗口按 Escape（暖池开启）：宿主在 before-input-event 消费并隐藏入暖池，不销毁窗口
+  emitShell({ key: 'Escape' })
+  assert.equal(prevented, 1)
+  await new Promise(resolve => setImmediate(resolve))
+  assert.equal(win.isVisible(), false)
+  assert.equal(win.isDestroyed(), false)
+
+  // 5) 暖池重新唤起后按 Ctrl+D 切换为 detached 独立窗口，再按 Escape 宿主直接结束插件运行并销毁窗口
+  await h.open('temporary-hide')
+  assert.equal(win.isVisible(), true)
+  emitShell({ key: 'd', control: true })
+  assert.equal(prevented, 2)
+  assert.equal(h.owner.getChromeState(win)?.mode, 'detached')
+  assert.equal(win.isDestroyed(), false)
+
+  emitShell({ key: 'Escape' })
+  assert.equal(prevented, 3)
+  await new Promise(resolve => setImmediate(resolve))
+  await new Promise(resolve => setImmediate(resolve))
+  assert.equal(win.isDestroyed(), true)
+})
+
+test('R1-04 warm pool lifecycle matrix: immediate resume, single-slot eviction, TTL expiry, pool disabled, detached Escape, and modal Ctrl+D vs Escape', async t => {
+  const settle = async () => {
+    for (let i = 0; i < 4; i += 1) await new Promise(resolve => setImmediate(resolve))
+  }
+
+  // 1) 合格 attached 窗口按 Escape 入暖池，立即重入复用同一窗口与同一运行时实例
+  {
+    const h = focusHarness({ warmPoolTtlMs: 20_000 })
+    t.after(() => h.owner.closeAll())
+    await h.open('temporary-hide', undefined, 'ocr')
+    const w0 = h.windows[0]
+    const rt0 = h.runtimes[0]
+    let prevented = 0
+    w0.webContents.emit('before-input-event', { preventDefault() { prevented++ } }, { type: 'keyDown', key: 'Escape' })
+    await settle()
+    assert.equal(prevented, 1)
+    assert.equal(w0.isVisible(), false)
+    assert.equal(w0.isDestroyed(), false)
+    assert.equal(rt0.suspendCalls, 1)
+    assert.equal(rt0.closes, 0)
+    assert.equal(h.activePoolTimerCount, 1)
+
+    await h.open('temporary-hide', undefined, 'ocr')
+    await settle()
+    assert.equal(h.windows.length, 1, '立即重入必须复用原窗口对象')
+    assert.equal(h.windows[0], w0)
+    assert.equal(h.runtimes[0], rt0)
+    assert.equal(rt0.resumeCalls, 1)
+    assert.equal(w0.isVisible(), true)
+    assert.equal(w0.isDestroyed(), false)
+  }
+
+  // 2) 单槽淘汰：OCR 入池后，另一 Feature 在 TTL 前入池 -> 原 OCR 窗口立即被销毁，再开 OCR 建新实例（推翻“仅 TTL 到期才销毁”）
+  {
+    const h = focusHarness({ warmPoolTtlMs: 20_000 })
+    t.after(() => h.owner.closeAll())
+    await h.open('temporary-hide', undefined, 'ocr')
+    const wOcr1 = h.windows[0]
+    const rtOcr1 = h.runtimes[0]
+    wOcr1.webContents.emit('before-input-event', { preventDefault() {} }, { type: 'keyDown', key: 'Escape' })
+    await settle()
+    assert.equal(wOcr1.isDestroyed(), false)
+    assert.equal(rtOcr1.suspendCalls, 1)
+
+    await h.open('temporary-hide', undefined, 'other-feature')
+    const wOther = h.windows[1]
+    wOther.webContents.emit('before-input-event', { preventDefault() {} }, { type: 'keyDown', key: 'Escape' })
+    await settle()
+    assert.equal(wOcr1.isDestroyed(), true, '另一 Feature 入池必须立即淘汰并销毁旧暖池窗口')
+    assert.equal(rtOcr1.closes, 1)
+    assert.equal(wOther.isDestroyed(), false)
+    assert.equal(h.activePoolTimerCount, 1)
+
+    await h.open('temporary-hide', undefined, 'ocr')
+    await settle()
+    const wOcr2 = h.windows[2]
+    const rtOcr2 = h.runtimes[2]
+    assert.notEqual(wOcr2, wOcr1)
+    assert.notEqual(rtOcr2, rtOcr1)
+    assert.equal(wOcr2.isDestroyed(), false)
+  }
+
+  // 3) TTL 到期（可控时钟触发）：到期即销毁旧窗口与运行时，再开重建新实例
+  {
+    const h = focusHarness({ warmPoolTtlMs: 20_000 })
+    t.after(() => h.owner.closeAll())
+    await h.open('temporary-hide', undefined, 'ocr')
+    const w1 = h.windows[0]
+    const rt1 = h.runtimes[0]
+    w1.webContents.emit('before-input-event', { preventDefault() {} }, { type: 'keyDown', key: 'Escape' })
+    await settle()
+    assert.equal(w1.isDestroyed(), false)
+    assert.equal(h.activePoolTimerCount, 1)
+
+    h.triggerPoolExpiry()
+    await settle()
+    assert.equal(w1.isDestroyed(), true)
+    assert.equal(rt1.closes, 1)
+    assert.equal(h.activePoolTimerCount, 0)
+
+    await h.open('temporary-hide', undefined, 'ocr')
+    await settle()
+    assert.equal(h.windows.length, 2)
+    assert.notEqual(h.windows[1], w1)
+  }
+
+  // 4) 暖池关闭（warmPoolTtlMs=0）：按 Escape 直接销毁不入池
+  {
+    const h = focusHarness({ warmPoolTtlMs: 0 })
+    t.after(() => h.owner.closeAll())
+    await h.open('temporary-hide', undefined, 'ocr')
+    const w1 = h.windows[0]
+    const rt1 = h.runtimes[0]
+    w1.webContents.emit('before-input-event', { preventDefault() {} }, { type: 'keyDown', key: 'Escape' })
+    await settle()
+    assert.equal(rt1.suspendCalls, 0)
+    assert.equal(w1.isDestroyed(), true)
+    assert.equal(rt1.closes, 1)
+  }
+
+  // 5) 分离窗（Ctrl+D 往返后切 detached）按 Escape：直接 endPluginRun 销毁
+  {
+    const h = focusHarness({ warmPoolTtlMs: 20_000 })
+    t.after(() => h.owner.closeAll())
+    await h.open('temporary-hide', undefined, 'ocr')
+    const w = h.windows[0]
+    const rt = h.runtimes[0]
+    let prevented = 0
+    const send = input => w.webContents.emit('before-input-event', { preventDefault() { prevented++ } }, { type: 'keyDown', ...input })
+
+    // Ctrl+D 往返 attached -> detached -> attached 均不销毁原窗口
+    send({ key: 'd', control: true })
+    assert.equal(h.owner.getChromeState(w)?.mode, 'detached')
+    assert.equal(w.isDestroyed(), false)
+    send({ key: 'd', control: true })
+    assert.equal(h.owner.getChromeState(w)?.mode, 'attached')
+    assert.equal(w.isDestroyed(), false)
+
+    // 再切 detached 后按 Escape 销毁
+    send({ key: 'd', control: true })
+    assert.equal(h.owner.getChromeState(w)?.mode, 'detached')
+    send({ key: 'Escape' })
+    await settle()
+    assert.equal(prevented, 4)
+    assert.equal(rt.suspendCalls, 0)
+    assert.equal(w.isDestroyed(), true)
+    assert.equal(rt.closes, 1)
+  }
+
+  // 6) pendingDialogs=true 分别测 Escape 与 Ctrl+D：Escape 放行，主动送入 Ctrl+D 仍会切换 detached（如实锁定边界，不混为一谈）
+  {
+    const h = focusHarness({ warmPoolTtlMs: 20_000 })
+    t.after(() => h.owner.closeAll())
+    await h.open('temporary-hide', undefined, 'ocr')
+    const w = h.windows[0]
+    let escPrevented = 0
+    let ctrlDPrevented = 0
+    h.setDialogs(true)
+    w.webContents.emit('before-input-event', { preventDefault() { escPrevented++ } }, { type: 'keyDown', key: 'Escape' })
+    await settle()
+    assert.equal(escPrevented, 0, 'pendingDialogs=true 时 Escape 放行')
+    assert.equal(w.isVisible(), true)
+    assert.equal(w.isDestroyed(), false)
+
+    w.webContents.emit('before-input-event', { preventDefault() { ctrlDPrevented++ } }, { type: 'keyDown', key: 'd', control: true })
+    await settle()
+    assert.equal(ctrlDPrevented, 1, 'pendingDialogs=true 时若事件送达 handleInput，当前实现仍消费 Ctrl+D 并切换 detached')
+    assert.equal(h.owner.getChromeState(w)?.mode, 'detached')
+    assert.equal(w.isDestroyed(), false)
+    h.setDialogs(false)
+  }
+})
+
+test('RC-R2: transient blur while cold-start runtime is still loading does not prematurely hide temporary-hide window, and normal blur after ready still hides', async t => {
+  const h = focusHarness({ deferRuntimeOpen: true })
+  t.after(() => h.owner.closeAll())
+
+  const opening = h.open('temporary-hide', undefined, 'ocr')
+  await settleBlur()
+  const win = h.windows[0]
+  assert.equal(win.visible, true, 'chrome shell presented while runtime is loading')
+  assert.equal(h.owner.getChromeState(win)?.loading, true)
+
+  // Simulate transient focus competition (e.g. Super Panel WS_EX_NOACTIVATE / Snipaste topmost pin) during cold start
+  win.blur()
+  await settleBlur()
+  assert.equal(win.visible, true, 'transient blur during cold-start loading must NOT hide the opening plugin window')
+
+  // READY can reveal content, but must never reclaim foreground from another app.
+  const calls = win.focusCalls
+  h.finishRuntimeOpen()
+  const status = await opening
+  assert.equal(status, 'opened')
+  assert.equal(win.visible, true, 'window remains visible when runtime reaches READY')
+  assert.equal(win.focused, false)
+  assert.equal(win.focusCalls, calls)
+  win.focus()
+  assert.equal(h.owner.getChromeState(win)?.loading, false)
+
+  // Once fully opened and ready, normal user blur outside the window still triggers temporary-hide as designed
+  win.blur()
+  await settleBlur()
+  assert.equal(win.visible, false, 'normal blur after READY still hides temporary-hide window')
+})
+
+test('READY leaves an explicitly minimized or hidden shell alone', async t => {
+  for (const action of ['minimize', 'hide']) {
+    const h = focusHarness({ deferRuntimeOpen: true })
+    t.after(() => h.owner.closeAll())
+    const opening = h.open()
+    await settleBlur()
+    const win = h.windows[0]
+    win[action]()
+    const calls = [win.focusCalls, win.showCalls]
+    const focus = t.mock.method(h.runtimes[0], 'focus')
+    h.finishRuntimeOpen()
+    assert.equal(await opening, 'opened')
+    assert.deepEqual([win.focusCalls, win.showCalls], calls)
+    assert.equal(focus.mock.callCount(), 0)
+    assert.equal(win.isMinimized(), action === 'minimize')
+    assert.equal(win.isVisible(), action !== 'hide')
+    assert.equal(win.isFocused(), false)
+    assert.ok(!win.alwaysOnTop)
+  }
+})
+
+test('active Windows plugin outranks pins only while active and keeps explicit pin state separate', { skip: process.platform !== 'win32' }, async t => {
+  const h = focusHarness({ warmPoolTtlMs: 20_000 })
+  t.after(() => h.owner.closeAll())
+  await h.open()
+  const win = h.windows[0]
+  for (const action of ['blur', 'hide', 'minimize']) {
+    assert.equal(win.alwaysOnTop, true)
+    assert.equal(win.alwaysOnTopLevel, 'pop-up-menu')
+    assert.equal(h.owner.getChromeState(win).alwaysOnTop, false)
+    win[action]()
+    await settleBlur()
+    assert.equal(win.alwaysOnTop, false)
+    assert.equal(await h.open(), 'opened')
+  }
+  assert.equal(h.owner.handleEscape(win), true)
+  await settleBlur()
+  assert.equal(win.alwaysOnTop, false)
+  await h.open()
+  assert.equal(win.alwaysOnTop, true)
+  await h.owner.performChromeAction(win, 'pin')
+  win.blur()
+  await settleBlur()
+  assert.equal(h.owner.getChromeState(win).alwaysOnTop, true)
+  assert.equal(win.alwaysOnTop, true)
+})
+
+test('late native acknowledgements cannot undo a user switch on first or repeat activation', async t => {
+  let interrupt = false
+  const h = focusHarness({ presentWindow: async (win, _, canActivate) => {
+    win.show()
+    win.focus()
+    if (interrupt) win.minimize()
+    else win.blur()
+    assert.equal(canActivate(), false)
+  } })
+  t.after(() => h.owner.closeAll())
+  assert.equal(await h.open(), 'opened')
+  const win = h.windows[0]
+  assert.equal(win.focused, false)
+  interrupt = true
+  assert.equal(await h.open(), 'opened')
+  assert.equal(win.minimized, true)
+  assert.equal(win.focused, false)
+})

@@ -388,8 +388,206 @@ impl HostSession {
             .send(&Envelope::new("native-clipboard-changed-v1", entry))
     }
 
-    /// Rejects payloads the manager would refuse anyway, before they hit the wire.
-    fn send_invoke(&mut self, request_id: &str, mut payload: serde_json::Value) -> Result<Ack> {
+    /// 非阻塞查询当前是否仍有挂起中的 `feature-invoke`。
+    pub fn has_pending_feature_invokes(&self) -> bool {
+        !self.pending_feature_invokes.is_empty()
+    }
+
+    /// 取走已完成或已超时的非阻塞 `feature-invoke` 结算结果（每笔调用严格只结算一次）。
+    pub fn take_completed_feature_invokes(&mut self) -> Vec<CompletedFeatureInvoke> {
+        std::mem::take(&mut self.completed_feature_invokes)
+    }
+
+    /// 扫描并结算所有已到达绝对截止时间的挂起 `feature-invoke`（清理待处理记录与 ownership，迟到 ACK 不再生效）。
+    pub fn sweep_expired_feature_invokes(&mut self) -> usize {
+        let now = Instant::now();
+        let expired_wire_ids: Vec<String> = self
+            .pending_feature_invokes
+            .iter()
+            .filter(|(_, pending)| now >= pending.deadline)
+            .map(|(wire_id, _)| wire_id.clone())
+            .collect();
+        let count = expired_wire_ids.len();
+        for wire_id in expired_wire_ids {
+            if let Some(pending) = self.pending_feature_invokes.remove(&wire_id) {
+                self.ownership.complete(&pending.business_request_id);
+                let _ = self.sync_ownership_async();
+                self.completed_feature_invokes.push(CompletedFeatureInvoke {
+                    wire_request_id: pending.wire_request_id,
+                    business_request_id: pending.business_request_id,
+                    outcome: Err("ack timeout".into()),
+                });
+            }
+        }
+        count
+    }
+
+    /// 主动取消一笔挂起中的 `feature-invoke`（立即移除待处理表、清理 ownership 并向 Manager 发送取消信号；后续迟到 ACK 自动丢弃）。
+    pub fn cancel_pending_feature_invoke(
+        &mut self,
+        business_request_id: &str,
+        plugin_id: &str,
+        feature_id: &str,
+    ) -> Result<bool> {
+        let Some(wire_id) = self
+            .pending_feature_invokes
+            .iter()
+            .find(|(_, pending)| pending.business_request_id == business_request_id)
+            .map(|(wire_id, _)| wire_id.clone())
+        else {
+            return Ok(false);
+        };
+        let Some(pending) = self.pending_feature_invokes.remove(&wire_id) else {
+            return Ok(false);
+        };
+        self.ownership.complete(&pending.business_request_id);
+        let _ = self.sync_ownership_async();
+        if !self.closing {
+            let payload = serde_json::json!({
+                "requestId": business_request_id,
+                "ref": { "pluginId": plugin_id, "featureId": feature_id },
+            });
+            let _ = self
+                .connection
+                .send(&Envelope::new("feature-result-cancel-v1", payload));
+        }
+        self.completed_feature_invokes.push(CompletedFeatureInvoke {
+            wire_request_id: pending.wire_request_id,
+            business_request_id: pending.business_request_id,
+            outcome: Ok(Ack {
+                reply_to_id: wire_id,
+                reply_to_type: "feature-invoke".into(),
+                ok: true,
+                result: Some(serde_json::json!({
+                    "requestId": business_request_id,
+                    "status": "cancelled",
+                    "reasonCode": "cancelled",
+                })),
+                error: None,
+            }),
+        });
+        Ok(true)
+    }
+
+    /// 非阻塞发起带文本上下文的 `feature-invoke`，不阻塞等待 ACK。
+    pub fn begin_feature_invoke_with_text_context(
+        &mut self,
+        request_id: &str,
+        plugin_id: &str,
+        feature_id: &str,
+        text: &str,
+        quick_result: bool,
+        source: &str,
+        context_source: &str,
+    ) -> Result<BeginFeatureInvokeOutcome> {
+        let captured = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|value| value.as_millis() as u64)
+            .unwrap_or(0);
+        let mut payload = serde_json::json!({
+            "requestId": request_id,
+            "ref": { "pluginId": plugin_id, "featureId": feature_id },
+            "source": source,
+            "context": { "type": "text", "source": context_source, "text": text, "capturedAtUnixMs": captured },
+        });
+        if quick_result {
+            payload["quickResult"] = serde_json::json!({ "version": 1 });
+        }
+        self.begin_send_invoke(request_id, payload)
+    }
+
+    /// 非阻塞发起带文件/目录选区上下文的 `feature-invoke`。
+    pub fn begin_feature_invoke_with_selection(
+        &mut self,
+        request_id: &str,
+        plugin_id: &str,
+        feature_id: &str,
+        selection: &crate::projection::Selection,
+        source: &str,
+    ) -> Result<BeginFeatureInvokeOutcome> {
+        let captured = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|value| value.as_millis() as u64)
+            .unwrap_or(0);
+        let items: Vec<serde_json::Value> = selection
+            .items
+            .iter()
+            .map(|(kind, path)| {
+                let kind = if *kind == crate::projection::ContextKind::Files {
+                    "file"
+                } else {
+                    "directory"
+                };
+                serde_json::json!({ "kind": kind, "path": path })
+            })
+            .collect();
+        let kind = if selection.kind == crate::projection::ContextKind::Files {
+            "files"
+        } else {
+            "directories"
+        };
+        let payload = serde_json::json!({
+            "requestId": request_id,
+            "ref": { "pluginId": plugin_id, "featureId": feature_id },
+            "source": source,
+            "context": {
+                "type": kind,
+                "source": "explorer-selection",
+                "capturedAtUnixMs": captured,
+                "items": items,
+            },
+        });
+        self.begin_send_invoke(request_id, payload)
+    }
+
+    /// 非阻塞发起无上下文的 `feature-invoke`。
+    pub fn begin_feature_invoke(
+        &mut self,
+        request_id: &str,
+        plugin_id: &str,
+        feature_id: &str,
+        source: &str,
+    ) -> Result<BeginFeatureInvokeOutcome> {
+        let payload = serde_json::json!({
+            "requestId": request_id,
+            "ref": { "pluginId": plugin_id, "featureId": feature_id },
+            "source": source,
+        });
+        self.begin_send_invoke(request_id, payload)
+    }
+
+    /// 非阻塞发起带 Launcher 文本的 `feature-invoke`。
+    pub fn begin_feature_invoke_with_launcher_text(
+        &mut self,
+        request_id: &str,
+        plugin_id: &str,
+        feature_id: &str,
+        text: &str,
+    ) -> Result<BeginFeatureInvokeOutcome> {
+        let captured = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|value| value.as_millis() as u64)
+            .unwrap_or(0);
+        let payload = serde_json::json!({
+            "requestId": request_id,
+            "ref": { "pluginId": plugin_id, "featureId": feature_id },
+            "source": "launcher",
+            "context": {
+                "type": "text",
+                "source": "launcher-input",
+                "text": text,
+                "capturedAtUnixMs": captured,
+            },
+        });
+        self.begin_send_invoke(request_id, payload)
+    }
+
+    /// 发送非阻塞 `feature-invoke` 并登记至 `pending_feature_invokes`（以本地单调时钟记录起点和 30s 初始期限）。
+    fn begin_send_invoke(
+        &mut self,
+        request_id: &str,
+        mut payload: serde_json::Value,
+    ) -> Result<BeginFeatureInvokeOutcome> {
         let active_window = self.next_active_window.take();
         if self.active_window_negotiated {
             if let Some(window) = active_window.filter(|w| crate::contract::is_valid_active_window(w)) {
@@ -404,8 +602,7 @@ impl HostSession {
             }
         }
         if !crate::contract::is_valid_feature_invoke(&payload) {
-            // Local refusal is a terminal business outcome, never a broken pipe.
-            return Ok(Ack {
+            return Ok(BeginFeatureInvokeOutcome::Immediate(Ack {
                 reply_to_id: request_id.into(),
                 reply_to_type: "feature-invoke".into(),
                 ok: false,
@@ -414,22 +611,119 @@ impl HostSession {
                     code: "INVALID_INVOCATION".into(),
                     message: "插件调用参数无效或超出限制。".into(),
                 }),
-            });
+            }));
         }
         let ownership = self.acquire(request_id)?;
         if !ownership.ok {
-            return Ok(ownership);
+            return Ok(BeginFeatureInvokeOutcome::Immediate(ownership));
         }
-        let response = self.request(
-            &Envelope::new("feature-invoke", payload),
-            Duration::from_secs(30),
+        if self.closing {
+            self.ownership.complete(request_id);
+            return Ok(BeginFeatureInvokeOutcome::Immediate(closing_rejected_ack(
+                "feature-invoke",
+            )));
+        }
+        let envelope = Envelope::new("feature-invoke", payload);
+        let wire_request_id = envelope.request_id.clone();
+        let started_at = Instant::now();
+        if let Err(error) = self.connection.send(&envelope) {
+            self.ownership.complete(request_id);
+            return Err(error);
+        }
+        self.pending_feature_invokes.insert(
+            wire_request_id.clone(),
+            PendingFeatureInvoke {
+                wire_request_id: wire_request_id.clone(),
+                business_request_id: request_id.to_string(),
+                started_at,
+                deadline: started_at + FEATURE_INVOKE_DEFAULT_TIMEOUT,
+                deferred: false,
+            },
         );
+        Ok(BeginFeatureInvokeOutcome::Pending {
+            wire_request_id,
+            business_request_id: request_id.to_string(),
+        })
+    }
+
+    /// Rejects payloads the manager would refuse anyway, before they hit the wire.
+    fn send_invoke(&mut self, request_id: &str, payload: serde_json::Value) -> Result<Ack> {
+        let wire_request_id = match self.begin_send_invoke(request_id, payload)? {
+            BeginFeatureInvokeOutcome::Immediate(ack) => return Ok(ack),
+            BeginFeatureInvokeOutcome::Pending {
+                wire_request_id, ..
+            } => wire_request_id,
+        };
+        let response = self.wait_for_pending_invoke(&wire_request_id);
+        self.pending_feature_invokes.remove(&wire_request_id);
         if response.is_ok() {
             self.finish_request(request_id);
         } else {
             self.ownership.complete(request_id);
         }
         response
+    }
+
+    fn wait_for_pending_invoke(&mut self, wire_request_id: &str) -> Result<Ack> {
+        loop {
+            self.service_mcp()?;
+            let Some(effective_deadline) = self
+                .pending_feature_invokes
+                .get(wire_request_id)
+                .map(|pending| pending.deadline)
+            else {
+                return Err(crate::ProtocolError::Malformed("ack timeout"));
+            };
+            let remaining = effective_deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(crate::ProtocolError::Malformed("ack timeout"));
+            }
+            let Some(message) = self
+                .connection
+                .poll(remaining.min(Duration::from_millis(25)))?
+            else {
+                self.sweep_other_expired_invokes(wire_request_id);
+                continue;
+            };
+            if message.kind == "ack" {
+                let Ok(ack) = serde_json::from_value::<Ack>(message.payload.clone()) else {
+                    continue;
+                };
+                if ack.reply_to_id == wire_request_id && ack.reply_to_type == "feature-invoke" {
+                    return Ok(ack);
+                }
+                self.accept_async_ack(ack)?;
+                continue;
+            }
+            if self.closing {
+                let write_deadline = effective_deadline.min(Instant::now() + self.closing_reply_timeout);
+                self.dispatch_during_shutdown(message, write_deadline)?;
+            } else {
+                self.dispatch(message)?;
+            }
+            self.sweep_other_expired_invokes(wire_request_id);
+        }
+    }
+
+    fn sweep_other_expired_invokes(&mut self, exclude_wire_id: &str) {
+        let now = Instant::now();
+        let expired: Vec<String> = self
+            .pending_feature_invokes
+            .iter()
+            .filter(|(wire_id, pending)| wire_id.as_str() != exclude_wire_id && now >= pending.deadline)
+            .map(|(wire_id, _)| wire_id.clone())
+            .collect();
+        for wire_id in expired {
+            if let Some(pending) = self.pending_feature_invokes.remove(&wire_id) {
+                self.ownership.complete(&pending.business_request_id);
+                let _ = self.sync_ownership_async();
+                self.completed_feature_invokes.push(CompletedFeatureInvoke {
+                    wire_request_id: pending.wire_request_id,
+                    business_request_id: pending.business_request_id,
+                    outcome: Err("ack timeout".into()),
+                });
+            }
+        }
     }
 
     fn finish_request(&mut self, request_id: &str) {
@@ -513,6 +807,24 @@ impl HostSession {
         self.connection.send(&Envelope::new("host-ownership-sync", self.ownership.snapshot()))
     }
     pub(super) fn accept_async_ack(&mut self, ack: Ack) -> Result<()> {
+        if ack.reply_to_type == "feature-invoke" {
+            if let Some(pending) = self.pending_feature_invokes.remove(&ack.reply_to_id) {
+                let now = Instant::now();
+                self.ownership.complete(&pending.business_request_id);
+                let _ = self.sync_ownership_async();
+                let outcome = if now >= pending.deadline {
+                    Err("ack timeout".into())
+                } else {
+                    Ok(ack)
+                };
+                self.completed_feature_invokes.push(CompletedFeatureInvoke {
+                    wire_request_id: pending.wire_request_id,
+                    business_request_id: pending.business_request_id,
+                    outcome,
+                });
+                return Ok(());
+            }
+        }
         let Some(mut pending) = self.pending_mcp.remove(&ack.reply_to_id) else {
             if ack.reply_to_type == "host-ownership-sync" && ack.result.as_ref().is_some_and(|v|v["exiting"]==true) { self.closing = true; }
             self.accept_quick_invoke_ack(ack); return Ok(());
@@ -678,6 +990,7 @@ impl HostSession {
         let deadline = Instant::now() + timeout;
         loop {
             self.service_mcp()?;
+            self.sweep_expired_feature_invokes();
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
                 return Err(crate::ProtocolError::Malformed("ack timeout"));

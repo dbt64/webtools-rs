@@ -1,6 +1,87 @@
 //! HostCommand 调度分发、启动前命令合并、所有权清理与单条请求执行。
 
 use super::*;
+use std::collections::HashMap;
+
+pub(super) struct PendingLauncherInvoke {
+    pub plugin: String,
+    pub feature: String,
+    pub started: Instant,
+    pub end_session_after: Option<String>,
+}
+
+pub(super) fn settle_completed_invokes(
+    session: &mut webtools_ipc::HostSession,
+    pending_invokes: &mut HashMap<String, PendingLauncherInvoke>,
+    ownership: &webtools_ipc::HostOwnership,
+    events: &Sender<HostEvent>,
+) -> webtools_ipc::Result<()> {
+    for completed in session.take_completed_feature_invokes() {
+        let Some(meta) = pending_invokes.remove(&completed.business_request_id) else {
+            continue;
+        };
+        match completed.outcome {
+            Ok(ack) => {
+                let outcome = ack.result.as_ref().and_then(|value| {
+                    webtools_ipc::contract::parse_invoke_result(value, &completed.business_request_id)
+                });
+                if ack.ok && outcome.as_ref().is_some_and(|o| o.accepted() || o.completed()) {
+                    let _ = events.send(HostEvent::FeatureLaunched {
+                        plugin: meta.plugin.clone(),
+                        feature: meta.feature.clone(),
+                    });
+                }
+                match outcome {
+                    Some(outcome) => eprintln!(
+                        "host: invoke({}:{}) status={} reason={} dismiss={} in {:?}",
+                        meta.plugin,
+                        meta.feature,
+                        outcome.status,
+                        outcome.reason_code,
+                        outcome.dismiss_panel,
+                        meta.started.elapsed()
+                    ),
+                    None => eprintln!(
+                        "host: invoke({}:{}) ok={} in {:?} result={:?}",
+                        meta.plugin,
+                        meta.feature,
+                        ack.ok,
+                        meta.started.elapsed(),
+                        ack.result
+                    ),
+                }
+            }
+            Err(reason) => {
+                eprintln!(
+                    "host: invoke({}:{}) failed ({reason}) in {:?}",
+                    meta.plugin,
+                    meta.feature,
+                    meta.started.elapsed()
+                );
+            }
+        }
+        if let Some(id) = meta.end_session_after {
+            ownership.end_session(&id);
+            let _ = session.sync_ownership_async();
+            let _ = events.send(HostEvent::SessionEnded(id));
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn discard_pending_invokes(
+    pending_invokes: &mut HashMap<String, PendingLauncherInvoke>,
+    ownership: &webtools_ipc::HostOwnership,
+    events: &Sender<HostEvent>,
+) {
+    for (request_id, meta) in pending_invokes.drain() {
+        ownership.end_session(&request_id);
+        if let Some(id) = meta.end_session_after {
+            ownership.end_session(&id);
+            let _ = events.send(HostEvent::SessionEnded(id));
+        }
+    }
+}
 
 /// 当所有权已归零或重试彻底耗尽时，清理作废的待执行命令并释放其绑定的会话所有权，
 /// 避免监管循环空转、误重放旧命令或泄漏 UI 层的 pending_handoff。
@@ -95,6 +176,7 @@ pub(crate) fn initial_surface_hint_for_command(command: &HostCommand) -> Option<
 pub(super) fn run(
     command: HostCommand,
     session: &mut webtools_ipc::HostSession,
+    pending_invokes: &mut HashMap<String, PendingLauncherInvoke>,
     ownership: &webtools_ipc::HostOwnership,
     events: &Sender<HostEvent>,
 ) -> webtools_ipc::Result<()> {
@@ -178,17 +260,18 @@ pub(super) fn run(
             end_session_after,
         } => {
             let started = Instant::now();
-            if source == "hotkey" {
+            if matches!(source, "hotkey" | "super-panel" | "launcher") {
                 if let Some(process_id) = session.hello.as_ref().map(|hello| hello.process_id) {
                     crate::visual::allow_foreground_process(process_id);
                 }
             }
             session.set_next_active_window(crate::visual::last_active_window_json());
-            let result = match selection.as_ref() {
+            // 采用非阻塞挂起发起 feature-invoke：等待期间不阻塞主事件循环对排队命令、取消、入站请求与关闭的响应。
+            let begin_result = match selection.as_ref() {
                 Some(selection)
                     if selection.kind == webtools_ipc::projection::ContextKind::Text =>
                 {
-                    session.feature_invoke_with_text_context(
+                    session.begin_feature_invoke_with_text_context(
                         &request_id,
                         &plugin,
                         &feature,
@@ -199,47 +282,59 @@ pub(super) fn run(
                     )
                 }
                 Some(selection) => {
-                    session.feature_invoke_with_selection(&request_id, &plugin, &feature, selection, source)
+                    session.begin_feature_invoke_with_selection(&request_id, &plugin, &feature, selection, source)
                 }
-                None if launcher_text.is_some() => session.feature_invoke_with_launcher_text(
+                None if launcher_text.is_some() => session.begin_feature_invoke_with_launcher_text(
                     &request_id,
                     &plugin,
                     &feature,
                     launcher_text.as_deref().unwrap_or_default(),
                 ),
-                None => session.feature_invoke(&request_id, &plugin, &feature, source),
-            };
-            let ack = result?;
-            {
-                let outcome = ack.result.as_ref().and_then(|value| {
-                    webtools_ipc::contract::parse_invoke_result(value, &request_id)
-                });
-                if ack.ok && outcome.as_ref().is_some_and(|o| o.accepted() || o.completed()) {
-                    let _ = events.send(HostEvent::FeatureLaunched {
-                        plugin: plugin.clone(),
-                        feature: feature.clone(),
+                None => session.begin_feature_invoke(&request_id, &plugin, &feature, source),
+            }?;
+            match begin_result {
+                webtools_ipc::BeginFeatureInvokeOutcome::Pending { business_request_id, .. } => {
+                    pending_invokes.insert(
+                        business_request_id,
+                        PendingLauncherInvoke {
+                            plugin,
+                            feature,
+                            started,
+                            end_session_after,
+                        },
+                    );
+                }
+                webtools_ipc::BeginFeatureInvokeOutcome::Immediate(ack) => {
+                    let outcome = ack.result.as_ref().and_then(|value| {
+                        webtools_ipc::contract::parse_invoke_result(value, &request_id)
                     });
+                    if ack.ok && outcome.as_ref().is_some_and(|o| o.accepted() || o.completed()) {
+                        let _ = events.send(HostEvent::FeatureLaunched {
+                            plugin: plugin.clone(),
+                            feature: feature.clone(),
+                        });
+                    }
+                    match outcome {
+                        Some(outcome) => eprintln!(
+                            "host: invoke({plugin}:{feature}) status={} reason={} dismiss={} in {:?}",
+                            outcome.status,
+                            outcome.reason_code,
+                            outcome.dismiss_panel,
+                            started.elapsed()
+                        ),
+                        None => eprintln!(
+                            "host: invoke({plugin}:{feature}) ok={} in {:?} result={:?}",
+                            ack.ok,
+                            started.elapsed(),
+                            ack.result
+                        ),
+                    }
+                    if let Some(id) = end_session_after {
+                        ownership.end_session(&id);
+                        let _ = session.sync_ownership()?;
+                        let _ = events.send(HostEvent::SessionEnded(id));
+                    }
                 }
-                match outcome {
-                    Some(outcome) => eprintln!(
-                        "host: invoke({plugin}:{feature}) status={} reason={} dismiss={} in {:?}",
-                        outcome.status,
-                        outcome.reason_code,
-                        outcome.dismiss_panel,
-                        started.elapsed()
-                    ),
-                    None => eprintln!(
-                        "host: invoke({plugin}:{feature}) ok={} in {:?} result={:?}",
-                        ack.ok,
-                        started.elapsed(),
-                        ack.result
-                    ),
-                }
-            }
-            if let Some(id) = end_session_after {
-                ownership.end_session(&id);
-                let _ = session.sync_ownership()?;
-                let _ = events.send(HostEvent::SessionEnded(id));
             }
         }
         HostCommand::Translation {

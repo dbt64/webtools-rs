@@ -8,6 +8,7 @@ publish = false
 production = []
 
 [dependencies]
+png = "0.18"
 webtools-ipc = { path = "../../crates/webtools-ipc" }
 windows = { version = "0.61", features = ["Win32_Foundation", "Win32_UI_Shell", "Win32_UI_Shell_Common", "Win32_System_Com", "Win32_System_Ole", "Win32_System_Variant", "Win32_UI_WindowsAndMessaging", "Win32_Graphics_Imaging", "Win32_UI_Accessibility"] }
 slint = { version = "=1.18.1", default-features = false, features = ["std", "backend-winit", "renderer-femtovg", "renderer-software", "accessibility", "compat-1-2", "unstable-winit-030"] }

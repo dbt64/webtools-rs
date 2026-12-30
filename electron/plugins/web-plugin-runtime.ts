@@ -8,6 +8,8 @@ import type { ValidatedPluginRuntimeSnapshot } from './package-validator.ts'
 import { isValidatedPluginRuntimeSnapshot } from './package-validator.ts'
 import { isWebFeatureAuthority, type WebFeatureAuthority } from './web-feature-authority.ts'
 import { WebHostCapabilities, type InvocationTextContext, type WebCapabilityEffects } from './web-host-capabilities.ts'
+import type { CaptureResourceRegistry } from './capture-resource-registry.ts'
+import type { RegionCaptureRateLimiter } from './region-capture-rate-limiter.ts'
 import type { PluginStore } from './plugin-store.ts'
 import { tracePluginRuntimeAcceptance } from './plugin-runtime-acceptance-trace.ts'
 import type { PluginRuntimeDiagnostics } from './plugin-runtime-diagnostics.ts'
@@ -85,7 +87,9 @@ interface RuntimeInstance {
   clipboardSubscribed?: boolean
   wantsClipboardSubscription?: boolean
   removeAuthorityListener?: () => void
-  gesture?: { at: number; remaining: number }
+  contextEpoch: number
+  redirectDepth: number
+  gesture?: { at: number; remaining: number; contextEpoch: number; redirectUsed: boolean }
   errorCode?: string
   releaseSession?: () => Promise<void>
   themeWork?: Promise<void>
@@ -149,7 +153,9 @@ export class WebPluginRuntime {
       subscribe(generation: number, listener: (entry: ClipboardHistoryEntry) => void): Promise<void>
       unsubscribe(generation: number): Promise<void>
     },
-    private readonly bindStartupStage?: () => (stage: string, frame?: NativeImage) => void) {
+    private readonly bindStartupStage?: () => (stage: string, frame?: NativeImage) => void,
+    private readonly captureResources?: CaptureResourceRegistry,
+    private readonly regionCaptureRateLimiter?: RegionCaptureRateLimiter) {
     this.getWindow = getWindow
     this.runtimeTestOptions = runtimeTestOptions
     this.getCapabilityDependencies = getCapabilityDependencies
@@ -206,14 +212,14 @@ export class WebPluginRuntime {
     if (runtime?.state === 'READY' && runtime.generation === this.generation) runtime.bridge?.publishEvent('search.result-selected', selection)
   }
 
-  openAuthority(authority: WebFeatureAuthority, context?: InvocationTextContext, options: { windowId?: string; ownsAuthority?: boolean; document?: string; activeWindow?: WindowContextInfo | null } = {}): Promise<WebRuntimeStatus> {
+  openAuthority(authority: WebFeatureAuthority, context?: InvocationTextContext, options: { windowId?: string; ownsAuthority?: boolean; document?: string; activeWindow?: WindowContextInfo | null; redirectDepth?: number } = {}): Promise<WebRuntimeStatus> {
     tracePluginRuntimeAcceptance('runtime-open-authority', { pluginId: authority.snapshot.manifest.id, featureId: authority.featureId })
     if (!isWebFeatureAuthority(authority) || !authority.isCurrent()) return Promise.reject(new Error('Web Feature authority unavailable'))
     return this.open(authority.snapshot, authority.featureId, { authority, context, receivedAtUnixMs: Date.now(), ...options })
   }
 
   async open(snapshot: ValidatedPluginRuntimeSnapshot, featureId: string,
-    invocation?: { authority: WebFeatureAuthority; context?: InvocationTextContext; activeWindow?: WindowContextInfo | null; receivedAtUnixMs: number; windowId?: string; ownsAuthority?: boolean; document?: string }): Promise<WebRuntimeStatus> {
+    invocation?: { authority: WebFeatureAuthority; context?: InvocationTextContext; activeWindow?: WindowContextInfo | null; receivedAtUnixMs: number; windowId?: string; ownsAuthority?: boolean; document?: string; redirectDepth?: number }): Promise<WebRuntimeStatus> {
     tracePluginRuntimeAcceptance('runtime-open-queued', { pluginId: snapshot.manifest.id, featureId })
     const traceStage = this.bindStartupStage?.() ?? ((stage: string) => this.startupStage?.(stage))
     const requestGeneration = ++this.requestGeneration
@@ -243,7 +249,7 @@ export class WebPluginRuntime {
   }
 
   private async openInternal(snapshot: ValidatedPluginRuntimeSnapshot, featureId: string, requestGeneration: number,
-    invocation?: { authority: WebFeatureAuthority; context?: InvocationTextContext; activeWindow?: WindowContextInfo | null; receivedAtUnixMs: number; windowId?: string; ownsAuthority?: boolean; document?: string },
+    invocation?: { authority: WebFeatureAuthority; context?: InvocationTextContext; activeWindow?: WindowContextInfo | null; receivedAtUnixMs: number; windowId?: string; ownsAuthority?: boolean; document?: string; redirectDepth?: number },
     diagnosticRequest: { generation?: number } = {},
     traceStage: (stage: string) => void = stage => this.startupStage?.(stage)): Promise<WebRuntimeStatus> {
     tracePluginRuntimeAcceptance('runtime-open-internal', { pluginId: snapshot.manifest.id, featureId })
@@ -309,7 +315,7 @@ export class WebPluginRuntime {
           ...(invocation.authority.isCurrent('sharedAI.complete') ? ['--webtools-plugin-ai'] : []),
           ...(invocation.authority.isCurrent('clipboard.write') || invocation.authority.isCurrent('clipboard.current.read') || invocation.authority.isCurrent('clipboard.history.read') ? ['--webtools-plugin-clipboard'] : []),
           ...(invocation.authority.isCurrent('system.notification') || invocation.authority.isCurrent('system.input.paste') || invocation.authority.isCurrent('system.input.simulate') || invocation.authority.isCurrent('system.screen.capture') || invocation.authority.isCurrent('system.browser.automation') || invocation.authority.isCurrent('system.media.image') || invocation.authority.isCurrent('system.media.transcode') ? ['--webtools-plugin-system'] : []),
-          ...(invocation.authority.isCurrent('system.file.select') || invocation.authority.isCurrent('system.file.drag') || invocation.authority.isCurrent('system.path.open') || invocation.authority.isCurrent('system.file.trash') || invocation.authority.isCurrent('system.file.icon') ? ['--webtools-plugin-files'] : []),
+          ...(invocation.authority.isCurrent('system.file.select') || invocation.authority.isCurrent('system.file.save') || invocation.authority.isCurrent('system.file.drag') || invocation.authority.isCurrent('system.path.open') || invocation.authority.isCurrent('system.file.trash') || invocation.authority.isCurrent('system.file.icon') ? ['--webtools-plugin-files'] : []),
           ...(invocation.authority.isCurrent('external.open') ? ['--webtools-plugin-external'] : []),
           ...(invocation.authority.isCurrent('plugin.window.manage') ? ['--webtools-plugin-windows', `--webtools-plugin-window-id=${invocation.windowId ?? 'main'}`] : []),
         ] : []),
@@ -326,12 +332,14 @@ export class WebPluginRuntime {
       ownsAuthority: invocation?.ownsAuthority !== false,
       requiresAuthority: Boolean(invocation),
       windowId: invocation?.windowId ?? 'main',
+      contextEpoch: 1,
+      redirectDepth: invocation?.redirectDepth ?? 0,
       traceStage,
     }
     this.active = runtime
     if (invocation) {
       try {
-        this.attachAuthority(runtime, invocation.authority, invocation.context, invocation.activeWindow, invocation.receivedAtUnixMs)
+        this.attachAuthority(runtime, invocation.authority, invocation.context, invocation.activeWindow, invocation.receivedAtUnixMs, invocation.redirectDepth ?? 0)
       } catch (error) { await this.closeRuntime(runtime); throw error }
     }
     try {
@@ -536,12 +544,12 @@ export class WebPluginRuntime {
       }
       // 允许带修饰键的组合快捷键（如 Ctrl+Enter / Alt+1 / Ctrl+C）刷新手势，仅忽略纯修饰键单独按下与自动重复
       if (input.type === 'keyDown' && !input.isAutoRepeat && !['Control', 'Shift', 'Alt', 'Meta', 'Dead', 'Unidentified'].includes(input.key)) {
-        runtime.gesture = { at: performance.now(), remaining: 3 }
+        runtime.gesture = { at: performance.now(), remaining: 3, contextEpoch: runtime.contextEpoch, redirectUsed: false }
       }
     })
     view.webContents.on('before-mouse-event', (_event, input) => {
       if (input.type === 'mouseDown') {
-        runtime.gesture = { at: performance.now(), remaining: 3 }
+        runtime.gesture = { at: performance.now(), remaining: 3, contextEpoch: runtime.contextEpoch, redirectUsed: false }
         const bounds = view.getBounds()
         this.handlePluginMouseDown?.(window, { x: bounds.x + input.x, y: bounds.y + input.y })
       }
@@ -603,9 +611,13 @@ export class WebPluginRuntime {
     if (runtime.lifecycleSubscribed) runtime.bridge?.publishEvent('lifecycle.changed', { phase: visible ? 'show' : 'hide', featureId: runtime.featureId,
       generation: runtime.generation, entryCount: runtime.entryCount })
   }
-  updateContext(context?: InvocationTextContext, activeWindow?: WindowContextInfo | null): void {
+  updateContext(context?: InvocationTextContext, activeWindow?: WindowContextInfo | null, redirectDepth = 0): void {
     const runtime = this.active
     if (!runtime || runtime.state !== 'READY' || !runtime.capabilities) return
+    runtime.contextEpoch += 1
+    runtime.redirectDepth = redirectDepth
+    runtime.gesture = undefined
+    runtime.capabilities.setRedirectDepth(redirectDepth)
     runtime.capabilities.setContext(context)
     if (activeWindow !== undefined) runtime.capabilities.setActiveWindow(activeWindow)
     runtime.bridge?.publishEvent('context.changed', null)
@@ -699,6 +711,7 @@ export class WebPluginRuntime {
     runtime.removeAuthorityListener = undefined
     runtime.capabilities?.dispose()
     runtime.capabilities = undefined
+    void this.captureResources?.releaseForRuntime(runtime.snapshot.manifest.id, runtime.generation).catch(() => {})
     const previousAuthority = runtime.authority
     runtime.authority = undefined
     if (runtime.ownsAuthority !== false) previousAuthority?.revoke()
@@ -726,7 +739,7 @@ export class WebPluginRuntime {
   }
 
   /** 以新签发的 authority 与上下文唤醒暖池运行时，不重建 WebContentsView 与通信桥。 */
-  resumeFromPool(authority: WebFeatureAuthority, context?: InvocationTextContext, activeWindow?: WindowContextInfo | null): void {
+  resumeFromPool(authority: WebFeatureAuthority, context?: InvocationTextContext, activeWindow?: WindowContextInfo | null, redirectDepth = 0): void {
     const runtime = this.active
     if (!runtime || runtime.state !== 'POOLED' || !this.canResumeFromPool(authority)) {
       throw new Error('Pooled runtime unavailable for resumption')
@@ -734,8 +747,10 @@ export class WebPluginRuntime {
     runtime.traceStage = this.bindStartupStage?.() ?? ((stage: string) => this.startupStage?.(stage))
     runtime.state = 'READY'
     runtime.errorCode = undefined
+    runtime.contextEpoch += 1
+    runtime.redirectDepth = redirectDepth
     runtime.gesture = undefined
-    this.attachAuthority(runtime, authority, context, activeWindow)
+    this.attachAuthority(runtime, authority, context, activeWindow, Date.now(), redirectDepth)
     if (runtime.wantsClipboardSubscription && !runtime.clipboardSubscribed && this.clipboardSubscription && authority.isCurrent('clipboard.history.read')) {
       runtime.clipboardSubscribed = true
       void this.clipboardSubscription.subscribe(runtime.generation, entry => {
@@ -772,14 +787,49 @@ export class WebPluginRuntime {
     return true
   }
 
+  private consumeRedirectGesture(runtime: RuntimeInstance): { readonly granted: boolean; readonly freshUserGesture: boolean; readonly alreadyUsedForRedirect?: boolean } {
+    const window = this.getWindow()
+    if (!window || window.isDestroyed()) return { granted: false, freshUserGesture: false }
+    const isFloatingUnfocusable = typeof (window as { isFocusable?: () => boolean }).isFocusable === 'function'
+      && !(window as { isFocusable(): boolean }).isFocusable()
+    const gestureActive = isFloatingUnfocusable
+      ? (typeof (window as { isVisible?: () => boolean }).isVisible === 'function' ? (window as { isVisible(): boolean }).isVisible() : true)
+      : (window.isFocused() && runtime.view.webContents.isFocused())
+    const gesture = runtime.gesture
+    if (!gesture || gesture.remaining <= 0 || runtime.state !== 'READY' || this.active !== runtime || !gestureActive) {
+      return { granted: false, freshUserGesture: false }
+    }
+    if (gesture.contextEpoch !== runtime.contextEpoch) {
+      runtime.gesture = undefined
+      return { granted: false, freshUserGesture: false }
+    }
+    const elapsed = performance.now() - gesture.at
+    const maxWindowMs = gesture.remaining === 3 ? 5000 : 1500
+    if (elapsed < 0 || elapsed >= maxWindowMs) {
+      runtime.gesture = undefined
+      return { granted: false, freshUserGesture: false }
+    }
+    if (gesture.redirectUsed) {
+      return { granted: false, freshUserGesture: false, alreadyUsedForRedirect: true }
+    }
+    gesture.redirectUsed = true
+    gesture.remaining -= 1
+    if (gesture.remaining <= 0) runtime.gesture = undefined
+    return { granted: true, freshUserGesture: true }
+  }
+
   private attachAuthority(runtime: RuntimeInstance, authority: WebFeatureAuthority,
-    context?: InvocationTextContext, activeWindow?: WindowContextInfo | null, receivedAtUnixMs = Date.now()): void {
+    context?: InvocationTextContext, activeWindow?: WindowContextInfo | null, receivedAtUnixMs = Date.now(), redirectDepth = 0): void {
     const window = this.getWindow()
     const capabilityDependencies = this.getCapabilityDependencies?.(authority, window ?? undefined)
     if (capabilityDependencies) {
       runtime.capabilities = new WebHostCapabilities({ authority, store: capabilityDependencies.store,
         context: context ? { ...context, ageMs: context.ageMs + Math.max(0, Date.now() - receivedAtUnixMs) } : undefined,
         activeWindow: activeWindow ?? null,
+        redirectDepth,
+        captureResources: this.captureResources,
+        regionCaptureRateLimiter: this.regionCaptureRateLimiter,
+        runtimeGeneration: runtime.generation,
         isRuntimeCurrent: () => this.active === runtime && runtime.generation === this.generation && runtime.state === 'READY',
         effects: {
           ...capabilityDependencies.effects,
@@ -787,6 +837,7 @@ export class WebPluginRuntime {
             ? { startFileDrag: (files, icon) => capabilityDependencies.effects.startFileDrag!(files, icon, runtime.view.webContents) }
             : {}),
           hasForegroundGesture: () => this.consumeGesture(runtime, true),
+          consumeRedirectGesture: () => this.consumeRedirectGesture(runtime),
         } })
     }
     runtime.authority = authority
@@ -1057,6 +1108,7 @@ export class WebPluginRuntime {
     }
     runtime.removeAuthorityListener?.(); runtime.removeAuthorityListener = undefined
     runtime.capabilities?.dispose(); runtime.capabilities = undefined
+    void this.captureResources?.releaseForRuntime(runtime.snapshot.manifest.id, runtime.generation).catch(() => {})
     if (runtime.ownsAuthority !== false) runtime.authority?.revoke()
     const bridgeClosed = runtime.bridge?.revoke()
     runtime.removeBridgeListener?.()

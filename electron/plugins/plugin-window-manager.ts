@@ -38,6 +38,8 @@ interface WindowEntry {
   menuOverlayReady?: Promise<void>
   menuOpen: boolean
   alwaysOnTop: boolean
+  raisedForFocus?: boolean
+  activation?: symbol
   floatingDirect?: boolean
   frameless?: boolean
   focusable?: boolean
@@ -88,7 +90,7 @@ export class PluginWindowManager {
     prepareLauncherFocus?(): Promise<boolean>
     focusLauncher?(): Promise<boolean>
     loadChrome?(window: BrowserWindow): Promise<void>
-    presentWindow?(window: BrowserWindow, afterSwap?: () => void): Promise<void>
+    presentWindow?(window: BrowserWindow, afterSwap?: () => void, canActivate?: () => boolean): Promise<void>
     startupStage?(stage: string): void
     captureStartupContext?(): <T>(action: () => T) => T
     loadMenuOverlay?(view: WebContentsView): Promise<void>
@@ -213,6 +215,11 @@ export class PluginWindowManager {
       if (payload.enabled && child && (child.detached || !child.focusable)) window.setAlwaysOnTop(true, 'pop-up-menu')
       else window.setAlwaysOnTop(payload.enabled!)
       if (child) { child.alwaysOnTop = payload.enabled!; this.publishBusinessChrome(child) }
+      else {
+        owner.raisedForFocus = false
+        owner.alwaysOnTop = payload.enabled!
+        if (!owner.frameless) this.publishChromeState(owner)
+      }
     }
     else if (request.method === 'window.postMessage') runtime.publishWindowMessage(sourceId, payload.data ?? null)
     else if (request.method === 'window.close') setImmediate(() => { if (child) void this.closeBusinessWindow(child); else void this.closeEntry(owner) })
@@ -519,10 +526,13 @@ export class PluginWindowManager {
   }
   private settleBlur(entry: TemporaryTarget): void {
     // Recheck after native focus/minimize events have settled; this is not an expiry timer.
+    // Guard active cold-start / opening handoff windows (`loading` or `opening`) so transient
+    // blur events from WS_EX_NOACTIVATE Super Panel or topmost overlays (e.g. Snipaste) cannot
+    // prematurely hide a window whose plugin runtime has not finished initializing.
     setImmediate(() => {
       const noLongerOwned = entry.kind === 'manager' ? this.managerEntry !== entry
         : entry.kind === 'translation' ? this.translationEntry !== entry
-          : this.windows.get(entry.key) !== entry || entry.restarting && !entry.loading
+          : this.windows.get(entry.key) !== entry || entry.restarting || entry.loading || Boolean(entry.opening)
       if (noLongerOwned || entry.window.isDestroyed() || entry.closing
         || entry.window.isMinimized() || entry.window.isFocused() || !entry.window.isEnabled() || entry.kind === 'feature' && [...this.businessWindows.values()].some(child => child.owner === entry && child.window.isFocused()) || this.deps.hasPendingHostDialogs?.(entry.window)) return
       if (entry.kind === 'manager' && entry.detached) return
@@ -566,7 +576,7 @@ export class PluginWindowManager {
   handleInput(window: BrowserWindow, input: { key: string; type: string; isAutoRepeat?: boolean; isComposing?: boolean; control?: boolean; meta?: boolean; alt?: boolean; shift?: boolean }): boolean {
     if (input.type !== 'keyDown' || input.isAutoRepeat) return false
     if (input.key === 'Escape' && !input.isComposing && !input.control && !input.meta && !input.alt && !input.shift) return this.handleEscape(window)
-    if (input.key.toLowerCase() === 'd' && input.control && !input.meta && !input.alt && !input.shift) {
+    if (input.key.toLowerCase() === 'd' && input.control && !input.isComposing && !input.meta && !input.alt && !input.shift) {
       const entry = [...this.windows.values()].find(item => item.window === window)
       if (!entry || entry.closing || entry.restarting || entry.runtime.status.state !== 'READY') return false
       this.toggleDetached(entry)
@@ -579,6 +589,26 @@ export class PluginWindowManager {
       if (this.handleInput(window, input)) event.preventDefault()
     })
   }
+  // A handoff reply can arrive after the user has already left the visible shell.
+  private beginActivation(entry: WindowEntry): () => boolean {
+    const token = entry.activation = Symbol()
+    return () => entry.activation === token && !entry.closing && !entry.warmPooled && !entry.window.isDestroyed()
+  }
+  private raiseActiveFeature(entry: WindowEntry): void {
+    // Windows foreground activation alone doesn't outrank an external topmost image.
+    // Leave the persistent pin (including its chrome state) entirely user-controlled.
+    if (typeof process === 'undefined' || process.platform !== 'win32' || entry.presentationMode !== 'attached'
+      || entry.floatingDirect || entry.focusable === false || entry.alwaysOnTop || entry.raisedForFocus
+      || entry.closing || entry.warmPooled || entry.window.isDestroyed() || !entry.window.isFocused()) return
+    entry.raisedForFocus = true
+    entry.window.setAlwaysOnTop(true, 'pop-up-menu')
+  }
+  private yieldFeature(entry: WindowEntry): void {
+    entry.activation = undefined
+    if (!entry.raisedForFocus) return
+    entry.raisedForFocus = false
+    if (!entry.alwaysOnTop && !entry.window.isDestroyed()) entry.window.setAlwaysOnTop(false)
+  }
   private focus(entry: TemporaryTarget): boolean {
     if (entry.window.isDestroyed()) return false
     if (entry.window.isMinimized()) entry.window.restore()
@@ -587,17 +617,17 @@ export class PluginWindowManager {
     this.rememberFocused(entry)
     return entry.window.isFocused()
   }
-  private async presentWarmWindow(entry: WindowEntry, authority: WebFeatureAuthority): Promise<void> {
+  private async presentWarmWindow(entry: WindowEntry, authority: WebFeatureAuthority, canActivate: () => boolean): Promise<void> {
     const { window } = entry
     if (entry.focusable === false || entry.floatingDirect || entry.search.visible) {
-      return this.deps.presentWindow!(window)
+      return this.deps.presentWindow!(window, undefined, canActivate)
     }
     // WM_SETFOCUS 可能把已聚焦的插件切回外壳。Chromium 在外壳 focus 回调内
     // 尚未完成切换，退出回调后或收到原生交接回执时，先到的一方恢复内容焦点。
     let pending = false
     const restore = () => {
       if (!pending) return
-      if (entry.closing || this.windows.get(entry.key) !== entry || !authority.isCurrent()
+      if (!canActivate() || this.windows.get(entry.key) !== entry || !authority.isCurrent()
         || entry.search.visible || window.isDestroyed()) {
         pending = false
         return
@@ -609,7 +639,7 @@ export class PluginWindowManager {
     const shellFocus = () => { pending = true; setImmediate(restore) }
     const shell = window.webContents
     shell.once('focus', shellFocus)
-    try { await this.deps.presentWindow!(window, restore) }
+    try { await this.deps.presentWindow!(window, restore, canActivate) }
     finally { pending = false; shell.removeListener('focus', shellFocus) }
   }
   private focusFeatureContent(entry: WindowEntry): void {
@@ -766,6 +796,7 @@ export class PluginWindowManager {
       case 'end-run':
         return this.endPluginRun(entry)
       case 'pin':
+        entry.raisedForFocus = false
         entry.alwaysOnTop = !entry.alwaysOnTop
         entry.window.setAlwaysOnTop(entry.alwaysOnTop)
         this.publishChromeState(entry); this.closeMenuOverlay(entry); return true
@@ -840,6 +871,7 @@ export class PluginWindowManager {
     if (entry.menuOverlay && !entry.menuOverlay.webContents.isDestroyed()) entry.menuOverlay.setVisible(false)
   }
   private toggleDetached(entry: WindowEntry): void {
+    entry.raisedForFocus = false
     entry.presentationMode = entry.presentationMode === 'attached' ? 'detached' : 'attached'
     entry.window.setSkipTaskbar(entry.presentationMode === 'attached')
     entry.window.setAlwaysOnTop(entry.alwaysOnTop)
@@ -925,7 +957,7 @@ export class PluginWindowManager {
     }
     return Boolean(await this.deps.returnToLauncher?.())
   }
-  async open(authority: WebFeatureAuthority, context?: InvocationTextContext, activeWindow?: WindowContextInfo | null, options?: { targetWindowId?: string }): Promise<'opened' | 'cancelled'> {
+  async open(authority: WebFeatureAuthority, context?: InvocationTextContext, activeWindow?: WindowContextInfo | null, options?: { targetWindowId?: string; redirectDepth?: number }): Promise<'opened' | 'cancelled'> {
     try {
       const status = await this.openWindow(authority, context, activeWindow, options)
       this.deps.startupStage?.(`plugin-window-${status}`)
@@ -936,7 +968,7 @@ export class PluginWindowManager {
     }
   }
 
-  private async openWindow(authority: WebFeatureAuthority, context?: InvocationTextContext, activeWindow?: WindowContextInfo | null, options?: { targetWindowId?: string }): Promise<'opened' | 'cancelled'> {
+  private async openWindow(authority: WebFeatureAuthority, context?: InvocationTextContext, activeWindow?: WindowContextInfo | null, options?: { targetWindowId?: string; redirectDepth?: number }): Promise<'opened' | 'cancelled'> {
     const runInStartupContext = this.deps.captureStartupContext?.() ?? (<T>(action: () => T) => action())
     const traceStage = (stage: string): void => runInStartupContext(() => this.deps.startupStage?.(stage))
     const receivedAt = Date.now()
@@ -978,7 +1010,7 @@ export class PluginWindowManager {
           }
           if (!pooled.frameless) this.publishChromeState(pooled)
           if (activeWindow !== undefined) pooled.lastActiveWindow = activeWindow
-          pooled.runtime.resumeFromPool(authority, currentContext(), pooled.lastActiveWindow ?? null)
+          pooled.runtime.resumeFromPool(authority, currentContext(), pooled.lastActiveWindow ?? null, options?.redirectDepth ?? 0)
           traceStage('plugin-warm-pool-resumed')
           pooled.runtime.notifyEnter()
           traceStage('plugin-prepare-show-start')
@@ -992,13 +1024,14 @@ export class PluginWindowManager {
           }
           // 原生窗口交接期间就可能绘制首帧，先为复用的内容区设置焦点。
           if (pooled.focusable !== false) this.focusFeatureContent(pooled)
-          if (this.deps.presentWindow) await runInStartupContext(() => this.presentWarmWindow(pooled!, authority))
+          const canActivate = this.beginActivation(pooled)
+          if (this.deps.presentWindow) await runInStartupContext(() => this.presentWarmWindow(pooled!, authority, canActivate))
           if (pooled.pendingResume !== authority) return 'cancelled'
           if (pooled.closing || pooled.window.isDestroyed() || this.windows.get(identity) !== pooled || !authority.isCurrent()) {
             if (!pooled.retiringForReload) await this.closeEntry(pooled)
             return 'cancelled'
           }
-          this.focus(pooled)
+          if (canActivate()) this.focus(pooled)
           if (pooled.window.isVisible?.() !== false && !pooled.window.isMinimized()) pooled.runtime.notifyVisibility(true)
           this.deps.onSurfacesChanged()
           return 'opened'
@@ -1028,7 +1061,7 @@ export class PluginWindowManager {
       try {
         // 仅在收到新的 activeWindow 时刷新，避免从 Manager 再次激活把已有外部窗口快照误清空为 null
         if (activeWindow !== undefined) entry.lastActiveWindow = activeWindow
-        entry.runtime.updateContext(currentContext(), entry.lastActiveWindow ?? null)
+        entry.runtime.updateContext(currentContext(), entry.lastActiveWindow ?? null, options?.redirectDepth ?? 0)
         entry.runtime.notifyEnter()
         if (entry.window.isVisible?.() === false) {
           traceStage('plugin-prepare-show-start')
@@ -1055,8 +1088,9 @@ export class PluginWindowManager {
             if (this.deps.presentWindow) await runInStartupContext(() => this.deps.presentWindow!(detachedChild.window))
             else detachedChild.window.showInactive()
           } else {
-            if (this.deps.presentWindow) await runInStartupContext(() => this.deps.presentWindow!(entry!.window))
-            this.focus(entry)
+            const canActivate = this.beginActivation(entry)
+            if (this.deps.presentWindow) await runInStartupContext(() => this.deps.presentWindow!(entry!.window, undefined, canActivate))
+            if (canActivate()) this.focus(entry)
           }
         }
       } finally { authority.revoke() }
@@ -1114,14 +1148,18 @@ export class PluginWindowManager {
         if (status.state === 'FAULTED' || status.state === 'CLOSED' && !owned.restarting && !owned.closing) void this.closeEntry(owned)
       })
       window.on('show', () => { if (!owned.loading && !owned.warmPooled) runtime.notifyVisibility(true) })
-      window.on('hide', () => { if (!owned.loading && !owned.warmPooled) runtime.notifyVisibility(false) })
-      window.on('minimize', () => { if (!owned.loading && !owned.warmPooled) runtime.notifyVisibility(false) })
+      const concealed = () => {
+        this.yieldFeature(owned)
+        if (!owned.loading && !owned.warmPooled) runtime.notifyVisibility(false)
+      }
+      window.on('hide', concealed)
+      window.on('minimize', concealed)
       window.on('restore', () => { if (!owned.loading && !owned.warmPooled) runtime.notifyVisibility(window.isVisible()) })
       window.on('resize', bounds)
       window.on('maximize', () => this.publishChromeState(owned))
       window.on('unmaximize', () => this.publishChromeState(owned))
-      window.on('focus', () => this.rememberFocused(owned))
-      window.on('blur', () => this.settleBlur(owned))
+      window.on('focus', () => { this.raiseActiveFeature(owned); this.rememberFocused(owned) })
+      window.on('blur', () => { this.yieldFeature(owned); this.settleBlur(owned) })
       window.on('close', event => { event.preventDefault(); void this.closeEntry(owned) })
       window.on('closed', () => { unsubscribe(); window.removeListener('resize', bounds); void this.closeEntry(owned) })
       this.deps.onSurfacesChanged()
@@ -1143,7 +1181,7 @@ export class PluginWindowManager {
     if (!owned.frameless) this.publishChromeState(owned)
     owned.window.setTitle(owned.title)
     owned.window.setIcon(this.icon(authority))
-    const runtimeOpening = runInStartupContext(() => owned.runtime.openAuthority(authority, currentContext(), { activeWindow: owned.lastActiveWindow ?? null }))
+    const runtimeOpening = runInStartupContext(() => owned.runtime.openAuthority(authority, currentContext(), { activeWindow: owned.lastActiveWindow ?? null, redirectDepth: options?.redirectDepth ?? 0 }))
     let runtimeFailed = false
     runtimeOpening.catch(() => { runtimeFailed = true })
     let shellPresented = false
@@ -1162,9 +1200,10 @@ export class PluginWindowManager {
           if (runtimeFailed || owned.closing || owned.window.isDestroyed() || !owned.loading) return
           traceStage('plugin-chrome-ready')
           this.publishChromeState(owned)
-          if (this.deps.presentWindow) await runInStartupContext(() => this.deps.presentWindow!(owned.window))
+          const canActivate = this.beginActivation(owned)
+          if (this.deps.presentWindow) await runInStartupContext(() => this.deps.presentWindow!(owned.window, undefined, canActivate))
           if (runtimeFailed || owned.closing || owned.window.isDestroyed()) return
-          this.focus(owned)
+          if (canActivate()) this.focus(owned)
           shellPresented = true
         })
     let cancelled = false
@@ -1198,12 +1237,10 @@ export class PluginWindowManager {
           if (owned.window.isVisible?.() !== false && !owned.window.isMinimized()) owned.runtime.notifyVisibility(true)
           if (owned.focusable !== false && owned.window.isFocused()) this.focusFeatureContent(owned)
         }
-      } else if (!shellPresented) {
-        if (this.deps.presentWindow) await this.deps.presentWindow(owned.window)
-        this.focus(owned)
-      } else {
-        if (owned.window.isVisible?.() !== false && !owned.window.isMinimized()) owned.runtime.notifyVisibility(true)
+      } else if (owned.window.isVisible?.() !== false && !owned.window.isMinimized()) {
+        // READY only replaces the loading view. It isn't another request to open the window.
         if (owned.window.isFocused()) this.focusFeatureContent(owned)
+        owned.runtime.notifyVisibility(true)
       }
       const previous = owned.previousTemporaryTarget
       owned.previousTemporaryTarget = undefined

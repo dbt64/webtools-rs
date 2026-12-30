@@ -92,7 +92,7 @@ export function createPluginPreloadFacade(port: Port, capabilityNamespaces: read
         if (!finish(id, failure('CANCELLED'))) return
         try { port.send(encodeMessage({ type: 'cancel', protocolMajor: BRIDGE_MAJOR, requestId: id }, 'client')) } catch { /* Best-effort cancellation never reopens the local call. */ }
       }
-      const deadline = method === 'files.select' || method === 'tasks.request' ? undefined : setTimeout(() => {
+      const deadline = method === 'files.select' || method === 'files.saveText' || method === 'tasks.request' || method === 'system.captureRegion' ? undefined : setTimeout(() => {
         if (!finish(id, failure('TIMEOUT'))) return
         try { port.send(encodeMessage({ type: 'cancel', protocolMajor: BRIDGE_MAJOR, requestId: id }, 'client')) } catch {}
       }, method === 'system.mediaTranscode' ? 180_000 : method === 'ai.stream' ? 120_000 : method === 'ai.complete' ? 60_000 : 30_000)

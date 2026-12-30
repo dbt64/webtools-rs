@@ -123,11 +123,37 @@ pub fn show_target_and_hide_surface(target: u64, expected_process_id: u32, sourc
             return false;
         }
         // Keep the batched reveal non-activating, then explicitly focus the
-        // target after the source surface is hidden. This mirrors WPF's
-        // NativeWindowHandoff.Focus(target) and avoids leaving Electron only
-        // reachable from its taskbar button.
+        // target after the source surface is hidden. When invoked from a
+        // WS_EX_NOACTIVATE surface (Super Panel) or alongside topmost pins
+        // (e.g. Snipaste), grant foreground allowance and briefly pair input
+        // queues if Win32 foreground lock blocks direct activation.
         if (ex_style & WS_EX_NOACTIVATE_STYLE) == 0 {
-            SetForegroundWindow(target);
+            use windows_sys::Win32::{
+                System::Threading::{AttachThreadInput, GetCurrentThreadId},
+                UI::WindowsAndMessaging::{
+                    AllowSetForegroundWindow, BringWindowToTop, GetForegroundWindow,
+                },
+            };
+            let _ = AllowSetForegroundWindow(expected_process_id);
+            let _ = BringWindowToTop(target);
+            if SetForegroundWindow(target) == 0 || GetForegroundWindow() != target {
+                let current_thread = GetCurrentThreadId();
+                let foreground_hwnd = GetForegroundWindow();
+                let foreground_thread = if foreground_hwnd.is_null() {
+                    0
+                } else {
+                    GetWindowThreadProcessId(foreground_hwnd, std::ptr::null_mut())
+                };
+                if foreground_thread != 0
+                    && foreground_thread != current_thread
+                    && AttachThreadInput(current_thread, foreground_thread, 1) != 0
+                {
+                    let _ = AllowSetForegroundWindow(expected_process_id);
+                    let _ = BringWindowToTop(target);
+                    let _ = SetForegroundWindow(target);
+                    let _ = AttachThreadInput(current_thread, foreground_thread, 0);
+                }
+            }
         }
         true
     }

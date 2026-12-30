@@ -4323,6 +4323,7 @@ name = "slint-launcher"
 version = "0.1.0"
 dependencies = [
  "axum",
+ "png",
  "rmcp",
  "serde",
  "serde_json",

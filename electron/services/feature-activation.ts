@@ -10,7 +10,18 @@ import { acceptsInvocationContext, validateInvocationContext } from 'webtools-pl
 import type { PluginFeatureV3 } from 'webtools-plugin-sdk/internal/runtime-v3/manifest-v3.mjs'
 import type { WindowContextInfo } from 'webtools-plugin-sdk/internal/web/capability-methods.mjs'
 
-export interface FeatureActivationRequest { ref: FeatureRef; surface: FeatureInvocationSurface; context?: InvocationTextContext; activeWindow?: WindowContextInfo; quickResult?: NodeCommandOptions; redirectDepth?: number }
+export interface FeatureActivationRequest {
+  ref: FeatureRef
+  surface: FeatureInvocationSurface
+  context?: InvocationTextContext
+  activeWindow?: WindowContextInfo
+  quickResult?: NodeCommandOptions
+  redirectDepth?: number
+  /** 为 true 且携带 context 时，若目标不接受该 context 则拒绝而不回退为 none。 */
+  strictContext?: boolean
+  /** 即将进入窗口打开或命令执行（不可逆副作用边界）前同步触发。 */
+  onBeforePresent?: () => void
+}
 export interface FeatureActivationOutcome { readonly status: 'opened' | 'completed' | 'cancelled'; readonly result?: FeatureTextResult; readonly externalOpened?: true; readonly isSourceCurrent?: () => boolean }
 
 const REDIRECT_TEXT_SOURCES = ['launcher-input', 'selected-text', 'clipboard'] as const
@@ -54,10 +65,18 @@ export function resolveRedirectTextContext(
 }
 
 /** Explicit keyboard launches may open a window without passing a mismatched selection. */
-export function contextForFeature(feature: PluginFeatureV3, context: InvocationTextContext | undefined, surface: FeatureInvocationSurface): InvocationTextContext | undefined {
+export function contextForFeature(
+  feature: PluginFeatureV3,
+  context: InvocationTextContext | undefined,
+  surface: FeatureInvocationSurface,
+  strictContext = false,
+): InvocationTextContext | undefined {
   if (!context) return undefined
   const { ageMs: _age, ...payload } = context
   if (acceptsInvocationContext(feature.acceptedContexts, validateInvocationContext(payload))) return context
+  if (strictContext) {
+    throw Object.assign(new Error('The Feature does not accept this redirect context.'), { code: 'CONTEXT_NOT_ACCEPTED' })
+  }
   if (feature.acceptedContexts.length === 0 || feature.acceptedContexts.some(rule => rule.type === 'none')
     || surface === 'hotkey' && feature.presentation?.type !== 'command') return undefined
   throw Object.assign(new Error('The Feature does not accept this selection.'), { code: 'FEATURE_UNAVAILABLE' })
@@ -65,22 +84,36 @@ export function contextForFeature(feature: PluginFeatureV3, context: InvocationT
 
 export class FeaturePresentationRouter {
   constructor(private readonly windows: PluginWindowManager, private readonly commands?: NodeCommandExecutionAdapter) {}
-  async present(authority: WebFeatureAuthority, context?: InvocationTextContext, options?: NodeCommandOptions, surface: FeatureInvocationSurface = 'manager', activeWindow?: WindowContextInfo): Promise<FeatureActivationOutcome> {
+  async present(
+    authority: WebFeatureAuthority,
+    context?: InvocationTextContext,
+    options?: NodeCommandOptions,
+    surface: FeatureInvocationSurface = 'manager',
+    activeWindow?: WindowContextInfo,
+    presentOptions?: { readonly strictContext?: boolean; readonly onBeforePresent?: () => void; readonly redirectDepth?: number },
+  ): Promise<FeatureActivationOutcome> {
     if (!isWebFeatureAuthority(authority) || !authority.isCurrent()) throw new Error('Feature authority unavailable.')
     const manifest = authority.snapshot.manifest
     if (manifest.manifestVersion !== 3) throw Object.assign(new Error('Independent Feature presentation requires Manifest v3.'), { code: 'UNSUPPORTED_FEATURE_KIND' })
     const feature = manifest.features.find(item => item.id === authority.featureId)
     if (!feature) throw new Error('Feature not found.')
-    context = contextForFeature(feature, context, surface)
+    context = contextForFeature(feature, context, surface, presentOptions?.strictContext === true)
     if (feature.presentation?.type === 'command') {
       if (!this.commands || manifest.runtime.kind !== 'node' || feature.entry.kind !== 'node-command') {
         authority.revoke()
         throw Object.assign(new Error('This runtime/entry combination does not support windowless command execution.'), { code: 'UNSUPPORTED_FEATURE_KIND' })
       }
+      presentOptions?.onBeforePresent?.()
       return this.commands.execute(authority, context, options, activeWindow)
     }
     if (options?.resultTarget) throw Object.assign(new Error('Quick Result requires a Node Command.'), { code: 'UNSUPPORTED_FEATURE_KIND' })
-    const status = await this.windows.open(authority, context, activeWindow)
+    presentOptions?.onBeforePresent?.()
+    const status = await this.windows.open(
+      authority,
+      context,
+      activeWindow,
+      presentOptions?.redirectDepth !== undefined ? { redirectDepth: presentOptions.redirectDepth } : undefined,
+    )
     return { status }
   }
 }
@@ -103,8 +136,14 @@ export class FeatureActivationService {
         : request.quickResult
       const ticket = await this.authorize(request.ref, async (authority, isSourceCurrent) => {
         if (Date.now() - receivedAt >= 30_000) throw Object.assign(new Error('Feature activation expired before execution.'), { code: 'STALE_REQUEST' })
-        outcome = await this.router.present(authority, request.context
-          ? { ...request.context, ageMs: request.context.ageMs + Math.max(0, Date.now() - receivedAt) } : undefined, commandOptions, request.surface, request.activeWindow)
+        outcome = await this.router.present(
+          authority,
+          request.context ? { ...request.context, ageMs: request.context.ageMs + Math.max(0, Date.now() - receivedAt) } : undefined,
+          commandOptions,
+          request.surface,
+          request.activeWindow,
+          { strictContext: request.strictContext, onBeforePresent: request.onBeforePresent, redirectDepth },
+        )
         if (request.quickResult && outcome.result) {
           if (!isSourceCurrent?.() || request.quickResult.signal?.aborted) throw Object.assign(new Error('Feature source changed before result delivery.'), { code: 'FEATURE_UNAVAILABLE' })
           outcome = { ...outcome, isSourceCurrent }

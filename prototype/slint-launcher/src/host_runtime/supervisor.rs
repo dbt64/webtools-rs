@@ -1,6 +1,7 @@
 //! Electron Manager 进程监管循环、建连重连、有界等待与协作退出。
 
 use super::*;
+use super::dispatch::{discard_pending_invokes, settle_completed_invokes};
 
 /// One live link: manager process + pipe session.
 pub(super) struct Link {
@@ -200,6 +201,7 @@ pub(super) fn supervise(
         let mut projection_seen = None;
         let mut websites_seen = None;
         let mut lost = String::new();
+        let mut pending_invokes = std::collections::HashMap::new();
         if let Some(command) = pending.take() {
             match command {
                 HostCommand::Shutdown => {
@@ -210,7 +212,13 @@ pub(super) fn supervise(
                     notify_toggle(&events, false);
                 }
                 command => {
-                    if let Err(error) = run(command.clone(), &mut link.session, &ownership, &events)
+                    if let Err(error) = run(
+                        command.clone(),
+                        &mut link.session,
+                        &mut pending_invokes,
+                        &ownership,
+                        &events,
+                    )
                     {
                         lost = error.to_string();
                         // Delivery is uncertain. A new connection synchronizes ownership
@@ -259,6 +267,12 @@ pub(super) fn supervise(
                 lost = error.to_string();
                 break;
             }
+            if let Err(error) =
+                settle_completed_invokes(&mut link.session, &mut pending_invokes, &ownership, &events)
+            {
+                lost = error.to_string();
+                break;
+            }
             forward_confirmations(&mut link.session, &events);
             if link.session.closing {
                 break;
@@ -277,6 +291,7 @@ pub(super) fn supervise(
             };
             match rx.recv_timeout(wait) {
                 Ok(HostCommand::Shutdown) | Err(RecvTimeoutError::Disconnected) => {
+                    discard_pending_invokes(&mut pending_invokes, &ownership, &events);
                     graceful_shutdown_link(&mut link, &mcp_dispatch);
                     eprintln!("host: stopped");
                     return;
@@ -291,7 +306,13 @@ pub(super) fn supervise(
                             continue;
                         }
                     }
-                    if let Err(error) = run(command.clone(), &mut link.session, &ownership, &events)
+                    if let Err(error) = run(
+                        command.clone(),
+                        &mut link.session,
+                        &mut pending_invokes,
+                        &ownership,
+                        &events,
+                    )
                     {
                         lost = error.to_string();
                         if !matches!(
@@ -313,7 +334,7 @@ pub(super) fn supervise(
                     }
                 }
                 Err(RecvTimeoutError::Timeout) => {
-                    if !trimmed && last_activity.elapsed() > idle_trim {
+                    if !trimmed && pending_invokes.is_empty() && last_activity.elapsed() > idle_trim {
                         link.host.trim_working_set();
                         trimmed = true;
                         eprintln!("host: idle {:?}, working set trimmed", idle_trim);
@@ -321,6 +342,7 @@ pub(super) fn supervise(
                 }
             }
         }
+        discard_pending_invokes(&mut pending_invokes, &ownership, &events);
         connected.store(false, Ordering::SeqCst);
         crate::clipboard_history::set_subscription_enabled(false);
         let manager_requested_exit = link.session.closing;

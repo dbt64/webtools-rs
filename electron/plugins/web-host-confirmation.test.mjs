@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { readFile, mkdtemp, rm } from 'node:fs/promises'
+import { readFile, mkdtemp, rm, open, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join, extname } from 'node:path'
 import { stripTypeScriptTypes } from 'node:module'
@@ -10,6 +10,40 @@ import { completeSharedAIForWeb } from './web-host-capabilities.ts'
 import { formatPluginConsentDetail } from './plugin-consent-view.ts'
 import { fail } from './errors.ts'
 import { LIMITS } from './manifest.ts'
+import { LIMITS_V3 } from 'webtools-plugin-sdk/internal/runtime-v3/manifest-v3.mjs'
+import { runtimeV3Manifest, runtimeV3Package } from './fixtures.mjs'
+
+test('local file picker admits valid v3 packages above the legacy archive cap and still bounds reads', async t => {
+  const root = await mkdtemp(join(tmpdir(), 'webtools-local-package-'))
+  t.after(() => rm(root, { recursive: true, force: true }))
+  const path = join(root, '本地 模型.wtplugin')
+  const source = stripTypeScriptTypes((await readFile(new URL('./electron-plugin-host.ts', import.meta.url), 'utf8'))
+    .replace(/^import .*\r?\n/gm, '').replace('export function createElectronPluginHost', 'function createElectronPluginHost'))
+  const dialog = { showOpenDialog: async () => ({ canceled: false, filePaths: [path] }), showMessageBox: async () => ({ response: 1 }) }
+  const createHost = runInNewContext(`${source}\ncreateElectronPluginHost`, {
+    PluginManager, completeSharedAIForWeb, formatPluginConsentDetail, fail, LIMITS, LIMITS_V3, join, extname, Buffer, open,
+    app: {}, dialog, pluginRuntimeSession: { withHostDialog: (_window, show) => show() }, clipboard: {}, shell: {}, nativeImage: {},
+    electronCipher: {}, createPluginWorkflowEffects: () => ({}), readClipboardImage: () => null, transcodeMedia: async () => null,
+  })
+  const window = { isDestroyed: () => false, webContents: { isDestroyed: () => false } }
+  const host = createHost({ userData: root, hostVersion: '0.1.0', sharedAI: {}, dataStore: {}, getWindow: () => window })
+  t.after(() => host.manager.close())
+  await host.manager.initialize()
+  const m = runtimeV3Manifest()
+  m.runtimeFiles.push({ path: 'web/large.js', role: 'web', mediaType: 'text/javascript' })
+  const archive = runtimeV3Package(m, [
+    { name: 'web/index.html', data: '<!doctype html>' },
+    { name: 'web/large.js', data: Buffer.alloc(LIMITS.archive, 32) },
+  ])
+  assert.ok(archive.length > LIMITS.archive)
+  await writeFile(path, archive)
+  const picked = await host.choosePackage()
+  assert.ok(archive.equals(picked))
+  assert.equal((await host.manager.install(picked, host.manager.session)).outcome, 'installed')
+  const oversized = await open(path, 'w')
+  try { await oversized.truncate(LIMITS_V3.archive + 1) } finally { await oversized.close() }
+  await assert.rejects(host.choosePackage(), { code: 'INVALID_PACKAGE' })
+})
 
 test('production Host confirmation passes the same abort signal into Electron MessageBox options', async t => {
   const root = await mkdtemp(join(tmpdir(), 'webtools-dialog-signal-')); t.after(() => rm(root, { recursive: true, force: true }))

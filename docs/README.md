@@ -23,6 +23,7 @@
 - [项目架构与性能审计](performance-architecture-audit.md)：Electron/Vue 当前职责边界、窗口生命周期和重构前风险评估。
 - [Launcher 开发边界](launcher-development-boundaries.md)：Launcher 的数据、IPC 与职责约束。
 - [Native Launcher 架构审计（Phase 4A）](native-launcher-phase4a-architecture.md)：Native-first 的迁移目标和 parity 审计。
+- [NativeHost 区域截图](native-region-capture.md) 记录内部框选、窗口恢复与临时文件交接。
 - [NativeHost 与 Electron Manager 集成（Phase 4D）](native-launcher-phase4d-integration.md)：Named Pipe、Manager 启动与设置/网址同步。
 - [Phase 6 Master Plan](phase6-master-plan.md)：Phase 6A–6H 的目标边界和阶段门槛；未实施阶段仍需单独计划与批准。
 - [Release Build & Version Contract](release-build.md)：产品/插件版本契约、Windows 发布构建、产物校验和数据保留约定。

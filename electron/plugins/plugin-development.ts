@@ -326,7 +326,8 @@ export class PluginDevelopment {
       && snapshot.manifest.requestedCapabilities.includes(cap as typeof snapshot.manifest.requestedCapabilities[number])
     const current = (cap?: typeof IMPLEMENTED_WEB_CAPABILITIES[number]) => this.current(s) && s.package?.snapshot === snapshot && s.revision === revision
       && feature.requiredCapabilities.every(supported)
-      && (!cap || feature.requiredCapabilities.includes(cap as typeof feature.requiredCapabilities[number]) && supported(cap))
+      && (!cap || ((feature.requiredCapabilities as readonly string[]).includes(cap)
+        || ((feature.optionalCapabilities as readonly string[] | undefined)?.includes(cap) ?? false)) && supported(cap))
     if (!current()) throw new Error('This development Feature requires an unavailable Host capability.')
     let authority: WebFeatureAuthority
     authority = createWebFeatureAuthority(snapshot, featureId, current, () => { s.authorities.delete(authority) },

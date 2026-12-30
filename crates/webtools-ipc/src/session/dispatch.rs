@@ -7,11 +7,14 @@ impl HostSession {
     /// Returns false when nothing arrived inside the timeout.
     pub fn pump(&mut self, timeout: Duration) -> Result<bool> {
         self.service_mcp()?;
+        self.sweep_expired_feature_invokes();
         let Some(message) = self.connection.poll(timeout)? else {
+            self.sweep_expired_feature_invokes();
             return Ok(false);
         };
         self.dispatch(message)?;
         self.service_mcp()?;
+        self.sweep_expired_feature_invokes();
         Ok(true)
     }
 
@@ -454,9 +457,99 @@ impl HostSession {
                     })
                     .copied()
                     .collect();
-                // 每次重协商均按本次协商结果覆盖，避免降级时残留旧的 activeWindow 开启态
+                // 每次重协商均按本次协商结果覆盖，避免降级时残留旧的开启态
                 self.active_window_negotiated = negotiated.contains(&"active-window-context-v1");
+                self.interactive_invoke_defer_negotiated = negotiated.contains(&"feature-invoke-interactive-defer-v1");
+                self.interactive_invoke_defer_v2_negotiated = negotiated.contains(&"feature-invoke-interactive-defer-v2");
                 self.connection.reply(&message, true, Some(serde_json::json!({ "capabilities": negotiated })))
+            }
+            "feature-invoke-defer-v1" => {
+                if !self.interactive_invoke_defer_negotiated {
+                    return self.reply_error(
+                        &message,
+                        "CAPABILITY_REQUIRED",
+                        "Interactive feature invoke defer capability was not negotiated.",
+                    );
+                }
+                if !has_exact_fields(&message.payload, &["requestId", "extendMs"]) {
+                    return self.reply_error(&message, "INVALID_REQUEST", "Invalid feature invoke defer payload.");
+                }
+                let Some(request_id) = message.payload["requestId"].as_str().filter(|id| !id.is_empty() && id.len() <= 128) else {
+                    return self.reply_error(&message, "INVALID_REQUEST", "Invalid requestId.");
+                };
+                let Some(extend_ms) = message.payload["extendMs"].as_u64().filter(|ms| (1..=180_000).contains(ms)) else {
+                    return self.reply_error(&message, "INVALID_REQUEST", "Invalid extendMs (must be 1..=180000).");
+                };
+                let now = Instant::now();
+                let Some(active) = self
+                    .pending_feature_invokes
+                    .values_mut()
+                    .find(|pending| pending.business_request_id == request_id)
+                else {
+                    return self.reply_error(&message, "STALE_REQUEST", "No matching active feature invoke.");
+                };
+                let hard_cap = active.started_at + FEATURE_INVOKE_HARD_WALL_TIMEOUT;
+                if now >= active.deadline || now >= hard_cap {
+                    return self.reply_error(&message, "STALE_REQUEST", "Feature invoke deadline has already expired.");
+                }
+                if active.deferred {
+                    return self.reply_error(&message, "LIMIT_EXCEEDED", "Interactive defer may only be granted once per invocation.");
+                }
+                let requested_deadline = now + Duration::from_millis(extend_ms);
+                active.deadline = requested_deadline.min(hard_cap);
+                active.deferred = true;
+                self.connection.reply(&message, true, Some(serde_json::json!({ "deferred": true })))
+            }
+            "feature-invoke-defer-v2" => {
+                if !self.interactive_invoke_defer_v2_negotiated {
+                    return self.reply_error(
+                        &message,
+                        "CAPABILITY_REQUIRED",
+                        "Interactive feature invoke defer v2 capability was not negotiated.",
+                    );
+                }
+                if !has_exact_fields(&message.payload, &["requestId", "remainingBudgetMs"]) {
+                    return self.reply_error(&message, "INVALID_REQUEST", "Invalid feature invoke defer v2 payload.");
+                }
+                let Some(request_id) = message.payload["requestId"].as_str().filter(|id| !id.is_empty() && id.len() <= 128) else {
+                    return self.reply_error(&message, "INVALID_REQUEST", "Invalid requestId.");
+                };
+                let Some(remaining_budget_ms) = message.payload["remainingBudgetMs"].as_u64().filter(|ms| (1..=210_000).contains(ms)) else {
+                    return self.reply_error(&message, "INVALID_REQUEST", "Invalid remainingBudgetMs (must be 1..=210000).");
+                };
+                let now = Instant::now();
+                let Some(active) = self
+                    .pending_feature_invokes
+                    .values_mut()
+                    .find(|pending| pending.business_request_id == request_id)
+                else {
+                    return self.reply_error(&message, "STALE_REQUEST", "No matching active feature invoke.");
+                };
+                let hard_cap = active.started_at + FEATURE_INVOKE_HARD_WALL_TIMEOUT;
+                if now >= active.deadline || now >= hard_cap {
+                    return self.reply_error(&message, "STALE_REQUEST", "Feature invoke deadline has already expired.");
+                }
+                if active.deferred {
+                    return self.reply_error(&message, "LIMIT_EXCEEDED", "Interactive defer may only be granted once per invocation.");
+                }
+                // 绝对硬截止锚定 Rust 最初发送 feature-invoke 的 started_at + 210s，
+                // 自动扣除启动/授权/协商/消息传输各跳耗时，并回传 grantedRemainingMs 供对端向下钳制。
+                let requested_deadline = now + Duration::from_millis(remaining_budget_ms);
+                let granted_deadline = requested_deadline.min(hard_cap);
+                let granted_remaining_ms = granted_deadline.saturating_duration_since(now).as_millis() as u64;
+                if granted_remaining_ms == 0 {
+                    return self.reply_error(&message, "STALE_REQUEST", "Feature invoke hard wall deadline exhausted.");
+                }
+                active.deadline = granted_deadline;
+                active.deferred = true;
+                self.connection.reply(
+                    &message,
+                    true,
+                    Some(serde_json::json!({
+                        "deferred": true,
+                        "grantedRemainingMs": granted_remaining_ms,
+                    })),
+                )
             }
             "plugin-clipboard-subscribe-v1" => {
                 if !has_exact_fields(&message.payload, &["enabled"]) {

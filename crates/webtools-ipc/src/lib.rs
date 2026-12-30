@@ -37,7 +37,10 @@ pub use host::{isolated_options, HostOptions, HostProcess};
 pub use pipe::Connection;
 pub use prewarm::{Decision, PrewarmPolicy, Trigger};
 pub use server::PipeServer;
-pub use session::{HelloInfo, HostOwnership, HostSession, SUPPORTED_FEATURES};
+pub use session::{
+    BeginFeatureInvokeOutcome, CompletedFeatureInvoke, HelloInfo, HostOwnership, HostSession,
+    SUPPORTED_FEATURES,
+};
 
 use serde::{Deserialize, Serialize};
 use std::io::{self, Read, Write};

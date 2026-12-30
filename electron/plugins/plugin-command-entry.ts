@@ -10,6 +10,7 @@ const controller = new AbortController()
 const pending = new Map<number, { resolve(value: unknown): void; reject(error: Error): void }>()
 let sequence = 0
 let started = false
+let budgetDeadline: number | null = null
 function request(method: string, payload: unknown): Promise<unknown> {
   if (controller.signal.aborted) return Promise.reject(new Error('Command cancelled.'))
   if (pending.size >= 16) return Promise.reject(new Error('Too many pending Host requests.'))
@@ -39,16 +40,29 @@ parentPort.on('message', event => {
   const message = event.data
   if (!message || typeof message !== 'object') return
   if (message.type === 'cancel') { cancel(); return }
+const nowMs = () => (typeof performance !== 'undefined' && typeof performance.now === 'function' ? performance.now() : Date.now())
+  if (message.type === 'budget-update') {
+    if (typeof message.remainingMs === 'number' && Number.isFinite(message.remainingMs)) {
+      budgetDeadline = nowMs() + Math.max(0, message.remainingMs)
+    }
+    return
+  }
   if (message.type === 'capability-result') {
     const waiter = pending.get(message.id)
     if (!waiter) return
     pending.delete(message.id)
     if (message.ok) waiter.resolve(message.value)
-    else waiter.reject(new Error(typeof message.code === 'string' ? message.code : 'Host operation failed.'))
+    else {
+      const code = typeof message.code === 'string' && message.code.length > 0 ? message.code : 'INTERNAL_ERROR'
+      waiter.reject(Object.assign(new Error(code), { code }))
+    }
     return
   }
   if (message.type !== 'start' || started) return
   started = true
+  if (typeof message.remainingBudgetMs === 'number' && Number.isFinite(message.remainingBudgetMs)) {
+    budgetDeadline = nowMs() + Math.max(0, message.remainingBudgetMs)
+  }
   void (async () => {
     const descriptor: NodePluginRuntimeDescriptor = message.descriptor
     let handler: unknown
@@ -58,7 +72,21 @@ parentPort.on('message', event => {
       requirePlugin: path => { handler = createRequire(path)(path) },
     })
     if (typeof handler !== 'function') throw new Error('Node command module must export a command handler function.')
-    const grants: readonly string[] = message.capabilities
+    const grants: readonly string[] = Array.isArray(message.capabilities) ? message.capabilities : []
+    // 合并构建单一 system 命名空间，确保 image / captureRegion / releaseCapture / notify 绝不互相覆盖
+    const systemEntries: Record<string, unknown> = {}
+    if (grants.includes('system.media.image')) {
+      systemEntries.image = Object.freeze({
+        transform: (input: unknown) => request('system.imageTransform', { quality: 85, ...(input as object) }),
+      })
+    }
+    if (grants.includes('system.screen.capture')) {
+      systemEntries.captureRegion = (options?: unknown) => request('system.captureRegion', options === undefined ? {} : options)
+      systemEntries.releaseCapture = (captureId: string) => request('system.releaseCapture', { captureId })
+    }
+    if (grants.includes('system.notification')) {
+      systemEntries.notify = (title: string, body = '') => request('system.notify', { title, body })
+    }
     const webtools = Object.freeze({
       context: Object.freeze({
         current: () => request('context.current', null),
@@ -81,14 +109,16 @@ parentPort.on('message', event => {
           import: (backup: unknown) => request('storage.backup.import', { backup }),
         }),
       }),
-      ...(grants.includes('system.media.image') ? { system: Object.freeze({ image: Object.freeze({ transform: (input: unknown) => request('system.imageTransform', { quality: 85, ...(input as object) }) }) }) } : {}),
+      ...(Object.keys(systemEntries).length > 0 ? { system: Object.freeze(systemEntries) } : {}),
+      ...(grants.includes('plugin.navigation') ? { host: Object.freeze({ redirect: (input: unknown) => request('host.redirect', input) }) } : {}),
       ...(grants.includes('sharedAI.complete') ? { ai: Object.freeze({ complete: (input: { prompt: string }) => request('ai.complete', { prompt: input.prompt }) }) } : {}),
       ...(grants.includes('clipboard.write') ? { clipboard: Object.freeze({ writeText: (text: string) => request('clipboard.write', { text }) }) } : {}),
       ...(grants.includes('external.open') ? { external: Object.freeze({ open: (url: string) => request('external.open', { url }) }) } : {}),
     })
     const context = await webtools.context.current()
     if (controller.signal.aborted) return
-    const result = await handler(Object.freeze({ context, signal: controller.signal, webtools,
+    const getRemainingBudgetMs = () => budgetDeadline === null ? null : Math.max(0, Math.round(budgetDeadline - nowMs()))
+    const result = await handler(Object.freeze({ context, signal: controller.signal, webtools, getRemainingBudgetMs,
       ...(message.task ? { task: Object.freeze({ ...message.task }) } : {}),
       ...(message.mcpInput !== undefined ? { mcpInput: Object.freeze(message.mcpInput) } : {}),
       ...(message.resultTarget === 'super-panel' ? { resultTarget: 'super-panel' } : {}) }))

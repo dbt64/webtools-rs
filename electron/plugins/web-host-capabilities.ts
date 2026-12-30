@@ -1,11 +1,37 @@
+import { randomUUID } from 'node:crypto'
 import { BridgeWireError, type JsonValue } from 'webtools-plugin-sdk/internal/web/protocol.mjs'
-import { validateCapabilityRequest, validateCapabilityResult, type AIModelInfo, type CapabilityRequest, type ClipboardHistoryPage, type ClipboardHistoryQuery, type CursorPoint, type FileDialogFilter, type HostInfo, type HostRedirectInput, type KeyboardModifier, type KnownSystemPathName, type MouseButton, type PixelColorInfo, type WindowContextInfo } from 'webtools-plugin-sdk/internal/web/capability-methods.mjs'
+import { SAVE_TEXT_MAX_BYTES, validateCapabilityRequest, validateCapabilityResult, validateSuggestedTextFilename, type AIModelInfo, type CapabilityRequest, type ClipboardHistoryPage, type ClipboardHistoryQuery, type CursorPoint, type FileDialogFilter, type HostCapabilitiesInfo, type HostInfo, type HostRedirectInput, type KeyboardModifier, type KnownSystemPathName, type MouseButton, type PixelColorInfo, type SaveTextResult, type WindowContextInfo } from 'webtools-plugin-sdk/internal/web/capability-methods.mjs'
 import type { PluginConsent } from './permission-broker.ts'
 import type { PluginStore } from './plugin-store.ts'
 import { isWebFeatureAuthority, type WebFeatureAuthority, type WebCapability } from './web-feature-authority.ts'
 import { isValidatedPluginPackageSnapshotV3 } from './validated-plugin-package-snapshot.ts'
 import type { SharedAIService } from '../services/shared-ai-service.ts'
 import { validateInvocationContext, acceptsInvocationContext, type InvocationContext } from 'webtools-plugin-sdk/internal/web/invocation-context.mjs'
+import { CaptureResourceRegistry, type CaptureResourceOwner } from './capture-resource-registry.ts'
+import { RegionCaptureRateLimiter } from './region-capture-rate-limiter.ts'
+import { isPreDispatchRedirectRejection, type CaptureFollowUpGrantSlot, type RedirectGrantAttempt } from './capture-follow-up-grant.ts'
+import type { ConfirmedSelectionBudget, ExecutionBudget, InteractiveCaptureLease } from './execution-budget.ts'
+
+export type NativeRegionCaptureEffectResult =
+  | {
+      readonly status: 'captured'
+      readonly captureId: string
+      readonly filePath: string
+      readonly width: number
+      readonly height: number
+      readonly release: () => Promise<void>
+    }
+  | {
+      readonly status: 'cancelled'
+    }
+
+export interface CaptureRegionEffectOptions {
+  readonly hidePluginWindow?: boolean
+  readonly interactionBudgetMs?: number
+  readonly onInteractionStarted?: () => void
+  readonly onSelectionConfirmed?: () => void
+  readonly onCancelled?: () => void
+}
 
 export type InvocationTextContext = InvocationContext & { readonly ageMs: number }
 export interface ScreenDisplayInfo {
@@ -26,6 +52,7 @@ export interface WebCapabilityEffects {
   scheduledTasks?(method: 'request' | 'list' | 'remove', pluginId: string, featureId: string, payload: JsonValue): Promise<JsonValue>
   confirm(request: PluginConsent, signal?: AbortSignal): Promise<boolean>
   hasForegroundGesture(): boolean
+  consumeRedirectGesture?(): { readonly granted: boolean; readonly freshUserGesture: boolean; readonly alreadyUsedForRedirect?: boolean }
   isAIConfigured(): Promise<boolean>
   completeAI(prompt: string, signal: AbortSignal): Promise<{ text: string; outputTokens?: number | null }>
   streamAI?(prompt: string, signal: AbortSignal, onChunk: (chunk: { delta?: string; done?: boolean }) => void): Promise<{ text: string }>
@@ -40,6 +67,7 @@ export interface WebCapabilityEffects {
   clipboardReadHistoryImage?(seq: number, thumbnail?: boolean): Promise<string | null>
   externalOpen?(url: string): Promise<void>
   choosePaths?(kind: 'file' | 'directory', multiple: boolean, options?: { mode?: 'open' | 'save'; defaultPath?: string; filters?: readonly FileDialogFilter[]; title?: string }): Promise<string[] | string | null>
+  saveText?(input: { readonly text: string; readonly suggestedName: string }, mayCommit: () => boolean, signal: AbortSignal): Promise<SaveTextResult>
   openPath?(path: string): Promise<string>
   showItemInFolder?(path: string): void | Promise<void>
   trashItem?(path: string): Promise<void>
@@ -62,11 +90,22 @@ export interface WebCapabilityEffects {
   redirectFeature?(input: HostRedirectInput & { depth?: number }): Promise<void>
   getDisplays?(): Promise<ScreenDisplayInfo[]>
   captureScreen?(displayId?: string): Promise<string>
+  captureRegion?(options: CaptureRegionEffectOptions, signal: AbortSignal): Promise<NativeRegionCaptureEffectResult>
   getFeatureShortcut?(pluginId: string, featureId: string): string | null
 }
 interface Dependencies {
   authority: WebFeatureAuthority; store: PluginStore; effects: WebCapabilityEffects
   isRuntimeCurrent(): boolean; context?: InvocationTextContext; activeWindow?: WindowContextInfo | null; redirectDepth?: number; now?: () => number
+  captureResources?: CaptureResourceRegistry
+  regionCaptureRateLimiter?: RegionCaptureRateLimiter
+  executionBudget?: ExecutionBudget
+  followUpGrantSlot?: CaptureFollowUpGrantSlot
+  runtimeGeneration?: number
+  invocationId?: string
+  allowCaptureFollowUp?: boolean
+  disallowRegionCapture?: boolean
+  onInteractiveCaptureStart?: (request: { readonly interactionBudgetMs: number; readonly remainingHardWallMs: number }) => void | number | Promise<void | number>
+  onInteractiveCaptureSettled?: (info: { readonly remainingComputeMs: number; readonly confirmed: boolean }) => void
 }
 const DRAG_LOCAL_DRIVE_PATH = /^[a-z]:[\\/]/i
 const DRAG_ICON_DATA_URL = /^data:image\/png;base64,[a-z0-9+/]+=*$/iu
@@ -113,7 +152,17 @@ function abortable<T>(work: Promise<T>, signal: AbortSignal): Promise<T> {
 export class WebHostCapabilities {
   private readonly deps: Dependencies
   private readonly now: () => number
-  private readonly redirectDepth: number
+  private redirectDepth: number
+  private readonly captureResources: CaptureResourceRegistry
+  private readonly regionCaptureRateLimiter: RegionCaptureRateLimiter
+  private readonly executionBudget?: ExecutionBudget
+  private readonly followUpGrantSlot?: CaptureFollowUpGrantSlot
+  private readonly runtimeGeneration: number
+  private readonly invocationId: string
+  private readonly allowCaptureFollowUp: boolean
+  private readonly disallowRegionCapture: boolean
+  private readonly onInteractiveCaptureStart?: (request: { readonly interactionBudgetMs: number; readonly remainingHardWallMs: number }) => void | number | Promise<void | number>
+  private readonly onInteractiveCaptureSettled?: (info: { readonly remainingComputeMs: number; readonly confirmed: boolean }) => void
   private readonly controller = new AbortController()
   private readonly rates = new Map<string, number[]>()
   private readonly typeTextWindow: Array<{ at: number; chars: number }> = []
@@ -126,15 +175,39 @@ export class WebHostCapabilities {
   private contextExpired = false
   private contextTimer?: ReturnType<typeof setTimeout>
   private aiBusy = false
+  private saveTextBusy = false
+  private contextEpoch = 0
+  private activeSaveController: AbortController | null = null
   private removeRevoke: () => void = () => {}
   constructor(deps: Dependencies) {
     if (!isWebFeatureAuthority(deps.authority) || !deps.authority.isCurrent()) fail('UNAUTHORIZED')
     this.deps = { authority: deps.authority, store: deps.store, effects: deps.effects, isRuntimeCurrent: deps.isRuntimeCurrent }
     this.now = deps.now ?? (() => performance.now())
     this.redirectDepth = deps.redirectDepth ?? 0
+    this.captureResources = deps.captureResources ?? new CaptureResourceRegistry()
+    this.regionCaptureRateLimiter = deps.regionCaptureRateLimiter ?? new RegionCaptureRateLimiter()
+    this.executionBudget = deps.executionBudget
+    this.followUpGrantSlot = deps.followUpGrantSlot
+    this.runtimeGeneration = deps.runtimeGeneration ?? 1
+    this.invocationId = deps.invocationId ?? randomUUID()
+    this.allowCaptureFollowUp = Boolean(deps.allowCaptureFollowUp)
+    this.disallowRegionCapture = Boolean(deps.disallowRegionCapture)
+    this.onInteractiveCaptureStart = deps.onInteractiveCaptureStart
+    this.onInteractiveCaptureSettled = deps.onInteractiveCaptureSettled
     this.setContext(deps.context)
     this.setActiveWindow(deps.activeWindow)
     this.removeRevoke = deps.authority.onRevoke(() => this.dispose())
+  }
+  private ownerScope(): CaptureResourceOwner {
+    return {
+      pluginId: this.deps.authority.snapshot.manifest.id,
+      featureId: this.deps.authority.featureId,
+      runtimeGeneration: this.runtimeGeneration,
+      invocationId: this.invocationId,
+    }
+  }
+  setRedirectDepth(depth: number): void {
+    this.redirectDepth = Number.isSafeInteger(depth) && depth >= 0 ? depth : 0
   }
   setActiveWindow(window?: (WindowContextInfo & { readonly currentFolder?: string | null; readonly currentBrowserUrl?: string | null }) | null): void {
     if (!window) {
@@ -154,6 +227,8 @@ export class WebHostCapabilities {
     this.currentBrowserUrlValue = typeof window.currentBrowserUrl === 'string' && window.currentBrowserUrl.trim() ? window.currentBrowserUrl : null
   }
   setContext(input?: InvocationTextContext): void {
+    this.contextEpoch += 1
+    this.activeSaveController?.abort()
     this.context = null; this.contextDelivered = false; this.contextExpired = false; clearTimeout(this.contextTimer)
     const feature = this.deps.authority.snapshot.manifest.features.find(f => f.id === this.deps.authority.featureId)!
     if (input) {
@@ -167,7 +242,10 @@ export class WebHostCapabilities {
     }
   }
   dispose(): void {
+    this.followUpGrantSlot?.revoke()
+    this.activeSaveController?.abort()
     this.controller.abort(); this.context = null; clearTimeout(this.contextTimer); this.rates.clear(); this.removeRevoke()
+    void this.captureResources.releaseForInvocation(this.invocationId).catch(() => {})
   }
   private armContextExpiry(ttl: number): void {
     clearTimeout(this.contextTimer)
@@ -306,6 +384,269 @@ export class WebHostCapabilities {
           this.check(signal, 'system.screen.capture')
           validateCapabilityResult(request.method, result); return result
         }
+        case 'system.captureRegion': {
+          this.check(signal, 'system.screen.capture')
+          const manifest = this.deps.authority.snapshot.manifest
+          // 纯 Web 运行时无受控本地文件读取路径，严禁开放任意本地文件读取，因此仅对 Manifest v3 Node Runtime 开放。
+          if (manifest.manifestVersion !== 3 || manifest.runtime.kind !== 'node') return fail('NOT_AVAILABLE')
+          if (!this.deps.effects.captureRegion) return fail('NOT_AVAILABLE')
+          // MCP、定时任务及重定向链路（无真实用户主动操作来源）一律禁止触发交互截图。
+          if (this.disallowRegionCapture || this.redirectDepth >= 1) return fail('USER_CANCELLED')
+          if (this.executionBudget?.isInteractiveCaptureActive) return fail('LIMIT_EXCEEDED')
+          if (this.executionBudget?.checkExpired()) return fail('TIMEOUT')
+          const initialPlannedBudgetMs = this.executionBudget ? this.executionBudget.getPlannedInteractionBudgetMs() : undefined
+          if (this.executionBudget && initialPlannedBudgetMs === null) return fail('TIMEOUT')
+          // 区域截图仅消费原始前台手势/主动激活，绝不消费或链式复用 CaptureFollowUpGrant；
+          // 必须在权限、来源、手势全部校验通过后再执行跨命令共享防抖/限流占位，防止未授权请求耗尽合法配额。
+          if (!this.deps.effects.hasForegroundGesture()) return fail('USER_CANCELLED')
+          const now = this.now()
+          const rateTicket = this.regionCaptureRateLimiter.tryAcquire({
+            pluginId: manifest.id,
+            featureId: this.deps.authority.featureId,
+          }, now)
+          if (!rateTicket.ok) return fail('LIMIT_EXCEEDED')
+
+          // 独立维护不可逆终态：取消/超时/撤权后即使底层迟到返回 captured，也绝不签发授权并回收临时 PNG。
+          const captureCtx: {
+            state: 'preparing' | 'interactive' | 'confirmed' | 'cancelled' | 'aborted'
+            lease: InteractiveCaptureLease | null
+            confirmedInfo: ConfirmedSelectionBudget | null
+          } = {
+            state: 'preparing',
+            lease: null,
+            confirmedInfo: null,
+          }
+
+          const isStillValid = () => (
+            !signal.aborted
+            && !this.controller.signal.aborted
+            && this.deps.authority.isCurrent('system.screen.capture')
+            && this.deps.isRuntimeCurrent()
+            && !(this.executionBudget?.checkExpired() ?? false)
+          )
+
+          const releaseOrphanRaw = async (raw: Extract<NativeRegionCaptureEffectResult, { status: 'captured' }>) => {
+            const scope = this.ownerScope()
+            try {
+              this.captureResources.register({
+                ...scope,
+                captureId: raw.captureId,
+                filePath: raw.filePath,
+                release: raw.release,
+              })
+              await this.captureResources.releaseOwned(raw.captureId, scope)
+            } catch {
+              await raw.release().catch(() => {})
+            }
+          }
+
+          const handleInteractionStarted = () => {
+            if (captureCtx.state !== 'preparing') return
+            if (!isStillValid()) {
+              captureCtx.state = 'aborted'
+              this.followUpGrantSlot?.revoke()
+              return
+            }
+            if (this.executionBudget) {
+              captureCtx.lease = this.executionBudget.beginInteractiveCapture()
+              if (!captureCtx.lease) {
+                captureCtx.state = 'aborted'
+                this.followUpGrantSlot?.revoke()
+                return
+              }
+            }
+            captureCtx.state = 'interactive'
+          }
+
+          const handleSelectionConfirmed = () => {
+            if (captureCtx.state === 'cancelled' || captureCtx.state === 'aborted' || captureCtx.state === 'confirmed') return
+            if (!isStillValid()) {
+              captureCtx.state = 'aborted'
+              captureCtx.lease?.cancelOrFail()
+              this.followUpGrantSlot?.revoke()
+              return
+            }
+            if (this.executionBudget) {
+              if (!captureCtx.lease) {
+                // 兼容未单独触发 onInteractionStarted 的内部 mock：仅在当前仍未超时时开启交互租约
+                captureCtx.lease = this.executionBudget.beginInteractiveCapture()
+                if (!captureCtx.lease) {
+                  captureCtx.state = 'aborted'
+                  this.followUpGrantSlot?.revoke()
+                  return
+                }
+              }
+              const info = captureCtx.lease.confirmSelection()
+              if (!info) {
+                captureCtx.state = 'aborted'
+                this.followUpGrantSlot?.revoke()
+                return
+              }
+              captureCtx.confirmedInfo = info
+              captureCtx.state = 'confirmed'
+              this.onInteractiveCaptureSettled?.({ remainingComputeMs: info.remainingComputeMs, confirmed: true })
+            } else {
+              captureCtx.state = 'confirmed'
+            }
+          }
+
+          const handleCancelled = () => {
+            if (captureCtx.state === 'cancelled' || captureCtx.state === 'aborted') return
+            captureCtx.state = 'cancelled'
+            this.followUpGrantSlot?.revoke()
+            if (captureCtx.lease) {
+              const info = captureCtx.lease.cancelOrFail()
+              this.onInteractiveCaptureSettled?.({ remainingComputeMs: info.remainingComputeMs, confirmed: false })
+            }
+          }
+
+          try {
+            // 交互前准备与跨进程 IPC 延期协商期间不无条件暂停普通计算计时；
+            // 若依赖管道延期且协商失败/拒绝，绝不吞错继续长交互。
+            if (this.executionBudget && this.onInteractiveCaptureStart) {
+              const plannedBeforeDefer = this.executionBudget.getPlannedInteractionBudgetMs()
+              if (plannedBeforeDefer === null) return fail('TIMEOUT')
+              const requestedAt = this.now()
+              const remainingHardWallMs = this.executionBudget.getRemainingHardWallMs()
+              const grantedRemainingMs = await abortable(
+                Promise.resolve(this.onInteractiveCaptureStart({
+                  interactionBudgetMs: plannedBeforeDefer,
+                  remainingHardWallMs,
+                })),
+                signal,
+              )
+              if (typeof grantedRemainingMs === 'number' && Number.isFinite(grantedRemainingMs)) {
+                this.executionBudget.clampHardWallRemainingMs(grantedRemainingMs, requestedAt)
+              }
+            }
+            if (this.executionBudget?.checkExpired()) return fail('TIMEOUT')
+            this.check(signal, 'system.screen.capture')
+
+            const effectivePlannedBudgetMs = this.executionBudget
+              ? this.executionBudget.getPlannedInteractionBudgetMs()
+              : undefined
+            if (this.executionBudget && effectivePlannedBudgetMs === null) return fail('TIMEOUT')
+
+            const capturePromise = this.deps.effects.captureRegion({
+              hidePluginWindow: request.payload.hidePluginWindow ?? true,
+              interactionBudgetMs: effectivePlannedBudgetMs ?? undefined,
+              onInteractionStarted: handleInteractionStarted,
+              onSelectionConfirmed: handleSelectionConfirmed,
+              onCancelled: handleCancelled,
+            }, signal)
+
+            // 由交付结果决定清理责任。取消抢先时，即使底层 Promise 已兑现，
+            // 也会走同一个回收分支，无需等待尚未完成的原生截图。
+            let raw: NativeRegionCaptureEffectResult
+            try {
+              raw = await abortable(capturePromise, signal)
+            } catch (error) {
+              if (signal.aborted) {
+                void capturePromise.then(result => {
+                  if (result.status === 'captured') return releaseOrphanRaw(result)
+                }, () => {})
+              }
+              throw error
+            }
+
+            // 任何终态冲突、取消、超时、撤权或运行态失效均必须释放临时文件并拒绝签发后续授权
+            if (captureCtx.state === 'cancelled') {
+              if (raw.status === 'captured') {
+                this.followUpGrantSlot?.revoke()
+                await releaseOrphanRaw(raw)
+                return fail('INTERNAL_ERROR')
+              }
+              if (this.executionBudget?.isTimedOut) return fail('TIMEOUT')
+              const cancelledResult = { status: 'cancelled' as const }
+              validateCapabilityResult(request.method, cancelledResult)
+              return cancelledResult
+            }
+            if (captureCtx.state === 'aborted' || !isStillValid()) {
+              if (raw.status === 'captured') {
+                this.followUpGrantSlot?.revoke()
+                await releaseOrphanRaw(raw)
+              }
+              if (captureCtx.lease) {
+                const info = captureCtx.lease.cancelOrFail()
+                this.onInteractiveCaptureSettled?.({ remainingComputeMs: info.remainingComputeMs, confirmed: false })
+              }
+              if (this.executionBudget?.isTimedOut) return fail('TIMEOUT')
+              this.check(signal, 'system.screen.capture')
+              return fail('CANCELLED')
+            }
+            if (raw.status === 'cancelled') {
+              handleCancelled()
+              if (this.executionBudget?.isTimedOut) return fail('TIMEOUT')
+              const cancelledResult = { status: 'cancelled' as const }
+              validateCapabilityResult(request.method, cancelledResult)
+              return cancelledResult
+            }
+
+            // 生产 Node 截图禁止依赖缺失确认帧时凭空补发 25s 续命：必须存在可信选区确认
+            if ((this.executionBudget || this.allowCaptureFollowUp) && captureCtx.state !== 'confirmed') {
+              this.followUpGrantSlot?.revoke()
+              await releaseOrphanRaw(raw)
+              return fail('INTERNAL_ERROR')
+            }
+            if (this.executionBudget && !captureCtx.confirmedInfo) {
+              this.followUpGrantSlot?.revoke()
+              await releaseOrphanRaw(raw)
+              return fail('TIMEOUT')
+            }
+
+            const sanitizedResult = {
+              status: 'captured' as const,
+              captureId: raw.captureId,
+              filePath: raw.filePath,
+              width: raw.width,
+              height: raw.height,
+            }
+            try {
+              validateCapabilityResult(request.method, sanitizedResult)
+            } catch (validationError) {
+              await releaseOrphanRaw(raw)
+              throw validationError
+            }
+            const scope = this.ownerScope()
+            this.captureResources.register({
+              ...scope,
+              captureId: raw.captureId,
+              filePath: raw.filePath,
+              release: raw.release,
+            })
+            if (this.allowCaptureFollowUp && this.followUpGrantSlot) {
+              const expiresAt = captureCtx.confirmedInfo
+                ? captureCtx.confirmedInfo.postCaptureDeadline
+                : (this.now() + 25_000)
+              if (this.now() >= expiresAt) {
+                await this.captureResources.releaseOwned(raw.captureId, scope)
+                return fail('TIMEOUT')
+              }
+              this.followUpGrantSlot.issue({ ...scope, captureId: raw.captureId }, expiresAt, this.now)
+            }
+            return sanitizedResult
+          } catch (error) {
+            if (captureCtx.state !== 'cancelled') {
+              captureCtx.state = 'aborted'
+              this.followUpGrantSlot?.revoke()
+              if (captureCtx.lease) {
+                const info = captureCtx.lease.cancelOrFail()
+                this.onInteractiveCaptureSettled?.({ remainingComputeMs: info.remainingComputeMs, confirmed: false })
+              }
+            }
+            if (this.executionBudget?.isTimedOut) return fail('TIMEOUT')
+            throw error
+          } finally {
+            rateTicket.releaseInFlight()
+          }
+        }
+        case 'system.releaseCapture': {
+          this.check(signal, 'system.screen.capture')
+          const outcome = await this.captureResources.releaseOwned(request.payload.captureId, this.ownerScope())
+          if (outcome === 'forbidden') return fail('PERMISSION_DENIED')
+          if (outcome === 'failed') return fail('INTERNAL_ERROR')
+          return null
+        }
         case 'clipboard.readText': {
           this.check(signal, 'clipboard.current.read')
           if (!this.deps.effects.hasForegroundGesture()) return fail('USER_CANCELLED')
@@ -387,6 +728,70 @@ export class WebHostCapabilities {
           this.check(signal, 'system.file.select')
           validateCapabilityResult(request.method, selected)
           return selected
+        }
+        case 'files.saveText': {
+          this.check(signal, 'system.file.save')
+          if (!this.deps.effects.saveText) return fail('NOT_AVAILABLE')
+          if (this.saveTextBusy) return fail('LIMIT_EXCEEDED')
+          if (!this.deps.effects.hasForegroundGesture()) return fail('USER_CANCELLED')
+          this.rate('saveText', 20)
+          const suggestedName = request.payload.suggestedName ?? 'ocr-result.txt'
+          validateSuggestedTextFilename(suggestedName)
+          if (Buffer.byteLength(request.payload.text, 'utf8') > SAVE_TEXT_MAX_BYTES) return fail('LIMIT_EXCEEDED')
+          const requestContextEpoch = this.contextEpoch
+          const saveController = new AbortController()
+          const forwardAbort = () => saveController.abort()
+          if (signal.aborted || this.controller.signal.aborted) {
+            saveController.abort()
+          } else {
+            signal.addEventListener('abort', forwardAbort, { once: true })
+            this.controller.signal.addEventListener('abort', forwardAbort, { once: true })
+          }
+          const mayCommit = () => !signal.aborted
+            && !this.controller.signal.aborted
+            && !saveController.signal.aborted
+            && this.contextEpoch === requestContextEpoch
+            && this.deps.isRuntimeCurrent()
+            && this.deps.authority.isCurrent('system.file.save')
+          this.saveTextBusy = true
+          this.activeSaveController = saveController
+          let saveSlotReleased = false
+          const releaseSaveSlot = () => {
+            if (saveSlotReleased) return
+            saveSlotReleased = true
+            try {
+              signal.removeEventListener('abort', forwardAbort)
+              this.controller.signal.removeEventListener('abort', forwardAbort)
+            } catch {
+              // 卸载监听器兜底，确保不阻断保存槽位释放
+            }
+            if (this.activeSaveController === saveController) {
+              this.activeSaveController = null
+              this.saveTextBusy = false
+            }
+          }
+          let saveWork: Promise<SaveTextResult>
+          try {
+            saveWork = Promise.resolve(this.deps.effects.saveText({ text: request.payload.text, suggestedName }, mayCommit, saveController.signal))
+          } catch (error) {
+            releaseSaveSlot()
+            throw error
+          }
+          // 显式同时观察 fulfilled/rejected 分支以清理保存槽位，避免 saveWork.finally() 派生出未处理的拒绝 Promise；
+          // 外层提前中止时仍保持 saveTextBusy，直到当前底层保存任务真正结算才释放。
+          const onSaveWorkSettled = () => {
+            try {
+              releaseSaveSlot()
+            } catch {
+              // 兜底保护，防止清理异常转化为未处理拒绝
+            }
+          }
+          void saveWork.then(onSaveWorkSettled, onSaveWorkSettled)
+          const saved = await abortable(saveWork, saveController.signal)
+          if (this.contextEpoch !== requestContextEpoch) return fail('CANCELLED')
+          this.check(signal, 'system.file.save')
+          validateCapabilityResult(request.method, saved)
+          return saved as unknown as JsonValue
         }
         case 'files.openPath': {
           this.check(signal, 'system.path.open')
@@ -514,6 +919,25 @@ export class WebHostCapabilities {
           validateCapabilityResult(request.method, result)
           return result
         }
+        case 'host.capabilities': {
+          this.check(signal)
+          const manifest = this.deps.authority.snapshot.manifest
+          const feature = manifest.features.find(item => item.id === this.deps.authority.featureId)
+          if (!feature) return fail('STALE_RUNTIME')
+          const required = [...(feature.requiredCapabilities ?? [])]
+          const optional = [...((feature as { optionalCapabilities?: readonly string[] }).optionalCapabilities ?? [])]
+          const declared = [...new Set([...required, ...optional])]
+          const granted = declared.filter(cap => this.deps.authority.isCurrent(cap as WebCapability))
+          const supportedMethods = [
+            'manifest.optionalCapabilities',
+            'host.capabilities',
+            'host.redirect.userGesture',
+            ...(this.deps.effects.saveText ? ['files.saveText'] : []),
+          ]
+          const result: HostCapabilitiesInfo = { required, optional, granted, supportedMethods }
+          validateCapabilityResult(request.method, result)
+          return result as unknown as JsonValue
+        }
         case 'host.hideWindow': {
           this.check(signal, 'plugin.window.manage')
           if (!this.deps.effects.hideCurrentWindow) return fail('NOT_AVAILABLE')
@@ -530,14 +954,106 @@ export class WebHostCapabilities {
         }
         case 'host.redirect': {
           this.check(signal, 'plugin.navigation')
-          if (!this.deps.effects.redirectFeature) return fail('NOT_AVAILABLE')
-          if (this.redirectDepth >= 1) {
-            throw Object.assign(new Error('Redirect depth exceeded'), { code: 'REDIRECT_DEPTH_EXCEEDED' })
+          if (this.executionBudget?.checkExpired()) {
+            this.followUpGrantSlot?.revoke()
+            return fail('TIMEOUT')
           }
-          if (!this.deps.effects.hasForegroundGesture()) return fail('USER_CANCELLED')
-          this.rate('redirect', 20)
-          await abortable(this.deps.effects.redirectFeature({ ...request.payload, depth: this.redirectDepth }), signal)
-          this.check(signal, 'plugin.navigation'); return null
+          if (!this.deps.effects.redirectFeature) {
+            // 缺少宿主分发服务不属于经可信校验的业务前置拒绝，撤销后续授权并返回不可回退错误，防止误触发自动复制
+            this.followUpGrantSlot?.revoke()
+            return fail('INTERNAL_ERROR')
+          }
+          let redirectGrant: RedirectGrantAttempt | null = null
+          let effectiveDepth = this.redirectDepth
+          if (this.deps.effects.consumeRedirectGesture) {
+            // 窗口运行时由宿主主进程可信输入钩子核验当前窗口/上下文代次的新手势：
+            // 1. 同一手势最多允许触发一次独立跳转（杜绝同手势连跳）；
+            // 2. 前序自动重定向深度 >= 1 且未获真实新手势时保持 REDIRECT_DEPTH_EXCEEDED；
+            // 3. 仅在获可信新手势时对本次调用采用 effectiveDepth = 0，绝不修改 this.redirectDepth。
+            const gestureOutcome = this.deps.effects.consumeRedirectGesture()
+            if (gestureOutcome.granted && gestureOutcome.freshUserGesture) {
+              effectiveDepth = 0
+            } else if (gestureOutcome.alreadyUsedForRedirect || this.redirectDepth >= 1) {
+              throw Object.assign(new Error('Redirect depth exceeded'), { code: 'REDIRECT_DEPTH_EXCEEDED' })
+            } else {
+              return fail('USER_CANCELLED')
+            }
+          } else {
+            if (this.redirectDepth >= 1) {
+              throw Object.assign(new Error('Redirect depth exceeded'), { code: 'REDIRECT_DEPTH_EXCEEDED' })
+            }
+            if (!this.deps.effects.hasForegroundGesture()) {
+              redirectGrant = this.followUpGrantSlot?.tryBeginRedirect(this.ownerScope()) ?? null
+              if (!redirectGrant) return fail('USER_CANCELLED')
+            }
+          }
+          try {
+            this.rate('redirect', 20)
+            await abortable(this.deps.effects.redirectFeature({ ...request.payload, depth: effectiveDepth }), signal)
+            this.check(signal, 'plugin.navigation')
+            redirectGrant?.commitSuccess()
+            return null
+          } catch (error) {
+            const explicitPreDispatch = isPreDispatchRedirectRejection(error)
+            const timedOut = Boolean(this.executionBudget?.isTimedOut || this.executionBudget?.checkExpired())
+            const cancelled = signal.aborted || this.controller.signal.aborted
+            const authorityValid = this.deps.isRuntimeCurrent() && this.deps.authority.isCurrent('plugin.navigation')
+            const canGrantFallback = !timedOut && !cancelled && authorityValid && explicitPreDispatch
+
+            if (redirectGrant) {
+              // 仅在未超时、未取消、权限与运行态仍有效且具备宿主私有前置拒绝标记时才回退至 FallbackClipboardOnly；
+              // 分发后异常（含 SDK BridgeWireError）、限流、超时、取消、撤权一律撤销授权，严禁双重副作用。
+              if (canGrantFallback) {
+                redirectGrant.commitExplicitPreDispatchRejection()
+              } else {
+                redirectGrant.commitUncertainOrFailure()
+              }
+            }
+
+            // 最高优先级控制状态裁决：超时 / 取消 / 撤权，统一覆盖普通 Error 与 BridgeWireError
+            if (timedOut) return fail('TIMEOUT')
+            if (cancelled) return fail('CANCELLED')
+            if (!authorityValid) return fail('PERMISSION_DENIED')
+
+            const code = error && typeof error === 'object' && 'code' in error && typeof error.code === 'string' ? error.code : undefined
+
+            // 仅凭宿主不可伪造私有前置拒绝标记才允许映射可回退业务错误码；绝不透传私有标记给插件
+            if (explicitPreDispatch) {
+              if (code === 'REDIRECT_DEPTH_EXCEEDED') {
+                throw Object.assign(new Error('Redirect depth exceeded'), { code: 'REDIRECT_DEPTH_EXCEEDED' })
+              }
+              if (code === 'CONTEXT_NOT_ACCEPTED') {
+                throw Object.assign(new Error('Target feature does not accept this redirect context'), { code: 'CONTEXT_NOT_ACCEPTED' })
+              }
+              if (code === 'PERMISSION_DENIED') return fail('PERMISSION_DENIED')
+              if (code === 'LIMIT_EXCEEDED') return fail('LIMIT_EXCEEDED')
+              if (code === 'INVALID_REQUEST') return fail('INVALID_REQUEST')
+              if (
+                code === 'PLUGIN_DISABLED'
+                || code === 'NOT_INSTALLED'
+                || code === 'FEATURE_NOT_FOUND'
+                || code === 'FEATURE_UNAVAILABLE'
+                || code === 'ACTION_NOT_DECLARED'
+                || code === 'UNSUPPORTED_FEATURE_KIND'
+                || code === 'NOT_AVAILABLE'
+                || code === 'STALE_REQUEST'
+              ) {
+                return fail('NOT_AVAILABLE')
+              }
+              return fail('NOT_AVAILABLE')
+            }
+
+            // 未获前置拒绝标记（分发后抛出普通 Error 或 SDK BridgeWireError 同名码、限流等）：
+            // 统一按不确定失败处理，严禁对外透传 NOT_AVAILABLE / LIMIT_EXCEEDED / CONTEXT_NOT_ACCEPTED 触发误复制请求
+            if (code === 'CANCELLED') return fail('CANCELLED')
+            if (code === 'USER_CANCELLED') return fail('USER_CANCELLED')
+            if (code === 'TIMEOUT') return fail('TIMEOUT')
+            if (code === 'PERMISSION_DENIED') return fail('PERMISSION_DENIED')
+            if (code === 'REDIRECT_DEPTH_EXCEEDED') {
+              throw Object.assign(new Error('Redirect depth exceeded'), { code: 'REDIRECT_DEPTH_EXCEEDED' })
+            }
+            return fail('INTERNAL_ERROR')
+          }
         }
         case 'context.current': {
           if (this.contextExpired || this.context && this.now() >= this.contextCreatedAt + (this.contextDelivered ? 600000 : 30000)) {
@@ -675,8 +1191,14 @@ export class WebHostCapabilities {
           return null
         case 'clipboard.write':
           this.check(signal, 'clipboard.write')
-          // 已在 Manager 授予 clipboard.write 权限时，与 clipboard.writeImage / clipboard.writeFiles 对齐：校验前台手势直接静默写入，不再反复弹确认框与限流
-          if (!this.deps.effects.hasForegroundGesture()) return fail('USER_CANCELLED')
+          if (this.executionBudget?.checkExpired()) {
+            this.followUpGrantSlot?.revoke()
+            return fail('TIMEOUT')
+          }
+          // 已在 Manager 授予 clipboard.write 权限时，校验原始前台手势或限定用途的 CaptureFollowUpGrant 一次消费
+          if (!this.deps.effects.hasForegroundGesture() && !(this.followUpGrantSlot?.tryConsumeClipboard(this.ownerScope()) ?? false)) {
+            return fail('USER_CANCELLED')
+          }
           await abortable(Promise.resolve(this.deps.effects.clipboardWrite(request.payload.text)), signal)
           this.check(signal, 'clipboard.write')
           return null
@@ -686,10 +1208,12 @@ export class WebHostCapabilities {
       if (error instanceof BridgeWireError) throw error
       this.check(signal)
       const code = error && typeof error === 'object' && 'code' in error ? error.code : undefined
+      const message = error instanceof Error ? error.message : ''
       if (code === 'REDIRECT_DEPTH_EXCEEDED' || code === 'CONTEXT_NOT_ACCEPTED') throw error
       if (code === 'CONFIGURATION_NOT_DECLARED' || code === 'CONFIGURATION_KEY_NOT_FOUND' || code === 'CONFIG_INCOMPATIBLE') return fail(code)
-      if (code === 'SCREEN_CAPTURE_UNAVAILABLE' || code === 'NOT_AVAILABLE' || code === 'FEATURE_UNAVAILABLE' || code === 'UNSUPPORTED_FEATURE_KIND') return fail('NOT_AVAILABLE')
-      if (code === 'LIMIT_EXCEEDED' || code === 'STORAGE_LIMIT') return fail('LIMIT_EXCEEDED')
+      if (code === 'TIMEOUT' || message === 'CAPTURE_TIMEOUT') return fail('TIMEOUT')
+      if (code === 'SCREEN_CAPTURE_UNAVAILABLE' || code === 'NOT_AVAILABLE' || code === 'FEATURE_UNAVAILABLE' || code === 'UNSUPPORTED_FEATURE_KIND' || message === 'CAPTURE_FAILED' || message === 'INVALID_CAPTURE' || message === 'INVALID_CAPTURE_SIZE') return fail('NOT_AVAILABLE')
+      if (code === 'LIMIT_EXCEEDED' || code === 'STORAGE_LIMIT' || message === 'CAPTURE_BUSY' || message === 'CAPTURE_TOO_LARGE') return fail('LIMIT_EXCEEDED')
       if (code === 'INVALID_INPUT' || code === 'UNSUPPORTED_COMBINATION' || code === 'INVALID_REQUEST') return fail('INVALID_REQUEST')
       return fail('INTERNAL_ERROR')
     }

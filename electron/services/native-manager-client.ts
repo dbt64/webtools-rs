@@ -121,6 +121,8 @@ export class NativeManagerClient {
   private activeWindowContextSupported = false
   private inputSimV1Supported = false
   private screenPixelV1Supported = false
+  private interactiveInvokeDeferSupported = false
+  private interactiveInvokeDeferV2Supported = false
   private closed = false
   private readonly pipeName: string
   private developmentAuthenticationToken: string | null
@@ -145,6 +147,53 @@ export class NativeManagerClient {
   get supportsActiveWindowContext(): boolean { return this.isConnected && this.activeWindowContextSupported }
   get supportsInputSimV1(): boolean { return this.isConnected && this.inputSimV1Supported }
   get supportsScreenPixelV1(): boolean { return this.isConnected && this.screenPixelV1Supported }
+  get supportsInteractiveInvokeDefer(): boolean { return this.isConnected && (this.interactiveInvokeDeferV2Supported || this.interactiveInvokeDeferSupported) }
+  get supportsInteractiveInvokeDeferV2(): boolean { return this.isConnected && this.interactiveInvokeDeferV2Supported }
+  async deferInteractiveFeatureInvoke(
+    requestId: string,
+    remainingBudgetMs: number,
+  ): Promise<
+    | { readonly ok: true; readonly grantedRemainingMs: number; readonly protocol: 'v2' | 'v1' }
+    | { readonly ok: false; readonly reason: string }
+  > {
+    if (!this.isConnected) return { ok: false, reason: 'DISCONNECTED' }
+    if (this.interactiveInvokeDeferV2Supported) {
+      const bounded = Math.max(1, Math.min(210_000, Math.floor(remainingBudgetMs)))
+      try {
+        const response = await this.request<{ deferred?: boolean; grantedRemainingMs?: unknown }>(
+          'feature-invoke-defer-v2',
+          { requestId, remainingBudgetMs: bounded },
+          5000,
+        )
+        const granted = response?.grantedRemainingMs
+        if (response?.deferred === true && typeof granted === 'number' && Number.isFinite(granted) && granted > 0) {
+          return { ok: true, grantedRemainingMs: Math.min(bounded, Math.floor(granted)), protocol: 'v2' }
+        }
+        return { ok: false, reason: 'DEFER_REJECTED' }
+      } catch (error) {
+        const code = error instanceof NativeManagerRequestError ? error.code : (error instanceof Error && /timed out/i.test(error.message) ? 'TIMEOUT' : 'TRANSPORT_ERROR')
+        return { ok: false, reason: code }
+      }
+    }
+    if (this.interactiveInvokeDeferSupported) {
+      const bounded = Math.max(1, Math.min(180_000, Math.floor(remainingBudgetMs)))
+      try {
+        const response = await this.request<{ deferred?: boolean }>(
+          'feature-invoke-defer-v1',
+          { requestId, extendMs: bounded },
+          5000,
+        )
+        if (response?.deferred === true) {
+          return { ok: true, grantedRemainingMs: bounded, protocol: 'v1' }
+        }
+        return { ok: false, reason: 'DEFER_REJECTED' }
+      } catch (error) {
+        const code = error instanceof NativeManagerRequestError ? error.code : (error instanceof Error && /timed out/i.test(error.message) ? 'TIMEOUT' : 'TRANSPORT_ERROR')
+        return { ok: false, reason: code }
+      }
+    }
+    return { ok: false, reason: 'CAPABILITY_NOT_SUPPORTED' }
+  }
   async clearAcceptedQuickResultForSource(pluginId: string): Promise<void> {
     if (!this.supportsQuickResult) return
     // Idempotent capability reply exposes correlation metadata only. This does
@@ -223,9 +272,11 @@ export class NativeManagerClient {
       this.activeWindowContextSupported = false
       this.inputSimV1Supported = false
       this.screenPixelV1Supported = false
+      this.interactiveInvokeDeferSupported = false
+      this.interactiveInvokeDeferV2Supported = false
       try {
         const extension = await this.request<{ capabilities?: unknown }>('plugin-host-capabilities-negotiate-v1', {
-          capabilities: ['plugin-paste-v1', 'plugin-clipboard-files-v1', 'plugin-clipboard-history-v1', 'active-window-context-v1', 'plugin-input-sim-v1', 'plugin-screen-pixel-v1'],
+          capabilities: ['plugin-paste-v1', 'plugin-clipboard-files-v1', 'plugin-clipboard-history-v1', 'active-window-context-v1', 'plugin-input-sim-v1', 'plugin-screen-pixel-v1', 'feature-invoke-interactive-defer-v1', 'feature-invoke-interactive-defer-v2'],
         }, 3000)
         const list = Array.isArray(extension?.capabilities) ? extension.capabilities : []
         this.pasteV1Supported = list.includes('plugin-paste-v1')
@@ -234,6 +285,8 @@ export class NativeManagerClient {
         this.activeWindowContextSupported = list.includes('active-window-context-v1')
         this.inputSimV1Supported = list.includes('plugin-input-sim-v1')
         this.screenPixelV1Supported = list.includes('plugin-screen-pixel-v1')
+        this.interactiveInvokeDeferSupported = list.includes('feature-invoke-interactive-defer-v1')
+        this.interactiveInvokeDeferV2Supported = list.includes('feature-invoke-interactive-defer-v2')
       } catch (error) {
         if (!(error instanceof NativeManagerRequestError) || !['UNKNOWN_MESSAGE', 'CAPABILITY_REQUIRED'].includes(error.code)) throw error
       }

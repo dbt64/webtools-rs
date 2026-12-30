@@ -54,6 +54,25 @@ test('warm focus recovery runs at native acknowledgement before show, never on f
   })
 })
 
+test('superseded activation never restores, reveals or focuses a window on delayed handoff', async () => {
+  for (const swapped of [true, false]) {
+    const calls = []
+    const window = {
+      isDestroyed: () => false, isMinimized: () => true, isFocusable: () => true,
+      setOpacity(value) { calls.push(value) }, restore() { assert.fail('unexpected restore') },
+      showInactive() { assert.fail('unexpected reveal') }, show() { assert.fail('unexpected show') },
+      focus() { assert.fail('unexpected focus') },
+    }
+    let active = true
+    await withWindowRequest({ requestId: 'late', entry: 'panel', pluginId: 'demo', startup: 'cold' }, async () => {
+      await presentWindow(window, async () => { active = false; return swapped },
+        () => assert.fail('unexpected content focus'), () => active)
+      await presentWindow(window, async () => assert.fail('unexpected duplicate handoff'))
+    })
+    assert.deepEqual(calls, [1])
+  }
+})
+
 test('traceWindowStartup writes nothing when WEBTOOLS_STARTUP_TRACE_DIR is unset or relative', async t => {
   const probeDir = await mkdtemp(join(tmpdir(), 'webtools-trace-unset-'))
   t.after(() => rm(probeDir, { recursive: true, force: true }))

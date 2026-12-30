@@ -3,6 +3,7 @@
 mod app;
 mod app_state;
 mod native_input;
+mod region_capture;
 mod panel_controller;
 
 mod clipboard;
@@ -658,6 +659,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 
 fn run_main() -> Result<(), Box<dyn std::error::Error>> {
+    if std::env::args().nth(1).as_deref() == Some("--capture-region") {
+        return region_capture::run().map_err(Into::into);
+    }
     if std::env::args().nth(1).as_deref() == Some("--clipboard-files-helper") {
         use std::io::{Read, Write};
         let mut input = String::new(); std::io::stdin().read_to_string(&mut input)?;

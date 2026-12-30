@@ -700,7 +700,12 @@ impl NativeApp {
                 } else {
                     let command = HostCommand::invoke(plugin, feature, Some(selection));
                     if command_feature {
-                        self.command(command);
+                        if self.command_with_dedicated_session(command) {
+                            self.hide();
+                        } else if let Some(panel) = self.panel.borrow().as_ref() {
+                            panel.ui.set_status_is_error(true);
+                            panel.ui.set_status_text("管理端未就绪，请稍后重试。".into());
+                        }
                     } else {
                         self.open_manager_target(command);
                     }
@@ -709,7 +714,12 @@ impl NativeApp {
                 let command_feature = self.is_command_feature(&plugin, &feature);
                 let command = HostCommand::invoke(plugin, feature, None);
                 if command_feature {
-                    self.command(command);
+                    if self.command_with_dedicated_session(command) {
+                        self.hide();
+                    } else if let Some(panel) = self.panel.borrow().as_ref() {
+                        panel.ui.set_status_is_error(true);
+                        panel.ui.set_status_text("管理端未就绪，请稍后重试。".into());
+                    }
                 } else {
                     self.open_manager_target(command);
                 }
