@@ -124,6 +124,7 @@ export class NativeManagerClient {
   private interactiveInvokeDeferSupported = false
   private interactiveInvokeDeferV2Supported = false
   private closed = false
+  private prepareManagerWindow = false
   private readonly pipeName: string
   private developmentAuthenticationToken: string | null
 
@@ -133,6 +134,7 @@ export class NativeManagerClient {
   }
 
   get isConnected(): boolean { return this.connected && !this.closed }
+  get shouldPrepareManagerWindow(): boolean { return this.supportsHostLifecycle && this.prepareManagerWindow }
   get supportsFeatureProjectionV2(): boolean { return this.isConnected && this.featureProjectionV2Supported }
   get supportsHostLifecycle(): boolean { return this.isConnected && this.hostLifecycleSupported }
   get supportsLauncherFeatures(): boolean { return this.isConnected && this.launcherFeaturesSupported }
@@ -220,12 +222,13 @@ export class NativeManagerClient {
       socket.on('data', (chunk) => this.handleData(chunk))
       socket.on('error', (error) => this.handleDisconnect(error))
       socket.on('close', () => this.handleDisconnect())
-      const hello = await this.request<{ state?: unknown; supportedFeatures?: unknown }>('hello', {
+      const hello = await this.request<{ state?: unknown; supportedFeatures?: unknown; initialSurface?: unknown }>('hello', {
         processId: process.pid,
         managerVersion: process.env.npm_package_version ?? 'unknown',
         capabilities: [NativeManagerClient.featureProjectionV2Capability, NativeManagerClient.hostLifecycleCapability, NativeManagerClient.launcherFeaturesCapability, NativeManagerClient.superPanelCapability, NativeManagerClient.superPanelSettingsCapability],
         ...(this.developmentAuthenticationToken ? { developmentAuthenticationToken: this.developmentAuthenticationToken } : {}),
       }, timeoutMs)
+      this.prepareManagerWindow = hello?.initialSurface === 'manager'
       const advertised = hello?.supportedFeatures
       const validCapabilities = Array.isArray(advertised)
         && advertised.every((item): item is typeof supportedManagerCapabilities[number] =>

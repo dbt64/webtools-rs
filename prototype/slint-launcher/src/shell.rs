@@ -25,31 +25,57 @@ pub fn open_search_template(template: &str, text: &str) -> bool {
     open_url(&template.replace("%s", &encode(text)))
 }
 
-/// Opens the URL in the user's default browser.
-pub fn open_url(url: &str) -> bool {
-    use std::os::windows::ffi::OsStrExt;
-    use windows_sys::Win32::UI::Shell::ShellExecuteW;
+/// Shell extensions may require STA. The worker has no message loop after
+/// returning, so finish the Shell handoff before releasing its COM apartment.
+pub(crate) struct ShellApartment;
+
+impl ShellApartment {
+    pub(crate) fn enter() -> Option<Self> {
+        use windows_sys::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
+        let hr = unsafe { CoInitializeEx(std::ptr::null(), COINIT_APARTMENTTHREADED as u32) };
+        (hr >= 0).then(|| Self)
+    }
+}
+
+impl Drop for ShellApartment {
+    fn drop(&mut self) {
+        unsafe { windows_sys::Win32::System::Com::CoUninitialize() }
+    }
+}
+
+pub(crate) fn execute_open(target: &str, args: &str, directory: &str) -> std::io::Result<()> {
+    use windows_sys::Win32::UI::Shell::{ShellExecuteExW, SEE_MASK_NOASYNC, SHELLEXECUTEINFOW};
     use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 
-    let wide = |s: &str| -> Vec<u16> {
-        std::ffi::OsStr::new(s)
-            .encode_wide()
-            .chain(std::iter::once(0))
-            .collect()
-    };
+    let _apartment = ShellApartment::enter();
+    let wide = |s: &str| s.encode_utf16().chain(Some(0)).collect::<Vec<_>>();
     let verb = wide("open");
-    let target = wide(url);
-    let result = unsafe {
-        ShellExecuteW(
-            std::ptr::null_mut(),
-            verb.as_ptr(),
-            target.as_ptr(),
-            std::ptr::null(),
-            std::ptr::null(),
-            SW_SHOWNORMAL,
-        )
-    };
-    result as usize > 32
+    let file = wide(target);
+    let parameters = wide(args);
+    let cwd = wide(directory);
+    unsafe {
+        let mut info: SHELLEXECUTEINFOW = std::mem::zeroed();
+        info.cbSize = std::mem::size_of::<SHELLEXECUTEINFOW>() as u32;
+        info.fMask = SEE_MASK_NOASYNC;
+        info.lpVerb = verb.as_ptr();
+        info.lpFile = file.as_ptr();
+        if !args.is_empty() {
+            info.lpParameters = parameters.as_ptr();
+        }
+        if !directory.is_empty() {
+            info.lpDirectory = cwd.as_ptr();
+        }
+        info.nShow = SW_SHOWNORMAL;
+        if ShellExecuteExW(&mut info) == 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+    }
+    Ok(())
+}
+
+/// Opens the URL in the user's default browser.
+pub fn open_url(url: &str) -> bool {
+    execute_open(url, "", "").is_ok()
 }
 /// Opens a folder in Explorer.
 pub fn open_folder(path: &str) -> bool {
@@ -57,29 +83,7 @@ pub fn open_folder(path: &str) -> bool {
 }
 
 pub fn open_file(path: &str) -> bool {
-    use std::os::windows::ffi::OsStrExt;
-    use windows_sys::Win32::UI::Shell::ShellExecuteW;
-    use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
-
-    let wide = |s: &str| -> Vec<u16> {
-        std::ffi::OsStr::new(s)
-            .encode_wide()
-            .chain(std::iter::once(0))
-            .collect()
-    };
-    let verb = wide("open");
-    let target = wide(path);
-    let result = unsafe {
-        ShellExecuteW(
-            std::ptr::null_mut(),
-            verb.as_ptr(),
-            target.as_ptr(),
-            std::ptr::null(),
-            std::ptr::null(),
-            SW_SHOWNORMAL,
-        )
-    };
-    result as usize > 32
+    execute_open(path, "", "").is_ok()
 }
 
 pub fn show_file_in_folder(path: &str, is_directory: bool) -> bool {

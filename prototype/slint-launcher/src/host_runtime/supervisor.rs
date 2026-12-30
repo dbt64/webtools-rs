@@ -68,6 +68,9 @@ pub(super) fn supervise(
     mcp_handler: McpHandlerSlot,
 ) {
     let mut attempt: u32 = 0;
+    // One cold start, including retries. Never restart the whole connection
+    // and service-readiness timeout for each failed child.
+    let mut startup_deadline = None;
     let mut pending: Option<HostCommand> = None;
     loop {
         mcp_dispatch.lock().unwrap().tick(Instant::now());
@@ -79,6 +82,7 @@ pub(super) fn supervise(
         }
         if matches!(pending.as_ref(), Some(HostCommand::Shutdown)) { return; }
         if !ownership.has_owners() {
+            startup_deadline = None;
             if let Some(stale) = pending.take() {
                 if matches!(stale, HostCommand::Shutdown) {
                     return;
@@ -106,7 +110,8 @@ pub(super) fn supervise(
             let retry = attempt - 1;
             let _ = events.send(HostEvent::Reconnecting { attempt: retry });
             eprintln!("host: reconnecting attempt {retry}");
-            let retry_deadline=Instant::now()+Duration::from_millis(400 * attempt as u64);
+            let backoff = Instant::now() + Duration::from_millis(400 * attempt as u64);
+            let retry_deadline = startup_deadline.map_or(backoff, |end: Instant| end.min(backoff));
             while Instant::now()<retry_deadline && !cancelled.load(Ordering::SeqCst) {
                 mcp_dispatch.lock().unwrap().tick(Instant::now());
                 if !ownership.has_owners() { break; }
@@ -120,6 +125,7 @@ pub(super) fn supervise(
                     discard_pending_command(stale, &ownership, &events, "session-cancelled");
                 }
                 attempt = 0;
+                startup_deadline = None;
                 continue;
             }
         }
@@ -129,15 +135,19 @@ pub(super) fn supervise(
         let surface_hint = pending
             .as_ref()
             .and_then(initial_surface_hint_for_command)
-            .or_else(|| initial_surface_hint.take());
+            .or(initial_surface_hint.take());
         // 只要真正开始拉起 Electron，就立即中止后台缓存预读线程，避免抢盘。
         prefetch_cancelled.store(true, Ordering::Relaxed);
+        let deadline = *startup_deadline.get_or_insert_with(|| Instant::now() + Duration::from_secs(30));
         let Some(mut link) = open_link(
             &exe,
             &args,
             idle_grace,
             surface_hint,
             attempt,
+            deadline,
+            &mut pending,
+            &rx,
             &cancelled,
             &events,
             ownership.clone(),
@@ -156,10 +166,12 @@ pub(super) fn supervise(
                     discard_pending_command(stale, &ownership, &events, "session-cancelled");
                 }
                 attempt = 0;
+                startup_deadline = None;
                 continue;
             }
             attempt += 1;
-            if attempt >= MAX_ATTEMPTS {
+            if attempt >= MAX_ATTEMPTS || Instant::now() >= deadline {
+                startup_deadline = None;
                 if mcp_dispatch.lock().unwrap().has_work() {
                     mcp_dispatch.lock().unwrap().disconnect();
                     if matches!(pending.as_ref(), Some(HostCommand::McpWake)) {
@@ -168,7 +180,12 @@ pub(super) fn supervise(
                     attempt = 0;
                     continue;
                 }
-                eprintln!("host: manager never started after {MAX_ATTEMPTS} attempts");
+                eprintln!("host: manager never started after {attempt} attempts");
+                // An actual click may have arrived during hover prewarm. End
+                // that request too instead of starting another retry cycle.
+                if coalesce_pending_before_spawn(&mut pending, &rx, &events) {
+                    return;
+                }
                 if let Some(failed) = pending.take() {
                     if matches!(failed, HostCommand::Shutdown) {
                         return;
@@ -189,6 +206,7 @@ pub(super) fn supervise(
             }
             continue;
         };
+        startup_deadline = None;
         let link_generation = connection_generation
             .fetch_add(1, Ordering::SeqCst)
             .wrapping_add(1);
@@ -443,6 +461,9 @@ fn open_link(
     idle_grace: Duration,
     initial_surface_hint: Option<&'static str>,
     attempt: u32,
+    deadline: Instant,
+    pending: &mut Option<HostCommand>,
+    rx: &Receiver<HostCommand>,
     cancelled: &Arc<AtomicBool>,
     events: &Sender<HostEvent>,
     ownership: webtools_ipc::HostOwnership,
@@ -452,6 +473,7 @@ fn open_link(
     mcp_handler: McpHandlerSlot,
 ) -> Option<Link> {
     let started = Instant::now();
+    if started >= deadline || cancelled.load(Ordering::SeqCst) { return None; }
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|value| value.as_nanos())
@@ -501,9 +523,11 @@ fn open_link(
     };
     let spawned = started.elapsed();
     crate::startup::trace_window("electron-spawned", None, Some(host.pid()));
-    let connection = match server.accept_until_with_tick(cancelled, Duration::from_secs(20), || {
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    let connection = match server.accept_until_with_tick(cancelled, remaining, || {
         mcp_dispatch.lock().unwrap().tick(Instant::now());
-        ownership.has_owners()
+        // A child that exited before connecting cannot complete a handshake.
+        ownership.has_owners() && !matches!(host.try_wait_exit_code(), Ok(Some(_)))
     }) {
         Ok(connection) => connection,
         Err(error) => {
@@ -522,8 +546,18 @@ fn open_link(
         host.kill();
         return None;
     }
+    // Mouse-down may have started a pure prewarm. By the time Electron
+    // connects, mouse-up can already have queued the real page request.
+    // Keep it pending until host_ready, including on a failed handshake.
+    if coalesce_pending_before_spawn(pending, rx, events) {
+        *pending = Some(HostCommand::Shutdown);
+        host.kill();
+        return None;
+    }
     let mut session =
         webtools_ipc::HostSession::with_shared_state(connection, launcher_state, ownership);
+    session.prepare_manager_window = initial_surface_hint.is_none()
+        && pending.as_ref().and_then(initial_surface_hint_for_command) == Some("manager");
     session.set_mcp_handler(Box::new(move|kind,payload| {
         match mcp_handler.lock().unwrap().as_mut() { Some(handler)=>handler(kind,payload),None=>Err("MCP gateway unavailable".into()) }
     }));
@@ -610,7 +644,6 @@ fn open_link(
             .map(|(r, g, b, hex)| serde_json::json!({ "hex": hex, "r": r, "g": g, "b": b, "x": x, "y": y }))
     }));
     session.set_surface_request_handler(surface_handler(events.clone(), cancelled.clone(), crate::app::pump::wake));
-    let deadline = Instant::now() + Duration::from_secs(20);
     while session.hello.is_none() && !cancelled.load(Ordering::SeqCst) && Instant::now() < deadline
     {
         if session.pump(Duration::from_millis(20)).is_err() {

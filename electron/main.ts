@@ -342,7 +342,7 @@ async function requestSuperPanelSettings(type: 'super-panel-settings-get' | 'sup
 
 function deliverPendingNativeIntent(): void {
   const window = managerWindow
-  if (!managerRendererReady || !window || window.isDestroyed() || window.webContents.isDestroyed()) return
+  if (managerClosing || !managerRendererReady || !window || window.isDestroyed() || window.webContents.isDestroyed()) return
   const pending = pendingNativeIntent
   if (!pending) return
   if (pending) window.webContents.send(IPC_CHANNELS.nativeManagerIntent, { requestId: pending.requestId, ...pending.intent })
@@ -355,8 +355,15 @@ function waitForNativeIntentAcknowledgement(
   cancelPendingNativeIntent('INTENT_SUPERSEDED', 'A newer Manager request replaced this one.')
   return new Promise<void>((resolve, reject) => {
     const timer = setTimeout(() => {
-      if (pendingNativeIntent?.requestId === requestId) cancelPendingNativeIntent('INTENT_TIMEOUT', 'Manager did not complete the requested navigation in time.')
-    }, 40_000)
+      if (pendingNativeIntent?.requestId !== requestId) return
+      cancelPendingNativeIntent('INTENT_TIMEOUT', 'Manager did not complete the requested navigation in time.')
+      // Discard only a failed initial presentation, never a user's visible window.
+      const window = managerWindow
+      if (window && !window.isDestroyed() && !window.isVisible()
+        && (!managerRendererReady || (intent.kind === 'open-page' && window.getOpacity() === 0))) {
+        retireFailedManager(window)
+      }
+    }, intent.kind === 'open-page' ? 15_000 : 40_000)
     timer.unref?.()
     pendingNativeIntent = { requestId, intent, resolve, reject, timer }
     deliverPendingNativeIntent()
@@ -729,6 +736,14 @@ async function reconnectNativeHost(): Promise<void> {
   if (!quitting) app.quit()
 }
 
+function retireFailedManager(window: BrowserWindow): void {
+  if (quitting || window !== managerWindow || window.isDestroyed() || managerClosing) return
+  managerRendererReady = false
+  traceWindowStartup('manager-renderer-failed')
+  cancelPendingNativeIntent('MANAGER_LOAD_FAILED', 'Manager failed to load its renderer.')
+  void closeManagerWindow(window).catch(() => console.warn('[native-manager] Renderer cleanup failed.'))
+}
+
 function createWindow(): void {
   idleQuitController.cancel()
   if (managerWindow && !managerWindow.isDestroyed()) {
@@ -796,7 +811,9 @@ function createWindow(): void {
     managerRendererReady = false
     managerRendererReadyNotifiedToNative = false
     awaitingInitialNativeManagerIntent = false
-    cancelPendingNativeIntent('MANAGER_CLOSED', 'Manager window closed before acknowledging the current request.')
+    // During asynchronous cleanup a new request may already be waiting
+    // for the replacement window. Only unexpected closes cancel it here.
+    if (!managerClosing) cancelPendingNativeIntent('MANAGER_CLOSED', 'Manager window closed before acknowledging the current request.')
     if (nativeManagerClient?.isConnected) void nativeManagerClient.request('manager-renderer-not-ready', {}).catch(() => {})
     maybeQuitIdleElectronHost()
   })
@@ -806,7 +823,18 @@ function createWindow(): void {
     void closeManagerWindow(window).catch(() => console.warn('[plugin-window] Manager runtime cleanup failed.'))
   })
 
-  window.once('ready-to-show', () => { if (!pendingNativeIntent && !awaitingInitialNativeManagerIntent) { window.setOpacity(1); window.show() } })
+  // Capture this at creation. A late ready-to-show after a timeout or an
+  // acknowledgement must never reveal a staged window by itself.
+  const staged = awaitingInitialNativeManagerIntent || !!pendingNativeIntent
+  window.once('ready-to-show', () => {
+    if (!staged && !managerClosing && !pendingNativeIntent && !awaitingInitialNativeManagerIntent) {
+      window.setOpacity(1)
+      window.show()
+    }
+  })
+  const failed = () => retireFailedManager(window)
+  window.webContents.once('render-process-gone', failed)
+  window.webContents.once('preload-error', failed)
 
   const initialVisual = currentSettings()
   const initialQuery = { initialTheme: initialVisual.theme, initialPalette: initialVisual.palette ?? 'minimal' }
@@ -814,25 +842,32 @@ function createWindow(): void {
     const url = new URL(process.env.ELECTRON_RENDERER_URL)
     url.searchParams.set('initialTheme', initialQuery.initialTheme)
     url.searchParams.set('initialPalette', initialQuery.initialPalette)
-    void window.loadURL(url.toString())
+    void window.loadURL(url.toString()).catch(failed)
   } else {
-    void window.loadFile(join(__dirname, '../renderer/index.html'), { query: initialQuery })
+    void window.loadFile(join(__dirname, '../renderer/index.html'), { query: initialQuery }).catch(failed)
   }
 }
 
 function closeManagerWindow(window: BrowserWindow): Promise<void> {
   if (window.isDestroyed()) return Promise.resolve()
-  return managerClosing ??= (async () => {
+  if (managerClosing) return managerClosing
+  cancelPendingNativeIntent('MANAGER_CLOSED', 'Manager window closed before acknowledging the current request.')
+  return managerClosing = (async () => {
     try { await webPluginRuntime?.close() }
     finally { if (!window.isDestroyed()) window.destroy() }
   })().finally(() => { managerClosing = null })
 }
 
 function showManager(): void {
-  if (managerClosing) { void managerClosing.then(showManager, showManager); return }
+  if (managerClosing) {
+    const waiting = pendingNativeIntent
+    const reopen = () => { if (!quitting && waiting === pendingNativeIntent) showManager() }
+    void managerClosing.then(reopen, reopen)
+    return
+  }
   if (!managerWindow || managerWindow.isDestroyed()) createWindow()
   else {
-    if (!pendingNativeIntent) { managerWindow.show(); managerWindow.focus() }
+    if (!pendingNativeIntent && !awaitingInitialNativeManagerIntent) { managerWindow.show(); managerWindow.focus() }
   }
 }
 
@@ -1013,6 +1048,11 @@ app.whenReady().then(async () => {
         return
       }
       console.warn('[native-manager] Startup transport disconnected; synchronizing again after service initialization.')
+    } else if (connectOutcome?.shouldPrepareManagerWindow && !managerWindow) {
+      // The click arrived after hover prewarm spawned Electron. Prepare only:
+      // open-page and its matching acknowledgement still control presentation.
+      awaitingInitialNativeManagerIntent = true
+      createWindow()
     }
   }
 

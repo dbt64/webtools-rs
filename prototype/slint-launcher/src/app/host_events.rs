@@ -465,6 +465,10 @@ impl NativeApp {
                 }
             }
             AppEvent::TraySettings => self.open_manager_page("settings"),
+            AppEvent::WebsiteIconsReady { websites, references } => {
+                self.apply_website_icons(websites, references);
+            }
+            AppEvent::AppIconReady { path, pixels } => self.apply_app_icon(path, pixels),
             AppEvent::AppCatalogReady => {
                 let query = self.launcher.get_query();
                 if !query.is_empty() && !self.launcher.get_file_search_mode() {

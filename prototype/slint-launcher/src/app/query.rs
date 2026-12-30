@@ -81,67 +81,85 @@ pub(super) fn targets_should_prewarm(targets: &[visual::Target], selected: i32) 
 
 impl NativeApp {
     pub(super) fn record_recent(&self, key: String) {
-        if let Err(error) = self.launcher_state.lock().unwrap().record_recent(key) {
-            eprintln!("search memory: failed to save recent command: {error}");
+        let state = self.launcher_state.clone();
+        if let Err(error) = std::thread::Builder::new().name("save-recent".into()).spawn(move || {
+            if let Err(error) = state.lock().unwrap().record_recent(key) {
+                eprintln!("search memory: failed to save recent command: {error}");
+            }
+        }) {
+            eprintln!("search memory: failed to start writer: {error}");
         }
     }
 
-    pub(super) fn open_launcher_url(&self, url: &str, recent_key: Option<String>) {
-        if crate::shell::open_url(url) {
-            if let Some(key) = recent_key {
-                self.record_recent(key);
+    /// A shell extension can block indefinitely. Never join it on the UI
+    /// thread, even at shutdown, or let a late result dismiss a new search.
+    fn open_external(&self, action: impl FnOnce() -> Result<(), String> + Send + 'static) {
+        self.prefetch_cancelled.store(true, Ordering::Relaxed);
+        let tray = self.tray.clone();
+        let worker = std::thread::Builder::new().name("launcher-open".into()).spawn(move || {
+            if let Err(message) = action() {
+                if !tray.upgrade().is_some_and(|tray| tray.notify("启动失败", &message)) {
+                    eprintln!("launcher: {message}");
+                }
             }
-            self.hide();
-        } else {
-            self.launcher.set_status_is_error(true);
-            self.launcher.set_status("无法打开该网址".into());
+        });
+        match worker {
+            Ok(_) => self.hide(),
+            Err(error) => {
+                self.launcher.set_status_is_error(true);
+                self.launcher.set_status(format!("启动失败：{error}").into());
+            }
         }
+    }
+
+    fn open_launcher_url(&self, url: String, recent_key: Option<String>) {
+        let state = self.launcher_state.clone();
+        self.open_external(move || {
+            if !crate::shell::open_url(&url) {
+                return Err("无法打开该网址".into());
+            }
+            if let Some(key) = recent_key {
+                if let Err(error) = state.lock().unwrap().record_recent(key) {
+                    eprintln!("search memory: failed to save recent command: {error}");
+                }
+            }
+            Ok(())
+        });
+    }
+
+    pub(super) fn open_launcher_file(&self, path: String, operation: i32) {
+        self.open_external(move || {
+            crate::file_search::perform_file_operation(&path, operation).map_err(str::to_owned)
+        });
     }
 
     pub(super) fn activate_target(&self, target: Option<visual::Target>) {
         match target {
             Some(visual::Target::Application(catalog, index)) => {
-                match catalog.launch(index) {
-                    Ok(_) => {
-                        let query = self.launcher.get_query().to_string();
-                        let app = &catalog.apps[index];
-                        if let Err(error) = self.launcher_state.lock().unwrap()
-                            .record_app_launch(&query, &app.id, app.recent_key()) {
-                            eprintln!("search memory: failed to record launch: {error}");
-                        }
-                        self.hide();
+                let Some(app) = catalog.apps.get(index).cloned() else {
+                    self.launcher.set_status_is_error(true);
+                    self.launcher.set_status("应用已失效，请重新搜索。".into());
+                    return;
+                };
+                let query = self.launcher.get_query().to_string();
+                let state = self.launcher_state.clone();
+                self.open_external(move || {
+                    crate::index::launch_entry(&app)?;
+                    if let Err(error) = state.lock().unwrap()
+                        .record_app_launch(&query, &app.id, app.recent_key()) {
+                        eprintln!("search memory: failed to record launch: {error}");
                     }
-                    Err(error) => {
-                        self.launcher.set_status_is_error(true);
-                        self.launcher
-                            .set_status(format!("启动失败：{error}").into());
-                    }
-                }
+                    Ok(())
+                });
             }
             Some(visual::Target::SavedWebsite { url, recent_key }) => {
-                self.open_launcher_url(&url, Some(recent_key));
+                self.open_launcher_url(url, Some(recent_key));
             }
             Some(visual::Target::Website(url) | visual::Target::WebSearch(url)) => {
-                self.open_launcher_url(&url, None);
+                self.open_launcher_url(url, None);
             }
-            Some(visual::Target::FilePath(path)) => {
-                match crate::file_search::perform_file_operation(&path, 0) {
-                    Ok(()) => self.hide(),
-                    Err(error) => {
-                        self.launcher.set_status_is_error(true);
-                        self.launcher.set_status(error.into());
-                    }
-                }
-            }
-            Some(visual::Target::RevealFile(path)) => {
-                match crate::file_search::perform_file_operation(&path, 1) {
-                    Ok(()) => self.hide(),
-                    Err(error) => {
-                        self.launcher.set_status_is_error(true);
-                        self.launcher.set_status(error.into());
-                    }
-                }
-            }
+            Some(visual::Target::FilePath(path)) => self.open_launcher_file(path, 0),
+            Some(visual::Target::RevealFile(path)) => self.open_launcher_file(path, 1),
             Some(visual::Target::Feature {
                 plugin,
                 feature,
@@ -189,43 +207,6 @@ impl NativeApp {
                 self.launcher.invoke_focus_input_at_end(file_query.len() as i32);
             }
             None => {}
-        }
-    }
-
-    pub(super) fn refresh_shortcuts(&self) {
-        if self.state.borrow().active != Surface::Launcher {
-            return;
-        }
-        let websites = self.settings.borrow()["websites"].clone();
-        let features = self.rows.borrow();
-        let (sites, plugins) = crate::launcher_shortcuts::project(&websites, &features);
-        let mut images =
-            crate::icons::saved_website_icons(&crate::config::profile_root(), &websites);
-        for shortcut in &plugins {
-            if let Some(image) = shortcut
-                .icon_reference
-                .as_deref()
-                .and_then(crate::icons::from_data_url)
-            {
-                images.insert(shortcut.id.clone(), image);
-            }
-        }
-        let render = |items: &[crate::launcher_shortcuts::Shortcut]| {
-            items
-                .iter()
-                .map(|item| item.visual(images.get(&item.id).cloned()))
-                .collect::<Vec<_>>()
-        };
-        self.launcher
-            .set_website_shortcuts(ModelRc::new(VecModel::from(render(&sites))));
-        self.launcher
-            .set_plugin_shortcuts(ModelRc::new(VecModel::from(render(&plugins))));
-        *self.website_targets.borrow_mut() = sites.into_iter().map(|site| site.target).collect();
-        *self.plugin_targets.borrow_mut() =
-            plugins.into_iter().map(|plugin| plugin.target).collect();
-        *self.launcher_icons.borrow_mut() = images;
-        if self.launcher.get_website_shortcuts().row_count() <= 6 {
-            self.launcher.set_websites_expanded(false);
         }
     }
 
@@ -497,10 +478,11 @@ impl NativeApp {
         } else {
             None
         };
-        let (remembered_app, recent_apps, recent_cmd_keys) = {
-            let state = self.launcher_state.lock().unwrap();
-            (state.remembered(text), state.recent_app_ids(50), state.recent_cmd_keys().to_vec())
-        };
+        // The state writer holds this lock across a durable file replacement.
+        // A busy store may cost one query its history boost, never its results.
+        let (remembered_app, recent_apps, recent_cmd_keys) = self.launcher_state.try_lock()
+            .map(|state| (state.remembered(text), state.recent_app_ids(50), state.recent_cmd_keys().to_vec()))
+            .unwrap_or_default();
         let (rows, targets) = visual::build_with_memory(
             text,
             crate::index::try_global(),
@@ -521,6 +503,7 @@ impl NativeApp {
             0
         };
         let should_prewarm = !preserve_selection && targets_should_prewarm(&targets, selected);
+        self.app_icon_jobs.update(&targets, &self.events);
         *self.targets.borrow_mut() = targets;
         self.launcher.set_selected(selected);
         self.launcher.set_rows(ModelRc::new(VecModel::from(rows)));

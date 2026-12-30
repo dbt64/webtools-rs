@@ -366,10 +366,6 @@ fn merge_duplicate(existing: &mut AppEntry, incoming: AppEntry) {
 
 // -------------------------------------------------------------------- launch
 
-fn wide(text: &str) -> Vec<u16> {
-    text.encode_utf16().chain(std::iter::once(0)).collect()
-}
-
 impl Index {
     /// What the entry would run, for dry-run diagnostics.
     pub fn command(&self, position: usize) -> Option<String> {
@@ -410,33 +406,8 @@ pub fn launch_entry(app: &AppEntry) -> Result<String, String> {
             }
             Launch::None => return Err(String::from("该条目没有启动目标")),
         };
-        unsafe {
-            use windows_sys::Win32::UI::Shell::ShellExecuteW;
-            use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
-            let verb = wide("open");
-            let file = wide(&target);
-            let parameters = wide(&arguments);
-            let directory = wide(&working_directory);
-            let result = ShellExecuteW(
-                std::ptr::null_mut(),
-                verb.as_ptr(),
-                file.as_ptr(),
-                if arguments.is_empty() {
-                    std::ptr::null()
-                } else {
-                    parameters.as_ptr()
-                },
-                if working_directory.is_empty() {
-                    std::ptr::null()
-                } else {
-                    directory.as_ptr()
-                },
-                SW_SHOWNORMAL,
-            );
-            if (result as isize) <= 32 {
-                return Err(format!("ShellExecute 返回 {}", result as isize));
-            }
-        }
+        crate::shell::execute_open(&target, &arguments, &working_directory)
+            .map_err(|error| error.to_string())?;
         Ok(app.name.clone())
 }
 
@@ -529,8 +500,10 @@ pub(crate) fn refresh_shortcuts() -> bool {
     removed.retain(|name| !current.contains(name));
     *previous = current;
     let Some(global) = GLOBAL.get() else { return false };
-    let mut guard = global.write().unwrap();
-    let mut next = (**guard).clone();
+    // Search must keep using the published snapshot while slow drives and
+    // disconnected shortcuts are probed. Only the final pointer swap is exclusive.
+    let snapshot = global.read().unwrap().clone();
+    let mut next = (*snapshot).clone();
     let before = next.apps.len();
     next.apps.retain(|entry| (entry.source == "system" || !removed.contains(&entry.name.to_lowercase())) && match &entry.launch {
         Launch::Shortcut { path, .. } | Launch::Executable(path) => std::path::Path::new(path).is_file(),
@@ -539,8 +512,14 @@ pub(crate) fn refresh_shortcuts() -> bool {
     let mut changed = before != next.apps.len();
     let mut names: std::collections::HashSet<String> = next.apps.iter().map(|entry| entry.name.to_lowercase()).collect();
     for entry in found { if names.insert(entry.name.to_lowercase()) { next.apps.push(entry); changed = true; } }
-    if changed { *guard = Arc::new(next); }
-    changed
+    if !changed { return false; }
+    let mut guard = global.write().unwrap();
+    if !Arc::ptr_eq(&guard, &snapshot) {
+        // A full discovery published a newer catalog during the scan.
+        return false;
+    }
+    *guard = Arc::new(next);
+    true
 }
 
 pub fn global() -> Arc<Index> {

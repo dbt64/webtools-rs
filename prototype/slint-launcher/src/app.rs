@@ -130,6 +130,7 @@ pub(crate) fn is_translation_preview_candidate(text: &str) -> bool {
 mod capture;
 mod host_events;
 mod query;
+mod result_icons;
 
 #[cfg(test)]
 use host_events::manager_connection_notice;
@@ -275,6 +276,11 @@ pub enum AppEvent {
     AIConsentDecision(bool),
     SystemThemeChanged,
     AppCatalogReady,
+    WebsiteIconsReady {
+        websites: Arc<serde_json::Value>,
+        references: std::collections::HashMap<String, Vec<String>>,
+    },
+    AppIconReady { path: String, pixels: Option<(Vec<u8>, u32)> },
     MousePanel(u64),
     TrayPanel,
     TraySettings,
@@ -308,6 +314,9 @@ const HOVER_PREWARM_DEBOUNCE: Duration = Duration::from_millis(45);
 
 struct NativeApp {
     launcher: Baseline,
+    tray: std::sync::Weak<crate::tray::Tray>,
+    app_icon_jobs: result_icons::AppIconJobs,
+    website_icon_load: RefCell<Option<Arc<serde_json::Value>>>,
     state: RefCell<SurfaceState>,
     panel: RefCell<Option<PanelController>>,
     rows: RefCell<Vec<FeatureRow>>,
@@ -650,8 +659,11 @@ impl NativeApp {
                     _ => None,
                 };
                 if let Some(path) = path {
+                    if operation == 0 {
+                        app.open_launcher_file(path, operation);
+                        return;
+                    }
                     match crate::file_search::perform_file_operation(&path, operation) {
-                        Ok(()) if operation == 0 => app.hide(),
                         Ok(()) => app.launcher.set_status("操作已完成。".into()),
                         Err(message) => app.launcher.set_status(message.into()),
                     }
@@ -735,8 +747,12 @@ pub fn run(panel_first: bool) -> Result<(), Box<dyn std::error::Error>> {
         });
     });
     let prefetch_cancelled = Arc::new(AtomicBool::new(false));
+    let tray = Arc::new(crate::tray::install(events.clone()));
     let app = Rc::new(NativeApp {
         launcher,
+        tray: Arc::downgrade(&tray),
+        app_icon_jobs: Default::default(),
+        website_icon_load: RefCell::default(),
         state: RefCell::default(),
         panel: RefCell::new(None),
         rows: RefCell::new(initial_rows),
@@ -804,7 +820,6 @@ pub fn run(panel_first: bool) -> Result<(), Box<dyn std::error::Error>> {
     eprintln!("panel: settings {:?}", app.panel_settings.borrow().status());
     app.apply_theme();
     let theme_observer = crate::settings_ui::ThemeObserver::install();
-    let tray = crate::tray::install(events.clone());
     let update_server = if crate::config::production_mode() {
         let update_events = events.clone();
         match webtools_ipc::update_pipe::UpdatePipeServer::start(

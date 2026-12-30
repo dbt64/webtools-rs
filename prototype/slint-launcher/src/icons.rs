@@ -6,15 +6,15 @@ use slint::{Image, Rgba8Pixel, SharedPixelBuffer};
 use std::cell::RefCell;
 use std::collections::HashMap;
 
-/// Only icons already saved by Manager are read; rendering never fetches a favicon.
-pub fn saved_website_icons(root: &std::path::Path, websites: &Value) -> HashMap<String, Image> {
+/// Read only local references on the worker. Slint images stay on the UI thread.
+pub fn saved_website_icons(root: &std::path::Path, websites: &Value) -> HashMap<String, Vec<String>> {
     let ids = websites
         .as_array()
         .into_iter()
         .flatten()
         .filter_map(|site| site["id"].as_str())
         .collect::<std::collections::HashSet<_>>();
-    let mut icons = HashMap::new();
+    let mut icons = HashMap::<String, Vec<String>>::new();
     if ids.is_empty() {
         return icons;
     }
@@ -39,17 +39,17 @@ pub fn saved_website_icons(root: &std::path::Path, websites: &Value) -> HashMap<
             let Some(id) = site["id"].as_str().filter(|id| ids.contains(id)) else {
                 continue;
             };
-            if let Some(icon) = site["favicon"].as_str().and_then(from_data_url) {
-                icons.insert(id.to_string(), icon);
+            if let Some(icon) = site["favicon"].as_str().filter(|s| s.len() <= 500_000) {
+                icons.entry(id.to_owned()).or_default().push(icon.to_owned());
             }
         }
     }
     for site in websites.as_array().into_iter().flatten() {
         if let (Some(id), Some(icon)) = (
             site["id"].as_str(),
-            site["favicon"].as_str().and_then(from_data_url),
+            site["favicon"].as_str().filter(|s| s.len() <= 500_000),
         ) {
-            icons.insert(id.to_string(), icon);
+            icons.entry(id.to_owned()).or_default().push(icon.to_owned());
         }
     }
     icons
@@ -164,20 +164,29 @@ thread_local! {
     static CACHE: RefCell<HashMap<String, Option<Image>>> = RefCell::new(HashMap::new());
 }
 
-pub fn for_entry(launch: &Launch) -> Option<Image> {
-    let path = match launch {
+pub fn entry_path(launch: &Launch) -> Option<String> {
+    Some(match launch {
         Launch::Shortcut { path, .. } | Launch::Executable(path) => path.clone(),
         Launch::Packaged(aumid) => format!("shell:AppsFolder\\{aumid}"),
         Launch::System(app) if app == "recycle-bin" => "shell:RecycleBinFolder".to_string(),
         Launch::System(app) => crate::index::system_icon_source(app)?.to_string(),
         Launch::None => return None,
-    };
-    if let Some(hit) = CACHE.with(|cache| cache.borrow().get(&path).cloned()) {
-        return hit;
-    }
-    let image = extract(&path);
-    CACHE.with(|cache| cache.borrow_mut().insert(path, image.clone()));
-    image
+    })
+}
+
+/// Result construction is cache-only. Populate it from the Shell worker.
+pub fn for_entry(launch: &Launch) -> Option<Image> {
+    let path = entry_path(launch)?;
+    CACHE.with(|cache| cache.borrow().get(&path).cloned().flatten())
+}
+
+pub fn uncached_entry(launch: &Launch) -> Option<String> {
+    let path = entry_path(launch)?;
+    CACHE.with(|cache| (!cache.borrow().contains_key(&path)).then_some(path))
+}
+
+pub fn cache_entry(path: String, image: Option<Image>) {
+    CACHE.with(|cache| cache.borrow_mut().insert(path, image));
 }
 
 /// Extracts shell icon pixels for a file-search result. Call from a worker thread;
@@ -193,11 +202,6 @@ pub fn image_from_pixels(bytes: &[u8], edge: u32) -> Image {
 
 fn wide(text: &str) -> Vec<u16> {
     text.encode_utf16().chain(std::iter::once(0)).collect()
-}
-
-fn extract(path: &str) -> Option<Image> {
-    let (bytes, edge) = extract_pixels(path)?;
-    Some(image_from_pixels(&bytes, edge))
 }
 
 fn extract_pixels(path: &str) -> Option<(Vec<u8>, u32)> {
@@ -304,10 +308,7 @@ fn extract_shell_pixels(address: &str) -> Option<(Vec<u8>, u32)> {
             SHGetFileInfoW, SHParseDisplayName, SHFILEINFOW, SHGFI_ICON, SHGFI_LARGEICON,
             SHGFI_PIDL,
         };
-        {
-            use windows_sys::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
-            let _ = CoInitializeEx(std::ptr::null_mut(), COINIT_APARTMENTTHREADED as u32);
-        }
+        let _apartment = crate::shell::ShellApartment::enter();
         let name = wide(address);
         let mut pidl: *mut windows_sys::Win32::UI::Shell::Common::ITEMIDLIST = std::ptr::null_mut();
         let status = SHParseDisplayName(

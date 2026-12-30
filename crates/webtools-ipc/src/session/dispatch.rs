@@ -88,11 +88,14 @@ impl HostSession {
                     .copied()
                     .collect();
                 self.hello = Some(info);
-                let result = serde_json::json!({
+                let mut result = serde_json::json!({
                     "state": self.state.lock().unwrap().snapshot(),
                     "hostProcessId": std::process::id(),
                     "supportedFeatures": negotiated,
                 });
+                if self.prepare_manager_window {
+                    result["initialSurface"] = "manager".into();
+                }
                 self.connection.reply(&message, true, Some(result))
             }
             "manager-renderer-not-ready" => {

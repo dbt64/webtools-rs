@@ -141,6 +141,9 @@ struct PendingMcp { request: crate::mcp::McpCallRequest, phase: u8 }
 pub struct HostSession {
     connection: Connection,
     pub hello: Option<HelloInfo>,
+    /// A queued open-page may arrive after process creation. This hint only
+    /// permits preparing a hidden renderer. It does not authorize navigation.
+    pub prepare_manager_window: bool,
     /// Electron sends this only after initializing its business services and
     /// synchronizing native ownership. A connected pipe alone is not ready.
     pub host_ready: bool,
@@ -291,6 +294,7 @@ impl HostSession {
         Self {
             connection,
             hello: None,
+            prepare_manager_window: false,
             host_ready: false,
             renderer_ready: false,
             closing: false,

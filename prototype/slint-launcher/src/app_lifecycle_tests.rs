@@ -43,6 +43,9 @@ fn manager_surfaces_release_ownership_and_exit() {
     let (events, receiver) = mpsc::channel();
     let app = Rc::new(NativeApp {
         launcher: Baseline::new().unwrap(),
+        tray: Default::default(),
+        app_icon_jobs: Default::default(),
+        website_icon_load: RefCell::default(),
         state: RefCell::default(),
         panel: RefCell::new(None),
         rows: RefCell::new(vec![]),

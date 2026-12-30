@@ -44,9 +44,11 @@ impl NativeApp {
         self.file_icon_pixels.borrow_mut().clear();
         self.launcher
             .set_rows(ModelRc::new(VecModel::from(Vec::<crate::VisualRow>::new())));
+        self.app_icon_jobs.update(&[], &self.events);
         self.targets.borrow_mut().clear();
         self.website_targets.borrow_mut().clear();
         self.plugin_targets.borrow_mut().clear();
+        self.website_icon_load.borrow_mut().take();
         self.launcher_icons.borrow_mut().clear();
         self.launcher.set_website_shortcuts(ModelRc::default());
         self.launcher.set_plugin_shortcuts(ModelRc::default());
